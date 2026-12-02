@@ -56,11 +56,23 @@ pub struct LeonWaveApp {
     shot_requested: bool,
     persist: bool,
     rename: Option<(usize, String)>,
+    logo: egui::TextureHandle,
+    splash: Option<Splash>,
 }
 
+/// Pantalla de inicio: imagen de marca, sin bordes, antes de pasar a la ventana normal.
+struct Splash {
+    tex: egui::TextureHandle,
+    /// Con --screenshot --splash no termina nunca, para poder capturarla.
+    hold: bool,
+}
+
+
 impl LeonWaveApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool) -> Self {
         theme::apply(&cc.egui_ctx);
+        let logo = theme::load_png(&cc.egui_ctx, "isotipo", theme::ISOTIPO_PNG);
+        let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), hold: hold_splash });
         let persist = screenshot.is_none();
         let mut registry = Registry::default();
         let mut log = EventLog::default();
@@ -108,6 +120,8 @@ impl LeonWaveApp {
             shot_requested: false,
             persist,
             rename: None,
+            logo,
+            splash,
         };
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
         app
@@ -591,13 +605,12 @@ impl LeonWaveApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui, now: f64) {
         ui.horizontal_centered(|ui| {
             // Identidad
-            let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-            theme::paint_icon(ui.painter(), r, Icon::Logo, theme::ORANGE);
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(26.0 * theme::ISOTIPO_ASPECT, 26.0)));
             ui.add_space(2.0);
-            ui.label(RichText::new("Leon").size(16.0).strong().color(theme::CREAM));
-            ui.add_space(-6.0);
-            ui.label(RichText::new("Wave").size(16.0).color(theme::BRONZE));
-            ui.add_space(10.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            theme::wordmark(ui, 19.0, theme::CREAM, theme::ORANGE);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(14.0);
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
@@ -775,7 +788,8 @@ impl LeonWaveApp {
                 let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                 ui.painter().rect_filled(r, CornerRadius::same(4), if resp.hovered() { theme::GRAPHITE700 } else { theme::SURFACE });
                 ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, theme::bronze_a(0.3)), egui::StrokeKind::Inside);
-                theme::paint_icon(ui.painter(), r.shrink(7.0), Icon::Logo, theme::ORANGE);
+                let ir = egui::Rect::from_center_size(r.center(), vec2(15.0 * theme::ISOTIPO_ASPECT, 15.0));
+                ui.painter().image(self.logo.id(), ir, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 if resp.on_hover_text("Acerca de LeonWave").clicked() {
                     self.requests.push(Request::Toast("LeonWave · editor de audio con áreas, salas y addons".into()));
                 }
@@ -998,7 +1012,9 @@ impl eframe::App for LeonWaveApp {
         let now = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
 
-        self.shortcuts(ctx, now);
+        if self.splash.is_none() {
+            self.shortcuts(ctx, now);
+        }
 
         egui::TopBottomPanel::top("menubar").exact_height(40.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.1)))).show(ctx, |ui| {
             self.menu_bar(ui, now);
@@ -1110,6 +1126,51 @@ impl eframe::App for LeonWaveApp {
             ctx.request_repaint();
         }
 
+        self.draw_splash(ctx);
+        self.screenshot_step(ctx);
+    }
+}
+
+impl LeonWaveApp {
+    /// Pantalla de inicio sobre la aplicación: se queda hasta que el usuario hace clic (o pulsa Esc).
+    fn draw_splash(&mut self, ctx: &egui::Context) {
+        let logo = self.logo.id();
+        let Some(sp) = self.splash.as_mut() else { return };
+        let screen = ctx.screen_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("splash")).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            dismiss = resp.clicked();
+            let p = ui.painter();
+            p.rect_filled(screen, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.82));
+            // Imagen 3:2 centrada, hasta 768×512 y como máximo el 86 % de la ventana.
+            let (mw, mh) = theme::SPLASH_SIZE;
+            let k = (screen.width() * 0.86 / mw).min(screen.height() * 0.86 / mh).min(1.0);
+            let r = egui::Rect::from_center_size(screen.center(), vec2(mw * k, mh * k));
+            p.image(sp.tex.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            // La barra crema de la imagen (x 6–94 %, y 80–94 %) lleva la firma de la marca.
+            let bar = egui::Rect::from_min_max(pos2(r.min.x + r.width() * 0.059, r.min.y + r.height() * 0.799), pos2(r.min.x + r.width() * 0.943, r.min.y + r.height() * 0.942));
+            let ink = Color32::from_rgb(0x2A, 0x24, 0x20);
+            let ih = bar.height() * 0.62;
+            let ir = egui::Rect::from_min_size(pos2(bar.min.x + 18.0 * k, bar.center().y - ih / 2.0), vec2(ih * theme::ISOTIPO_ASPECT, ih));
+            p.image(logo, ir, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let mut job = egui::text::LayoutJob::default();
+            job.append("Leon", 0.0, egui::TextFormat { font_id: theme::brand(36.0 * k), color: ink, ..Default::default() });
+            job.append("Wave", 0.0, egui::TextFormat { font_id: theme::brand(36.0 * k), color: theme::BRONZE_DEEP, ..Default::default() });
+            let g = p.layout_job(job);
+            p.galley(pos2(ir.max.x + 12.0 * k, bar.center().y - g.size().y / 2.0), g, ink);
+            p.text(pos2(bar.max.x - 18.0 * k, bar.center().y - 10.0 * k), Align2::RIGHT_CENTER, "Estación de trabajo de audio", FontId::proportional(13.0 * k), theme::GRAY500);
+            p.text(pos2(bar.max.x - 18.0 * k, bar.center().y + 8.0 * k), Align2::RIGHT_CENTER, format!("v{} · clic para continuar", env!("CARGO_PKG_VERSION")), FontId::proportional(11.0 * k), theme::GRAY500);
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dismiss = true;
+        }
+        if dismiss && !sp.hold {
+            self.splash = None;
+        }
+    }
+
+    fn screenshot_step(&mut self, ctx: &egui::Context) {
         // --screenshot: ~120 fotogramas, captura y salida
         if let Some(path) = self.screenshot.clone() {
             ctx.request_repaint();
