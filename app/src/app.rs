@@ -63,19 +63,16 @@ pub struct LeonWaveApp {
 /// Pantalla de inicio: imagen de marca, sin bordes, antes de pasar a la ventana normal.
 struct Splash {
     tex: egui::TextureHandle,
-    start: Option<f64>,
     /// Con --screenshot --splash no termina nunca, para poder capturarla.
     hold: bool,
 }
 
-/// Segundos mínimos que se muestra la pantalla de inicio.
-const SPLASH_SECS: f64 = 2.6;
 
 impl LeonWaveApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool) -> Self {
         theme::apply(&cc.egui_ctx);
         let logo = theme::load_png(&cc.egui_ctx, "isotipo", theme::ISOTIPO_PNG);
-        let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), start: None, hold: hold_splash });
+        let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), hold: hold_splash });
         let persist = screenshot.is_none();
         let mut registry = Registry::default();
         let mut log = EventLog::default();
@@ -1015,11 +1012,9 @@ impl eframe::App for LeonWaveApp {
         let now = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
 
-        if self.show_splash(ctx, now) {
-            self.screenshot_step(ctx);
-            return;
+        if self.splash.is_none() {
+            self.shortcuts(ctx, now);
         }
-        self.shortcuts(ctx, now);
 
         egui::TopBottomPanel::top("menubar").exact_height(40.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.1)))).show(ctx, |ui| {
             self.menu_bar(ui, now);
@@ -1131,55 +1126,48 @@ impl eframe::App for LeonWaveApp {
             ctx.request_repaint();
         }
 
+        self.draw_splash(ctx);
         self.screenshot_step(ctx);
     }
 }
 
 impl LeonWaveApp {
-    /// Dibuja la pantalla de inicio. Devuelve true mientras siga visible.
-    fn show_splash(&mut self, ctx: &egui::Context, now: f64) -> bool {
+    /// Pantalla de inicio sobre la aplicación: se queda hasta que el usuario hace clic (o pulsa Esc).
+    fn draw_splash(&mut self, ctx: &egui::Context) {
         let logo = self.logo.id();
-        let Some(sp) = self.splash.as_mut() else { return false };
-        let start = *sp.start.get_or_insert(now);
-        let t = now - start;
-        if !sp.hold && t >= SPLASH_SECS {
-            self.splash = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(960.0, 600.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1440.0, 900.0)));
-            if let Some(c) = egui::ViewportCommand::center_on_screen(ctx) {
-                ctx.send_viewport_cmd(c);
-            }
-            ctx.request_repaint();
-            return false;
-        }
-        let progress = if sp.hold { 1.0 } else { (t / SPLASH_SECS).clamp(0.0, 1.0) as f32 };
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::CARBON)).show(ctx, |ui| {
-            let r = ui.max_rect();
+        let Some(sp) = self.splash.as_mut() else { return };
+        let screen = ctx.screen_rect();
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("splash")).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
+            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            dismiss = resp.clicked();
             let p = ui.painter();
+            p.rect_filled(screen, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.82));
+            // Imagen 3:2 centrada, hasta 768×512 y como máximo el 86 % de la ventana.
+            let (mw, mh) = theme::SPLASH_SIZE;
+            let k = (screen.width() * 0.86 / mw).min(screen.height() * 0.86 / mh).min(1.0);
+            let r = egui::Rect::from_center_size(screen.center(), vec2(mw * k, mh * k));
             p.image(sp.tex.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             // La barra crema de la imagen (x 6–94 %, y 80–94 %) lleva la firma de la marca.
             let bar = egui::Rect::from_min_max(pos2(r.min.x + r.width() * 0.059, r.min.y + r.height() * 0.799), pos2(r.min.x + r.width() * 0.943, r.min.y + r.height() * 0.942));
             let ink = Color32::from_rgb(0x2A, 0x24, 0x20);
             let ih = bar.height() * 0.62;
-            let iw = ih * theme::ISOTIPO_ASPECT;
-            let ir = egui::Rect::from_min_size(pos2(bar.min.x + 18.0, bar.center().y - ih / 2.0 - 2.0), vec2(iw, ih));
+            let ir = egui::Rect::from_min_size(pos2(bar.min.x + 18.0 * k, bar.center().y - ih / 2.0), vec2(ih * theme::ISOTIPO_ASPECT, ih));
             p.image(logo, ir, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             let mut job = egui::text::LayoutJob::default();
-            job.append("Leon", 0.0, egui::TextFormat { font_id: theme::brand(36.0), color: ink, ..Default::default() });
-            job.append("Wave", 0.0, egui::TextFormat { font_id: theme::brand(36.0), color: theme::BRONZE_DEEP, ..Default::default() });
+            job.append("Leon", 0.0, egui::TextFormat { font_id: theme::brand(36.0 * k), color: ink, ..Default::default() });
+            job.append("Wave", 0.0, egui::TextFormat { font_id: theme::brand(36.0 * k), color: theme::BRONZE_DEEP, ..Default::default() });
             let g = p.layout_job(job);
-            let gx = ir.max.x + 12.0;
-            p.galley(pos2(gx, bar.center().y - g.size().y / 2.0 - 2.0), g, ink);
-            p.text(pos2(bar.max.x - 18.0, bar.center().y - 10.0), Align2::RIGHT_CENTER, "Estación de trabajo de audio", FontId::proportional(13.0), theme::GRAY500);
-            p.text(pos2(bar.max.x - 18.0, bar.center().y + 8.0), Align2::RIGHT_CENTER, format!("v{} · cargando…", env!("CARGO_PKG_VERSION")), FontId::proportional(11.0), theme::GRAY500);
-            // Progreso
-            let track = egui::Rect::from_min_max(pos2(bar.min.x + 18.0, bar.max.y - 9.0), pos2(bar.max.x - 18.0, bar.max.y - 6.0));
-            p.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(0xE6, 0xDC, 0xCF));
-            p.rect_filled(egui::Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())), CornerRadius::same(2), theme::ORANGE);
+            p.galley(pos2(ir.max.x + 12.0 * k, bar.center().y - g.size().y / 2.0), g, ink);
+            p.text(pos2(bar.max.x - 18.0 * k, bar.center().y - 10.0 * k), Align2::RIGHT_CENTER, "Estación de trabajo de audio", FontId::proportional(13.0 * k), theme::GRAY500);
+            p.text(pos2(bar.max.x - 18.0 * k, bar.center().y + 8.0 * k), Align2::RIGHT_CENTER, format!("v{} · clic para continuar", env!("CARGO_PKG_VERSION")), FontId::proportional(11.0 * k), theme::GRAY500);
         });
-        ctx.request_repaint();
-        true
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dismiss = true;
+        }
+        if dismiss && !sp.hold {
+            self.splash = None;
+        }
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {

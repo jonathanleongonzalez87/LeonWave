@@ -35,14 +35,12 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
-    // La app arranca como pantalla de inicio sin bordes; al terminar pasa a la ventana normal.
+    // La pantalla de inicio se dibuja sobre la aplicación y se cierra con un clic.
     let splash = screenshot.is_none() || hold_splash;
-    let mut viewport = eframe::egui::ViewportBuilder::default().with_title("LeonWave — Estación de Trabajo de Audio Digital");
-    viewport = if splash {
-        viewport.with_decorations(false).with_inner_size([theme::SPLASH_SIZE.0, theme::SPLASH_SIZE.1])
-    } else {
-        viewport.with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0])
-    };
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("LeonWave — Estación de Trabajo de Audio Digital")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 600.0]);
     if let Some(icon) = theme::window_icon() {
         viewport = viewport.with_icon(icon);
     }
