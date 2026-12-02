@@ -39,7 +39,7 @@ Las pruebas del núcleo se corren con `cargo test`.
 
 ## Estado
 
-Primera versión (v0.1.0). Todavía **no** hay:
+Versión v0.2.0. Todavía **no** hay:
 
 - grabación desde el micrófono (el botón solo arma la grabación);
 - procesamiento real del EQ, el compresor y la reducción de ruido (se encienden y apagan, sin cambiar el sonido);
