@@ -149,6 +149,61 @@ impl Editor for InspectorEditor {
                         }
                     }
                 }
+                // Timecode SMPTE: tasa, inicio de sesión y salto a un código
+                ui.add_space(8.0);
+                theme::section(ui, "Código de tiempo");
+                {
+                    use crate::core::timecode as tcm;
+                    let rate = project.frame_rate;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cuadros").size(11.0).color(theme::GRAY300));
+                        egui::ComboBox::from_id_salt(("insp-fps", cx.area_id)).selected_text(format!("{} fps", rate.label())).show_ui(ui, |ui| {
+                            for r in tcm::ALL_RATES {
+                                if ui.selectable_label(r == rate, format!("{} fps", r.label())).clicked() && r != rate {
+                                    cx.invoke("core.transport.set_timecode", json!({"fps": r.label()}));
+                                }
+                            }
+                        });
+                    });
+                    let area = cx.area_id;
+                    let text_field = |ui: &mut egui::Ui, id: &str, label: &str, current: String, hint: &str| -> Option<String> {
+                        let nid = ui.id().with((id, area));
+                        let mut v: String = ui.ctx().data(|d| d.get_temp(nid)).unwrap_or_else(|| current.clone());
+                        let mut out = None;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).size(11.0).color(theme::GRAY300));
+                            let r = ui.add(egui::TextEdit::singleline(&mut v).desired_width(100.0).font(egui::TextStyle::Monospace).hint_text(hint));
+                            if r.changed() {
+                                ui.ctx().data_mut(|d| d.insert_temp(nid, v.clone()));
+                            }
+                            if r.lost_focus() {
+                                out = Some(v.clone());
+                                ui.ctx().data_mut(|d| d.remove::<String>(nid));
+                            }
+                        });
+                        out
+                    };
+                    if let Some(t) = text_field(ui, "tc-start", "Inicio de sesión", rate.format(project.tc_start), "01:00:00:00") {
+                        if t != rate.format(project.tc_start) {
+                            cx.invoke("core.transport.set_timecode", json!({"start": t}));
+                        }
+                    }
+                    if let Some(t) = text_field(ui, "tc-goto", "Ir a", String::new(), "HH:MM:SS:FF") {
+                        if !t.trim().is_empty() {
+                            cx.invoke("core.transport.goto_timecode", json!({"tc": t}));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let mut tc = cx.ctx.show_timecode;
+                        if ui.checkbox(&mut tc, "Contador y regla en timecode").changed() {
+                            cx.invoke("core.transport.time_display", json!({}));
+                        }
+                    });
+                    let mut sf = cx.ctx.snap_frames;
+                    if ui.checkbox(&mut sf, "Ajuste magnético por cuadro").changed() {
+                        cx.invoke("core.transport.snap_frames", json!({}));
+                    }
+                }
                 // Paneles aportados por addons
                 for pd in cx.registry.panels_for("inspector") {
                     ui.add_space(8.0);
