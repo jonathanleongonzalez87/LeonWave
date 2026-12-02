@@ -95,12 +95,16 @@ impl Addon for MultitrackModule {
                         continue;
                     }
                 };
+                if cx.project.loaded_frames() + d.l.len() > audio_io::PROJECT_FRAMES_BUDGET {
+                    fails.push(format!("{name}: no hay memoria suficiente para más audio"));
+                    continue;
+                }
                 let fid = cx.project.alloc_id();
                 let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+                let (src_channels, src_note) = (d.channels, d.note.clone());
                 let file = AudioFile::new(fid, &name, color, d.sample_rate, d.l, d.r);
                 let dur = file.duration();
-                cx.ctx.paths.insert(fid, path.to_path_buf());
-                cx.ctx.saved.insert(fid, file.version);
+                cx.ctx.register_source(fid, path, file.version, src_channels, src_note);
                 cx.project.files.push(file);
                 // La sesión crece (hasta 1024 compases) para que el audio entre completo.
                 let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;

@@ -24,6 +24,8 @@ use super::wav;
 pub const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Tope de duración al decodificar (≈ 40 min a 48 kHz estéreo, ~1 GB en memoria).
 pub const MAX_FRAMES: usize = 120_000_000;
+/// Tope de audio cargado en total en la sesión (≈ 2,4 GB en memoria).
+pub const PROJECT_FRAMES_BUDGET: usize = 300_000_000;
 /// Bitrate del MP3 que guarda el programa (kbps, constante).
 pub const MP3_KBPS: u32 = 256;
 /// Frecuencias de muestreo que admite el MP3.
@@ -59,6 +61,9 @@ impl Format {
 
 pub struct Decoded {
     pub sample_rate: u32,
+    /// Canales del archivo original y, si guardarlo de nuevo pierde algo, el aviso.
+    pub channels: usize,
+    pub note: Option<String>,
     pub l: Vec<f32>,
     pub r: Option<Vec<f32>>,
 }
@@ -83,21 +88,31 @@ pub fn read(path: &Path) -> Result<Decoded, String> {
         // WAV con el lector propio (PCM 8/16/24/32 y float); si no lo entiende, prueba el general.
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(w) = wav::read(&bytes) {
-                return finish(w.sample_rate, w.l, w.r);
+                let note = if w.float {
+                    Some("El original es WAV de coma flotante: al guardar pasa a PCM de 24 bits y los picos sobre 0 dBFS se recortan.".to_string())
+                } else if w.bits != 24 {
+                    Some(format!("El original es WAV de {} bits: al guardar pasa a PCM de 24 bits.", w.bits))
+                } else {
+                    None
+                };
+                return finish(w.sample_rate, w.channels, note, w.l, w.r);
             }
         }
     }
     decode(path)
 }
 
-fn finish(sample_rate: u32, l: Vec<f32>, r: Option<Vec<f32>>) -> Result<Decoded, String> {
+fn finish(sample_rate: u32, channels: usize, mut note: Option<String>, l: Vec<f32>, r: Option<Vec<f32>>) -> Result<Decoded, String> {
+    if channels > 2 {
+        note = Some(format!("Tiene {channels} canales y solo se usan los dos primeros: no se puede reemplazar el original."));
+    }
     if l.is_empty() {
         return Err("el archivo no contiene audio".into());
     }
     if l.len() > MAX_FRAMES {
         return Err("el audio es demasiado largo para abrirlo".into());
     }
-    Ok(Decoded { sample_rate, l, r })
+    Ok(Decoded { sample_rate, channels, note, l, r })
 }
 
 fn decode(path: &Path) -> Result<Decoded, String> {
@@ -118,6 +133,13 @@ fn decode(path: &Path) -> Result<Decoded, String> {
 
     let mut l: Vec<f32> = vec![];
     let mut r: Vec<f32> = vec![];
+    // Si la cabecera dice el largo, se rechaza antes de decodificar y se reserva de una vez.
+    if let Some(nf) = total_frames {
+        if nf as usize > MAX_FRAMES {
+            return Err("el audio es demasiado largo para abrirlo".into());
+        }
+        l.reserve_exact(nf as usize);
+    }
     let mut channels = 0usize;
     let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
@@ -182,18 +204,23 @@ fn decode(path: &Path) -> Result<Decoded, String> {
     if !(8_000..=384_000).contains(&sr) {
         return Err("frecuencia de muestreo fuera de rango".into());
     }
-    finish(sr, l, if channels >= 2 { Some(r) } else { None })
+    finish(sr, channels, None, l, if channels >= 2 { Some(r) } else { None })
 }
 
 /// Guarda audio según la extensión de `path` (.wav, .flac o .mp3). Devuelve el formato usado.
 /// `stereo = false` guarda un solo canal (el izquierdo).
 pub fn write(path: &Path, sr: u32, l: &[f32], r: &[f32], stereo: bool) -> Result<Format, String> {
     let fmt = Format::from_path(path).ok_or("elige una extensión .wav, .flac o .mp3")?;
-    let bytes = match fmt {
-        Format::Wav => wav::encode(sr, l, r),
-        Format::Flac => encode_flac(sr, l, r, stereo)?,
-        Format::Mp3 => encode_mp3(sr, l, r, stereo)?,
-    };
+    if l.is_empty() {
+        return Err("no hay audio para guardar".into());
+    }
+    // Un pánico del codificador no debe tumbar el programa con trabajo sin guardar.
+    let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match fmt {
+        Format::Wav => Ok(wav::encode(sr, l, r, stereo)),
+        Format::Flac => encode_flac(sr, l, r, stereo),
+        Format::Mp3 => encode_mp3(sr, l, r, stereo),
+    }))
+    .map_err(|_| "falló el codificador de audio".to_string())??;
     atomic_write(path, &bytes)?;
     Ok(fmt)
 }
@@ -258,21 +285,26 @@ fn encode_mp3(sr: u32, l: &[f32], r: &[f32], stereo: bool) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-/// Escribe a un temporal junto al destino y lo renombra: el archivo anterior solo se reemplaza
-/// cuando el nuevo está completo.
+/// Escribe a un temporal único junto al destino y lo renombra: el archivo anterior solo se
+/// reemplaza cuando el nuevo está completo. Nunca pisa un temporal ajeno.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
+    let mut created = false;
     let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created = true;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)
     })();
     if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
+        if created {
+            let _ = std::fs::remove_file(&tmp);
+        }
         return Err(format!("no se pudo guardar: {e}"));
     }
     Ok(())

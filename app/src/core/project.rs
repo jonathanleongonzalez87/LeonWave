@@ -165,6 +165,10 @@ impl Project {
     pub fn bar_len(&self) -> f64 {
         4.0 * 60.0 / self.tempo as f64
     }
+    /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
+    pub fn loaded_frames(&self) -> usize {
+        self.files.iter().map(|f| f.len()).sum()
+    }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id

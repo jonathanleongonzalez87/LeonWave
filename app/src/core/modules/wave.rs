@@ -7,7 +7,6 @@ use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
 use crate::core::project::{AudioFile, Marker, PALETTE};
-use crate::core::wav;
 
 pub struct WaveModule;
 
@@ -126,13 +125,16 @@ impl Addon for WaveModule {
         r.operator(op("import", "Importar audio", |cx, a| {
             let path = s(a, "path").ok_or("falta la ruta")?;
             let w = crate::core::audio_io::read(std::path::Path::new(path))?;
+            if cx.project.loaded_frames() + w.l.len() > crate::core::audio_io::PROJECT_FRAMES_BUDGET {
+                return Err("No hay memoria suficiente para abrir más audio: cierra archivos o abre una sesión nueva".into());
+            }
+            let (src_channels, src_note) = (w.channels, w.note.clone());
             let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
             let id = cx.project.alloc_id();
             let color = PALETTE[cx.project.files.len() % PALETTE.len()];
             let file = AudioFile::new(id, &name, color, w.sample_rate, w.l, w.r);
             let d = file.duration();
-            cx.ctx.paths.insert(id, std::path::PathBuf::from(path));
-            cx.ctx.saved.insert(id, file.version);
+            cx.ctx.register_source(id, std::path::Path::new(path), file.version, src_channels, src_note);
             cx.project.files.push(file);
             cx.ctx.active_file = id;
             cx.ctx.selection = (0.0, 0.0);

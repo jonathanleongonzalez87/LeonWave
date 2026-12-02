@@ -209,7 +209,9 @@ impl LeonWaveApp {
                 if op.undoable {
                     let coalesced = inv.coalesce.is_some() && self.history.undo.last().and_then(|e| e.coalesce.clone()) == inv.coalesce;
                     self.history.push(op.label.clone(), before, inv.coalesce.clone());
-                    self.edits += 1;
+                    if self.ctx.mode == EditMode::NonDestructive {
+                        self.edits += 1;
+                    }
                     self.mix_dirty = true;
                     if !coalesced {
                         self.log.push(LogKind::Op, format!("{} -> {}", op.id, if msg.is_empty() { &op.label } else { &msg }));
@@ -263,7 +265,9 @@ impl LeonWaveApp {
     fn undo(&mut self, now: f64) {
         match self.history.undo(&mut self.project) {
             Some(l) => {
-                self.edits += 1;
+                if self.ctx.mode == EditMode::NonDestructive {
+                    self.edits += 1;
+                }
                 self.mix_dirty = true;
                 self.log.push(LogKind::Op, format!("Deshacer: {l}"));
                 self.toast(format!("Deshacer: {l}"), now);
@@ -277,7 +281,9 @@ impl LeonWaveApp {
     fn redo(&mut self, now: f64) {
         match self.history.redo(&mut self.project) {
             Some(l) => {
-                self.edits += 1;
+                if self.ctx.mode == EditMode::NonDestructive {
+                    self.edits += 1;
+                }
                 self.mix_dirty = true;
                 self.log.push(LogKind::Op, format!("Rehacer: {l}"));
                 self.toast(format!("Rehacer: {l}"), now);
@@ -409,14 +415,14 @@ impl LeonWaveApp {
                 }
                 Request::Import => {
                     if let Some(paths) = rfd::FileDialog::new().add_filter("Audio (WAV, MP3, FLAC, OGG, M4A, AAC, AIFF)", crate::core::audio_io::OPEN_EXTS).pick_files() {
-                        for path in paths {
+                        for path in paths.into_iter().take(32) {
                             self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": path.to_string_lossy()}), coalesce: None }, now);
                         }
                     }
                 }
                 Request::Export => self.export(now),
                 Request::NewSession => {
-                    if self.is_dirty() {
+                    if self.unsaved() {
                         self.pending = Some(Pending::New);
                     } else {
                         self.new_session(now);
@@ -440,7 +446,7 @@ impl LeonWaveApp {
                 }
                 Request::OpenSession => {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Sesión de LeonWave", &["lwx"]).pick_file() {
-                        if self.is_dirty() {
+                        if self.unsaved() {
                             self.pending = Some(Pending::Open(path));
                         } else {
                             self.open_session(path, now);
@@ -473,7 +479,10 @@ impl LeonWaveApp {
         }
         let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         let mut skipped = 0;
-        for f in files {
+        if files.len() > 32 {
+            skipped += files.len() - 32;
+        }
+        for f in files.into_iter().take(32) {
             match f.path {
                 Some(p) if crate::core::audio_io::is_openable(&p) => {
                     self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
@@ -542,6 +551,11 @@ impl LeonWaveApp {
         self.edits = 0;
         self.saved_edits = 0;
         self.session_path = path;
+        self.ctx.paths.clear();
+        self.ctx.saved.clear();
+        self.ctx.src.clear();
+        self.overwrite_ok.clear();
+        self.overwrite_ask = None;
     }
 
     fn new_session(&mut self, now: f64) {
@@ -578,8 +592,9 @@ impl LeonWaveApp {
             Cancel,
         }
         let mut ans = Ans::None;
-        let files_mode = self.ctx.mode == EditMode::Destructive && matches!(self.pending, Some(Pending::Close));
         let dirty_names: Vec<String> = self.dirty_files().into_iter().map(|(_, n)| n).collect();
+        let files_mode = !dirty_names.is_empty();
+        let session_dirty = self.is_dirty();
         egui::Window::new("Cambios sin guardar").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             if files_mode {
                 ui.label("Estos archivos tienen cambios sin guardar:");
@@ -587,8 +602,9 @@ impl LeonWaveApp {
                     ui.label(RichText::new(format!("• {n}")).color(theme::CREAM));
                 }
                 ui.label(RichText::new("«Guardar» reemplaza los archivos originales.").size(10.5).color(theme::GRAY300));
-            } else {
-                ui.label(format!("«{}» tiene cambios sin guardar.", self.project.session_name));
+            }
+            if session_dirty {
+                ui.label(format!("La sesión «{}» tiene cambios sin guardar.", self.project.session_name));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -607,7 +623,7 @@ impl LeonWaveApp {
             return;
         }
         let Some(action) = self.pending.take() else { return };
-        let saved = ans != Ans::Save || if files_mode { self.save_all_files(now) } else { self.save_session(false, now) };
+        let saved = ans != Ans::Save || ((!files_mode || self.save_all_files(now)) && (!session_dirty || self.save_session(false, now)));
         if ans == Ans::Cancel || !saved {
             return;
         }
@@ -657,11 +673,7 @@ impl LeonWaveApp {
 
     /// Hay cambios sin guardar según la sala: archivos en Edición de Onda, sesión en Multipista.
     fn unsaved(&self) -> bool {
-        if self.ctx.mode == EditMode::Destructive {
-            !self.dirty_files().is_empty()
-        } else {
-            self.is_dirty()
-        }
+        !self.dirty_files().is_empty() || self.is_dirty()
     }
 
     /// Guarda el archivo activo. Sin `as_new`, reemplaza el original (con confirmación la primera vez).
@@ -675,7 +687,10 @@ impl LeonWaveApp {
         let existing = self.ctx.paths.get(&id).cloned().filter(|p| crate::core::audio_io::Format::from_path(p).is_some());
         let path = match (existing, as_new) {
             (Some(p), false) => {
-                if !self.overwrite_ok.contains(&id) {
+                if self.disk_changed(id) {
+                    self.overwrite_ok.remove(&id);
+                }
+                if self.replace_blocked(id) || !self.overwrite_ok.contains(&id) {
                     self.overwrite_ask = Some(id);
                     return false;
                 }
@@ -691,6 +706,20 @@ impl LeonWaveApp {
             }
         };
         self.write_file(id, path, now)
+    }
+
+    /// El archivo original cambió en disco desde que se abrió (otro programa lo modificó).
+    fn disk_changed(&self, id: u32) -> bool {
+        let Some(path) = self.ctx.paths.get(&id) else { return false };
+        match self.ctx.src.get(&id).and_then(|s| s.mtime) {
+            Some(m) => std::fs::metadata(path).and_then(|x| x.modified()).map(|now| now != m).unwrap_or(true),
+            None => false,
+        }
+    }
+
+    /// Reemplazar el original perdería canales (más de 2): solo «Guardar como».
+    fn replace_blocked(&self, id: u32) -> bool {
+        self.ctx.src.get(&id).map(|s| s.channels > 2).unwrap_or(false)
     }
 
     fn write_file(&mut self, id: u32, path: PathBuf, now: f64) -> bool {
@@ -710,6 +739,7 @@ impl LeonWaveApp {
                 }
                 self.ctx.saved.insert(id, version);
                 self.ctx.paths.insert(id, path.clone());
+                self.ctx.src.insert(id, crate::core::context::SrcInfo { channels: if stereo { 2 } else { 1 }, note: None, mtime: std::fs::metadata(&path).and_then(|m| m.modified()).ok() });
                 self.overwrite_ok.insert(id);
                 self.log.push(LogKind::Info, format!("Guardado {} ({})", path.display(), fmt.label()));
                 self.toast(format!("Guardado: {file_name} ({})", fmt.label()), now);
@@ -726,7 +756,7 @@ impl LeonWaveApp {
     /// Guarda todos los archivos con cambios (al cerrar). Los que no tienen archivo propio piden dónde.
     fn save_all_files(&mut self, now: f64) -> bool {
         for (id, _) in self.dirty_files() {
-            let path = self.ctx.paths.get(&id).cloned().filter(|p| crate::core::audio_io::Format::from_path(p).is_some());
+            let path = self.ctx.paths.get(&id).cloned().filter(|p| crate::core::audio_io::Format::from_path(p).is_some() && !self.replace_blocked(id) && !self.disk_changed(id));
             let path = match path {
                 Some(p) => p,
                 None => {
@@ -755,6 +785,9 @@ impl LeonWaveApp {
         let path = self.ctx.paths.get(&id).cloned().unwrap_or_default();
         let lossy = path.extension().map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false);
         let name = f.name.clone();
+        let note = self.ctx.src.get(&id).and_then(|s| s.note.clone());
+        let blocked = self.replace_blocked(id);
+        let changed = self.disk_changed(id);
         #[derive(PartialEq)]
         enum Ans {
             None,
@@ -770,9 +803,15 @@ impl LeonWaveApp {
             if lossy {
                 ui.label(RichText::new("Es un MP3: se vuelve a codificar y pierde algo de calidad.").color(theme::AMBER));
             }
+            if let Some(n) = &note {
+                ui.label(RichText::new(n).color(theme::AMBER));
+            }
+            if changed {
+                ui.label(RichText::new("Otro programa modificó este archivo después de abrirlo: reemplazarlo descartaría esos cambios.").color(theme::AMBER));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Reemplazar").clicked() {
+                if ui.add_enabled(!blocked, egui::Button::new("Reemplazar")).clicked() {
                     ans = Ans::Replace;
                 }
                 if ui.button("Guardar como...").clicked() {
@@ -787,6 +826,7 @@ impl LeonWaveApp {
             Ans::None => {}
             Ans::Replace => {
                 self.overwrite_ask = None;
+                self.ctx.src.entry(id).or_default().mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                 self.overwrite_ok.insert(id);
                 self.save_file(false, now);
             }
