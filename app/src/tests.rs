@@ -412,3 +412,52 @@ fn audio_aiff_se_abre() {
     assert!((d.l[1] - 0.5).abs() < 1e-3 && (d.l[2] + 0.5).abs() < 1e-3);
     assert!(d.r.is_none());
 }
+
+#[test]
+fn soltar_audio_en_pista_existente_y_crear_pistas_nuevas() {
+    use crate::core::audio_io;
+    let (reg, _host, _log) = setup();
+    let mut p = Project::empty();
+    let mut c = AppContext::default();
+    c.snap = false;
+    call(&reg, &mut p, &mut c, "core.mt.add_track", json!({})).unwrap();
+    let t0 = p.tracks[0].id;
+    let (l, r) = tono(44_100, 1.0);
+    let wav = tmp_path("soltar.wav");
+    let mp3 = tmp_path("soltar2.mp3");
+    audio_io::write(&wav, 44_100, &l, &r, true).unwrap();
+    audio_io::write(&mp3, 44_100, &l, &r, true).unwrap();
+    let junk = tmp_path("soltar3.mp3x");
+    std::fs::write(&junk, b"no es audio").unwrap();
+
+    // Sobre la pista existente: el primero va ahí y el segundo a una pista nueva.
+    let args = json!({"paths": [wav.to_string_lossy(), mp3.to_string_lossy()], "track": t0, "time": 2.0});
+    let msg = call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
+    assert!(msg.contains("2 archivo"), "{msg}");
+    assert_eq!(p.tracks.len(), 2);
+    assert_eq!(p.tracks[0].clips.len(), 1);
+    assert_eq!(p.tracks[0].clips[0].start, 2.0);
+    assert_eq!(p.tracks[1].clips.len(), 1);
+    assert_eq!(p.files.len(), 2);
+    assert_eq!(p.tracks[1].name, "soltar2");
+
+    // Sin pista de destino: crea una pista nueva.
+    let args = json!({"paths": [wav.to_string_lossy()], "track": null, "time": 0.0});
+    call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
+    assert_eq!(p.tracks.len(), 3);
+
+    // Un archivo que no es audio falla con mensaje y no cambia nada.
+    let before = p.files.len();
+    let args = json!({"paths": [junk.to_string_lossy()], "track": null, "time": 0.0});
+    assert!(call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).is_err());
+    assert_eq!(p.files.len(), before);
+
+    // La sesión crece si el audio es más largo que los compases disponibles.
+    let (ll, rr) = tono(8_000, 60.0);
+    let largo = tmp_path("largo.wav");
+    audio_io::write(&largo, 8_000, &ll, &rr, true).unwrap();
+    p.bars = 2;
+    let args = json!({"paths": [largo.to_string_lossy()], "track": null, "time": 0.0});
+    call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
+    assert!(p.session_len() >= 60.0, "sesión {}", p.session_len());
+}

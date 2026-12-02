@@ -425,6 +425,10 @@ impl LeonWaveApp {
                 Request::SaveSession => {
                     self.save_session(false, now);
                 }
+                Request::DropAudio { paths, track, time } => {
+                    let args = json!({"paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(), "track": track, "time": time});
+                    self.run(Invocation { op: "core.mt.drop_audio".into(), args, coalesce: None }, now);
+                }
                 Request::SaveFile => {
                     self.save_file(false, now);
                 }
@@ -448,6 +452,37 @@ impl LeonWaveApp {
         }
         if !self.requests.is_empty() {
             ctx.request_repaint();
+        }
+    }
+
+    /// Audio soltado fuera de las pistas del Multipista (o en cualquier otra sala): se abre en «Medios».
+    /// También muestra el aviso mientras se arrastra.
+    fn handle_leftover_drops(&mut self, ctx: &egui::Context, now: f64) {
+        if self.splash.is_some() {
+            return;
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let msg = if self.ctx.mode == EditMode::Destructive { "Suelta para abrir el audio" } else { "Suelta sobre una pista para colocarlo ahí, o debajo para crear una pista nueva" };
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("drop-hint")).fixed_pos(pos2(screen.center().x, screen.min.y + 96.0)).pivot(Align2::CENTER_TOP).interactable(false).order(egui::Order::Tooltip).show(ctx, |ui| {
+                egui::Frame::new().fill(theme::CREAM).corner_radius(CornerRadius::same(255)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                    ui.label(RichText::new(msg).size(12.0).color(theme::CARBON));
+                });
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        let mut skipped = 0;
+        for f in files {
+            match f.path {
+                Some(p) if crate::core::audio_io::is_openable(&p) => {
+                    self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
+                }
+                _ => skipped += 1,
+            }
+        }
+        if skipped > 0 {
+            self.toast(format!("{skipped} archivo(s) no son audio compatible (WAV, MP3, FLAC, OGG, M4A/AAC, AIFF)"), now);
         }
     }
 
@@ -1528,6 +1563,7 @@ impl eframe::App for LeonWaveApp {
                 self.pending = Some(Pending::Close);
             }
         }
+        self.handle_leftover_drops(ctx, now);
         self.pending_dialog(ctx, now);
         self.overwrite_dialog(ctx, now);
         let (label, dirty) = if self.ctx.mode == EditMode::Destructive {

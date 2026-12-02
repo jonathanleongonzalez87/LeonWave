@@ -5,7 +5,8 @@ use serde_json::Value;
 use super::{b, f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
-use crate::core::project::{Clip, Track, PALETTE};
+use crate::core::audio_io;
+use crate::core::project::{AudioFile, Clip, Track, PALETTE};
 
 pub struct MultitrackModule;
 
@@ -69,6 +70,64 @@ impl Addon for MultitrackModule {
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
         }).category("Multipista").shortcut("Ctrl+Shift+N"))?;
+
+        r.operator(op("drop_audio", "Soltar audio en la sesión", |cx, a| {
+            let paths: Vec<String> = a.get("paths").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            if paths.is_empty() {
+                return Err("no hay archivos para añadir".into());
+            }
+            if paths.len() > 32 {
+                return Err("demasiados archivos a la vez (máximo 32)".into());
+            }
+            let mut start = f(a, "time").unwrap_or(0.0).max(0.0);
+            if cx.ctx.snap {
+                start = snap_time(cx.project.session_len(), start);
+            }
+            let mut target = u(a, "track").filter(|t| cx.project.track(*t).is_some());
+            let (mut ok, mut fails) = (0, vec![]);
+            for p in &paths {
+                let path = std::path::Path::new(p);
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+                let d = match audio_io::read(path) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        fails.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                };
+                let fid = cx.project.alloc_id();
+                let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+                let file = AudioFile::new(fid, &name, color, d.sample_rate, d.l, d.r);
+                let dur = file.duration();
+                cx.ctx.paths.insert(fid, path.to_path_buf());
+                cx.ctx.saved.insert(fid, file.version);
+                cx.project.files.push(file);
+                // La sesión crece (hasta 1024 compases) para que el audio entre completo.
+                let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
+                cx.project.bars = cx.project.bars.max(need.min(1024));
+                let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Audio").chars().take(24).collect::<String>();
+                let tid = match target.take() {
+                    Some(t) => t,
+                    None => {
+                        let tid = cx.project.alloc_id();
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+                        tid
+                    }
+                };
+                let len = dur.min(cx.project.session_len() - start).max(0.1);
+                let cid = cx.project.alloc_id();
+                if let Some(t) = cx.project.track_mut(tid) {
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+                }
+                cx.ctx.selected_track = Some(tid);
+                cx.ctx.selected_clip = Some((tid, cid));
+                ok += 1;
+            }
+            if ok == 0 {
+                return Err(fails.join(" · "));
+            }
+            Ok(if fails.is_empty() { format!("{ok} archivo(s) añadido(s) a la sesión") } else { format!("{ok} añadido(s) · no se pudo abrir: {}", fails.join(" · ")) })
+        }).category("Multipista"))?;
 
         r.operator(op("add_clip", "Insertar clip del archivo activo", |cx, a| {
             let file_id = u(a, "file").unwrap_or(cx.ctx.active_file);

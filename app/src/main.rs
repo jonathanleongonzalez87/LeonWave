@@ -8,6 +8,7 @@ mod api;
 mod app;
 mod core;
 mod editors;
+mod platform;
 #[cfg(test)]
 mod tests;
 mod theme;
