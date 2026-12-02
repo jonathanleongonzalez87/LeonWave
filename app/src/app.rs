@@ -1457,11 +1457,20 @@ impl LeonWaveApp {
             egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new(fmt_time(self.ctx.playhead)).size(24.0).strong().monospace().color(theme::ORANGE));
+                    let rate = self.project.frame_rate;
+                    // En Edición de Onda el timecode cuenta desde el inicio del archivo; en Multipista, desde el inicio de sesión.
+                    let tc0 = if self.ctx.mode == EditMode::Destructive { [0; 4] } else { self.project.tc_start };
+                    let tc = self.ctx.show_timecode;
+                    let main = if tc { rate.format_at(self.ctx.playhead, tc0) } else { fmt_time(self.ctx.playhead) };
+                    let r = ui.add(egui::Label::new(RichText::new(main).size(24.0).strong().monospace().color(theme::ORANGE)).sense(egui::Sense::click())).on_hover_text("Clic: alternar segundos / timecode");
+                    if r.clicked() {
+                        self.requests.push(inv("core.transport.time_display"));
+                    }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if self.ctx.mode == EditMode::Destructive { "HMS · archivo" } else { "HMS · sesión" }).size(10.0).color(theme::GRAY300));
+                        let unit = if self.ctx.mode == EditMode::Destructive { "archivo" } else { "sesión" };
+                        ui.label(RichText::new(if tc { format!("TC {} fps · {unit}", rate.label()) } else { format!("HMS · {unit}") }).size(10.0).color(theme::GRAY300));
                         ui.add_space(14.0);
-                        ui.label(RichText::new(fmt_time(len)).size(10.0).color(theme::GRAY300));
+                        ui.label(RichText::new(if tc { rate.format_at(len, tc0) } else { fmt_time(len) }).size(10.0).color(theme::GRAY300));
                     });
                 });
             });

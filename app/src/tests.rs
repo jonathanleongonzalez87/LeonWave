@@ -42,6 +42,35 @@ fn normalize_hits_target_and_undo_restores() {
 }
 
 #[test]
+fn timecode_cambiar_tasa_conserva_posiciones_y_se_guarda() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    call(&reg, &mut p, &mut c, "core.transport.set_timecode", json!({"fps": "24", "start": "01:00:00:00"})).unwrap();
+    c.playhead = 12.5;
+    let clip_starts: Vec<f64> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.start)).collect();
+    assert_eq!(p.frame_rate.format_at(c.playhead, p.tc_start), "01:00:12:12");
+    call(&reg, &mut p, &mut c, "core.transport.set_timecode", json!({"fps": "25"})).unwrap();
+    assert_eq!(c.playhead, 12.5);
+    assert_eq!(clip_starts, p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.start)).collect::<Vec<_>>());
+    assert_eq!(p.frame_rate.format_at(c.playhead, p.tc_start), "01:00:12:12");
+    assert!(call(&reg, &mut p, &mut c, "core.transport.set_timecode", json!({"fps": "99"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.transport.set_timecode", json!({"start": "01:00:00:25"})).is_err());
+    call(&reg, &mut p, &mut c, "core.transport.set_timecode", json!({"fps": "29.97 DF", "start": "00:59:58;00"})).unwrap();
+    // Ir a un timecode: el cabezal cae en el tiempo real correcto.
+    call(&reg, &mut p, &mut c, "core.transport.goto_timecode", json!({"tc": "01:00:00;10"})).unwrap();
+    assert!((c.playhead - p.frame_rate.frames_to_seconds(p.frame_rate.tc_to_frames([1, 0, 0, 10]) - p.frame_rate.tc_to_frames([0, 59, 58, 0]))).abs() < 1e-9);
+    assert!(call(&reg, &mut p, &mut c, "core.transport.goto_timecode", json!({"tc": "23:00:00;00"})).is_err());
+    // Guardar y abrir conserva tasa e inicio.
+    let path = tmp_path("tc.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.frame_rate, crate::core::timecode::FrameRate::F2997Df);
+    assert_eq!(q.tc_start, [0, 59, 58, 0]);
+}
+
+#[test]
 fn amplify_3db_matches_original_preset() {
     // Amplify.xfm: "3dB Boost" = 141.254 %
     assert!((dsp::db_to_lin(3.0) * 100.0 - 141.254).abs() < 0.01);

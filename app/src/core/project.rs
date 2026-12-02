@@ -144,6 +144,9 @@ pub struct Project {
     pub fx_slots: Vec<FxSlot>,
     pub tempo: f32,
     pub bars: u32,
+    /// Tasa de cuadros de la sesión y timecode de su inicio (01:00:00:00 por defecto).
+    pub frame_rate: super::timecode::FrameRate,
+    pub tc_start: [u32; 4],
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
@@ -210,6 +213,8 @@ impl Project {
             ],
             tempo: 120.0,
             bars: 16,
+            frame_rate: Default::default(),
+            tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
         }
@@ -247,6 +252,8 @@ impl Project {
             ],
             tempo: 92.0,
             bars: 16,
+            frame_rate: Default::default(),
+            tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
         };
