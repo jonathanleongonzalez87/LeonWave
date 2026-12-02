@@ -1,0 +1,1667 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeonWave — Estación de Trabajo de Audio Digital</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            carbon: '#262626',
+            graphite900: '#1A1918',
+            graphite700: '#3A3633',
+            surface: '#2F2C2A',
+            orange: '#FD6724',
+            cream: '#F2E8DA',
+            sand: '#EFE7DC',
+            linen: '#E6DCCF',
+            bronze: '#C58F5E',
+            bronzeDeep: '#865632',
+            gray500: '#6B625A',
+            gray300: '#B5A898',
+            ink: '#2A2420'
+          },
+          fontFamily: {
+            display: ['"Space Grotesk"', 'sans-serif'],
+            sans: ['Inter', 'sans-serif']
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    /* Variables y utilidades táctiles + retícula sutil del manual de marca */
+    :root {
+      --grid-line: rgba(253, 103, 36, 0.05);
+      --grid-strong: rgba(253, 103, 36, 0.11);
+    }
+    body {
+      font-family: 'Inter', sans-serif;
+      background-color: #1A1918;
+      color: #F2E8DA;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    .brand-grid-subtle {
+      background-image:
+        linear-gradient(var(--grid-strong) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-strong) 1px, transparent 1px),
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: 140px 140px, 140px 140px, 28px 28px, 28px 28px;
+    }
+    /* Scrollbars oscuros estilizados */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #1A1918;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #3A3633;
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #C58F5E;
+    }
+    /* Fader vertical custom */
+    input[type="range"].daw-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"].daw-slider::-webkit-slider-runnable-track {
+      height: 4px;
+      border-radius: 999px;
+      background: #3A3633;
+    }
+    input[type="range"].daw-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #FD6724;
+      margin-top: -4px;
+      box-shadow: 0 0 0 2px #1A1918;
+      transition: transform 0.15s ease;
+    }
+    input[type="range"].daw-slider::-webkit-slider-thumb:hover {
+      transform: scale(1.2);
+    }
+    /* Fader Vertical Estilo Consola Mixer (Reaper / Audition con identidad LeonWave) */
+    .mixer-fader-track {
+      position: relative;
+      width: 24px;
+      height: 112px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      cursor: ns-resize;
+    }
+    .mixer-fader-slot {
+      position: relative;
+      width: 4px;
+      height: 100%;
+      background: #141312;
+      border: 1px solid rgba(242, 232, 218, 0.14);
+      border-radius: 999px;
+    }
+    .mixer-fader-cap {
+      position: absolute;
+      left: 50%;
+      transform: translate(-50%, 50%);
+      width: 20px;
+      height: 11px;
+      border-radius: 3px;
+      background: linear-gradient(180deg, #F2E8DA 0%, #C58F5E 52%, #865632 100%);
+      border: 1px solid #1A1918;
+      box-shadow: 0 2px 5px rgba(0, 0, 0, 0.65);
+    }
+  </style>
+</head>
+<body class="h-screen flex flex-col overflow-hidden bg-graphite900 text-cream">
+  <!-- Definición SVG del Isotipo Oficial LeonWave (Hexágono + Puma) -->
+  <svg class="hidden" aria-hidden="true">
+    <symbol id="leon-isotipo" viewBox="0 0 24 24">
+      <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M7.5 14.5c1.2-2.8 3.2-5.5 6.8-6.5l1.7 2.2-2.2 1.1 1.6 3.1h-2.3l-1.1-2.2-1.9 2.2H7.5z" fill="currentColor"/>
+    </symbol>
+  </svg>
+
+  <!-- 1. BARRA DE MENÚ SUPERIOR + IDENTIDAD LEONWAVE + SELECTOR DE ÁREA DE TRABAJO -->
+  <header class="bg-carbon border-b border-cream/10 flex flex-col shrink-0 z-20">
+    <!-- Fila 1: Barra de Menú de Aplicación Completa + Identidad LeonWave + Selector de Modo -->
+    <div class="h-10 px-3 flex items-center justify-between gap-3 border-b border-cream/10">
+      <div class="flex items-center gap-3 min-w-0">
+        <!-- Identidad LeonWave -->
+        <div class="flex items-center gap-2 select-none shrink-0" title="LeonWave DAW">
+          <svg class="w-6 h-6 text-orange shrink-0" aria-hidden="true">
+            <use href="#leon-isotipo"/>
+          </svg>
+          <div class="font-display text-base tracking-tight leading-none flex items-baseline">
+            <span class="font-bold text-cream">Leon</span><span class="font-medium text-bronze">Wave</span>
+          </div>
+        </div>
+
+        <!-- Barra de Menú Estilo DAW Profesional -->
+        <nav class="hidden md:flex items-center gap-0.5 text-[11px] text-gray300 select-none">
+          <button onclick="showToast('Archivo: Nuevo · Abrir · Guardar · Exportar WAV/MP3')" title="Archivo" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Archivo</button>
+          <button onclick="undoAction()" title="Edición: Deshacer · Rehacer · Cortar · Copiar · Pegar" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Edición</button>
+          <button onclick="switchMode('multitrack')" title="Multipista: Nueva Pista · Mezcla · Envolventes" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Multipista</button>
+          <button onclick="showToast('Clip: Dividir · Agrupar · Ganancia de Clip · Propiedades')" title="Clip" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Clip</button>
+          <button onclick="showToast('Secuencia: Insertar Silencio · Cuantizar · Marcadores')" title="Secuencia" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Secuencia</button>
+          <button onclick="applyEffect('normalize')" title="Efectos: Amplitud · Filtros y EQ · Tiempo y Tono · Ruido" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Efectos</button>
+          <button onclick="toggleSpectrum()" title="Vista: Forma de Onda · Espectro · Mezclador · Zoom" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Vista</button>
+          <button onclick="showToast('Transporte: Reproducir · Bucle · Sincronización')" title="Transporte" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Transporte</button>
+          <button onclick="showToast('Ventana: Archivos · Marcadores · Bastidor de Efectos · Niveles')" title="Ventana" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Ventana</button>
+          <button onclick="showToast('Ayuda: Atajos de Teclado y Manual LeonWave')" title="Ayuda" class="px-2 py-1 rounded hover:bg-surface hover:text-cream transition">Ayuda</button>
+        </nav>
+      </div>
+
+      <!-- SELECTOR PRINCIPAL DE ÁREA DE TRABAJO (EDICIÓN DE ONDA vs MULTIPISTA) -->
+      <div class="flex items-center bg-graphite900 p-0.5 rounded-md border border-cream/15 shadow-inner shrink-0">
+        <button id="btn-mode-waveform" onclick="switchMode('waveform')" title="Edición de Onda (Destructiva)"
+          class="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-display font-medium transition-all bg-orange text-carbon shadow-sm">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M2 12h2l2-5 3 10 3-14 3 16 3-11 2 4h2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Edición de Onda</span>
+        </button>
+
+        <button id="btn-mode-multitrack" onclick="switchMode('multitrack')" title="Multipista (No destructiva)"
+          class="flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-display font-medium transition-all text-gray300 hover:text-cream">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="10" height="4" rx="1"/>
+            <rect x="7" y="10" width="14" height="4" rx="1"/>
+            <rect x="4" y="16" width="12" height="4" rx="1"/>
+          </svg>
+          <span>Multipista</span>
+        </button>
+      </div>
+
+      <!-- Estado de Motor de Audio y Ecosistema -->
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="hidden xl:flex items-center gap-1.5 text-[10px] text-gray300 bg-graphite900 px-2 py-0.5 rounded border border-cream/10 tabular-nums" title="Frecuencia de muestreo y resolución de audio">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span>48.0 kHz · 24-bit</span>
+        </div>
+        <button onclick="showToast('Sincronizado con LeonRadio Broadcast Engine')" title="Enviar a LeonRadio"
+          class="w-7 h-7 rounded bg-surface hover:bg-graphite700 border border-bronze/30 text-bronze flex items-center justify-center transition">
+          <svg class="w-3.5 h-3.5 text-orange"><use href="#leon-isotipo"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Fila 2: Barra de Herramientas de Edición y Procesamiento (Solo Íconos; Etiqueta en Hover) -->
+    <div class="h-9 bg-surface px-3 flex items-center justify-between gap-2 text-xs">
+      <div class="flex items-center gap-1 overflow-x-auto">
+        <!-- Herramientas de Puntero / Edición -->
+        <button id="tool-select" onclick="setActiveTool('select')" title="Selección de Tiempo (T)"
+          class="tool-btn active w-7 h-7 rounded bg-orange/20 text-orange border border-orange/40 flex items-center justify-center shrink-0 transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4h14M12 4v16M5 20h14"/></svg>
+        </button>
+        <button id="tool-move" onclick="setActiveTool('move')" title="Mover / Desplazar Clips (V)"
+          class="tool-btn w-7 h-7 rounded hover:bg-graphite700 text-gray300 flex items-center justify-center shrink-0 transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M19 9l3 3-3 3M9 19l3 3 3-3M2 12h20M12 2v20"/></svg>
+        </button>
+        <button id="tool-razor" onclick="setActiveTool('razor')" title="Cuchilla / Dividir Clip (R)"
+          class="tool-btn w-7 h-7 rounded hover:bg-graphite700 text-gray300 flex items-center justify-center shrink-0 transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 3.5L20.5 9.5L8 22H2V16L14.5 3.5Z"/><path d="M12 6L18 12"/></svg>
+        </button>
+        <button onclick="undoAction()" title="Deshacer Última Acción (Ctrl+Z)"
+          class="w-7 h-7 rounded hover:bg-graphite700 text-gray300 hover:text-cream flex items-center justify-center shrink-0 transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>
+        </button>
+
+        <div class="h-4 w-[1px] bg-cream/15 mx-1 shrink-0"></div>
+
+        <!-- Herramientas Contextuales (Solo Íconos; Etiqueta en Hover) -->
+        <div id="contextual-tools" class="flex items-center gap-1 shrink-0">
+          <!-- Se inyecta dinámicamente según el modo -->
+        </div>
+      </div>
+
+      <!-- Controles de Ajuste (Snap) y Zoom (Solo Íconos; Etiqueta en Hover) -->
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btn-snap" onclick="toggleSnap()" title="Ajuste Magnético a Cuadrícula / Compás (S)"
+          class="w-7 h-7 rounded bg-bronze/20 text-bronze border border-bronze/40 flex items-center justify-center transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3v7a6 6 0 0 0 12 0V3"/><path d="M6 7h4"/><path d="M14 7h4"/></svg>
+        </button>
+        <div class="flex items-center bg-graphite900 rounded border border-cream/10 h-7 px-0.5">
+          <button onclick="changeZoom(-0.25)" title="Alejar Zoom" class="w-6 h-6 flex items-center justify-center text-gray300 hover:text-orange transition">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          </button>
+          <span id="zoom-label" title="Nivel de Zoom Actual" class="px-1.5 text-[10px] text-gray300 tabular-nums">100%</span>
+          <button onclick="changeZoom(0.25)" title="Acercar Zoom" class="w-6 h-6 flex items-center justify-center text-gray300 hover:text-orange transition">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 3. CUERPO PRINCIPAL DEL DAW (PANEL IZQUIERDO + LIENZO CENTRAL + BASTIDOR DE EFECTOS DERECHO) -->
+  <div class="flex-1 flex overflow-hidden min-h-0">
+
+    <!-- PANEL IZQUIERDO: EXPLORADOR DE ARCHIVOS Y MARCADORES -->
+    <aside class="w-56 lg:w-64 bg-carbon border-r border-cream/10 flex flex-col shrink-0 hidden md:flex">
+      <!-- Pestañas del Panel Izquierdo -->
+      <div class="flex border-b border-cream/10 text-xs font-display">
+        <button onclick="setLeftTab('files')" id="ltab-files" class="flex-1 py-2 text-center border-b-2 border-orange text-cream font-medium">Archivos</button>
+        <button onclick="setLeftTab('markers')" id="ltab-markers" class="flex-1 py-2 text-center border-b-2 border-transparent text-gray300 hover:text-cream">Marcadores</button>
+      </div>
+
+      <!-- Lista de Archivos de Sesión -->
+      <div id="left-panel-files" class="flex-1 overflow-y-auto p-2 space-y-1">
+        <div class="flex items-center justify-between px-2 py-1 text-[11px] text-gray300 uppercase tracking-wider font-display">
+          <span>Medios de Sesión</span>
+          <button onclick="addNewSessionClip()" class="text-orange hover:underline text-xs">+ Importar</button>
+        </div>
+
+        <div onclick="loadFileToWaveform(0)" class="file-item cursor-pointer p-2 rounded-lg bg-surface/80 border border-orange/40 flex items-center justify-between group">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-6 rounded-sm bg-orange shrink-0"></span>
+            <div class="truncate">
+              <p class="text-xs font-medium text-cream truncate">Locución_Principal_LeonRadio.wav</p>
+              <p class="text-[10px] text-gray300 tabular-nums">48kHz · Estéreo · 00:32.4</p>
+            </div>
+          </div>
+          <span class="text-[10px] text-orange opacity-0 group-hover:opacity-100">Abrir</span>
+        </div>
+
+        <div onclick="loadFileToWaveform(1)" class="file-item cursor-pointer p-2 rounded-lg hover:bg-surface border border-transparent flex items-center justify-between group transition">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-6 rounded-sm bg-bronze shrink-0"></span>
+            <div class="truncate">
+              <p class="text-xs font-medium text-cream truncate">Cortina_Intro_Synth.wav</p>
+              <p class="text-[10px] text-gray300 tabular-nums">48kHz · Estéreo · 00:18.0</p>
+            </div>
+          </div>
+          <span class="text-[10px] text-orange opacity-0 group-hover:opacity-100">Abrir</span>
+        </div>
+
+        <div onclick="loadFileToWaveform(2)" class="file-item cursor-pointer p-2 rounded-lg hover:bg-surface border border-transparent flex items-center justify-between group transition">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-6 rounded-sm bg-emerald-500 shrink-0"></span>
+            <div class="truncate">
+              <p class="text-xs font-medium text-cream truncate">Beat_LoFi_Cálido_92bpm.wav</p>
+              <p class="text-[10px] text-gray300 tabular-nums">48kHz · Estéreo · 00:45.0</p>
+            </div>
+          </div>
+          <span class="text-[10px] text-orange opacity-0 group-hover:opacity-100">Abrir</span>
+        </div>
+
+        <div onclick="loadFileToWaveform(3)" class="file-item cursor-pointer p-2 rounded-lg hover:bg-surface border border-transparent flex items-center justify-between group transition">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-6 rounded-sm bg-amber-400 shrink-0"></span>
+            <div class="truncate">
+              <p class="text-xs font-medium text-cream truncate">SFX_Transición_Puma.wav</p>
+              <p class="text-[10px] text-gray300 tabular-nums">48kHz · Mono · 00:04.2</p>
+            </div>
+          </div>
+          <span class="text-[10px] text-orange opacity-0 group-hover:opacity-100">Abrir</span>
+        </div>
+      </div>
+
+      <!-- Lista de Marcadores (Oculta por defecto) -->
+      <div id="left-panel-markers" class="flex-1 overflow-y-auto p-2 space-y-1 hidden">
+        <div class="px-2 py-1 text-[11px] text-gray300 uppercase tracking-wider font-display">Marcadores de Tiempo</div>
+        <div onclick="seekToPercent(0.12)" class="cursor-pointer p-2 rounded bg-surface/60 hover:bg-surface flex justify-between items-center text-xs">
+          <span class="text-bronze font-medium">M01 · Entrada Voz</span>
+          <span class="tabular-nums text-gray300">00:03.84</span>
+        </div>
+        <div onclick="seekToPercent(0.45)" class="cursor-pointer p-2 rounded bg-surface/60 hover:bg-surface flex justify-between items-center text-xs">
+          <span class="text-bronze font-medium">M02 · Pico Dinámico</span>
+          <span class="tabular-nums text-gray300">00:14.40</span>
+        </div>
+        <div onclick="seekToPercent(0.78)" class="cursor-pointer p-2 rounded bg-surface/60 hover:bg-surface flex justify-between items-center text-xs">
+          <span class="text-bronze font-medium">M03 · Cierre Sello</span>
+          <span class="tabular-nums text-gray300">00:24.96</span>
+        </div>
+      </div>
+
+      <!-- Resumen de Modo Actual (Educativo / Técnico) -->
+      <div class="p-3 m-2 rounded-xl bg-graphite900 border border-cream/10 text-[11px] space-y-1">
+        <div class="flex items-center justify-between">
+          <span id="badge-edit-type" class="font-display font-bold text-orange uppercase tracking-wider">MODO DESTRUCTIVO</span>
+          <span class="text-gray300">PCM 24b</span>
+        </div>
+        <p id="desc-edit-type" class="text-gray300 leading-relaxed">
+          Altera directamente las muestras del archivo activo. Ideal para limpieza espectral, cortes exactos y normalización.
+        </p>
+      </div>
+    </aside>
+
+    <!-- ÁREA CENTRAL DE TRABAJO (CAMBIA ENTRE EDICIÓN DE ONDA Y MULTIPISTA) -->
+    <main class="flex-1 flex flex-col min-w-0 bg-graphite900 brand-grid-subtle relative overflow-hidden">
+
+      <!-- VISTA 1: EDICIÓN DE ONDA (EDICIÓN DESTRUCTIVA) -->
+      <section id="view-waveform" class="flex-1 flex flex-col min-h-0">
+        <!-- Cabecera del Archivo Activo en Edición de Onda -->
+        <div class="h-8 bg-carbon/90 border-b border-cream/10 px-3 flex items-center justify-between text-xs shrink-0">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="px-1.5 py-0.5 rounded bg-orange/20 text-orange font-display font-bold text-[10px]">WAV</span>
+            <span id="active-wav-title" class="font-medium text-cream truncate">Locución_Principal_LeonRadio.wav</span>
+            <span id="dirty-indicator" class="hidden text-[10px] text-amber-400 font-medium">● Modificado</span>
+          </div>
+          <div class="flex items-center gap-3 text-[11px] text-gray300 tabular-nums shrink-0">
+            <span>Selección: <strong id="sel-range-display" class="text-cream">00:08.10 — 00:15.55</strong></span>
+            <button onclick="toggleSpectrum()" id="btn-spectrum" class="px-2 py-0.5 rounded bg-surface hover:bg-graphite700 text-bronze border border-bronze/30 transition">
+              Espectro: ON
+            </button>
+          </div>
+        </div>
+
+        <!-- Regla de Tiempo Superior -->
+        <div class="h-6 bg-graphite900 border-b border-cream/15 relative shrink-0">
+          <canvas id="wave-ruler-canvas" class="w-full h-full block"></canvas>
+        </div>
+
+        <!-- Lienzo Principal de Forma de Onda Estéreo (Canal L y Canal R) -->
+        <div class="flex-1 relative min-h-0 flex flex-col" id="waveform-container">
+          <canvas id="waveform-canvas" class="w-full h-full block cursor-text"></canvas>
+          <!-- Etiquetas de Canal L / R -->
+          <div class="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-graphite900/80 text-[10px] font-display text-gray300 pointer-events-none border border-cream/10">L · Canal Izquierdo</div>
+          <div class="absolute top-1/2 mt-2 left-2 px-1.5 py-0.5 rounded bg-graphite900/80 text-[10px] font-display text-gray300 pointer-events-none border border-cream/10">R · Canal Derecho</div>
+        </div>
+
+        <!-- Panel Inferior de Análisis Espectral (FFT) -->
+        <div id="spectrum-panel" class="h-28 bg-graphite900 border-t border-cream/15 relative shrink-0">
+          <canvas id="spectrum-canvas" class="w-full h-full block"></canvas>
+          <div class="absolute top-1.5 left-2 px-1.5 py-0.5 rounded bg-graphite900/85 text-[10px] font-display text-bronze pointer-events-none">
+            Vista Espectral de Frecuencias (0 Hz — 22.05 kHz)
+          </div>
+        </div>
+      </section>
+
+      <!-- VISTA 2: MULTIPISTA (EDICIÓN NO DESTRUCTIVA) -->
+      <section id="view-multitrack" class="flex-1 flex flex-col min-h-0 hidden">
+        <!-- Cabecera de Sesión Multipista -->
+        <div class="h-8 bg-carbon/90 border-b border-cream/10 px-3 flex items-center justify-between text-xs shrink-0">
+          <div class="flex items-center gap-2">
+            <span class="px-1.5 py-0.5 rounded bg-bronze/20 text-bronze font-display font-bold text-[10px]">SESIÓN .LWX</span>
+            <span class="font-medium text-cream">Episodio_04_LeonRadio_Mix.lwx</span>
+          </div>
+          <div class="flex items-center gap-2 sm:gap-3 text-[11px] text-gray300 tabular-nums">
+            <span class="hidden sm:inline">Tempo: <strong class="text-cream">92 BPM</strong></span>
+            <button onclick="addNewTrack()" class="px-2 py-0.5 rounded bg-surface hover:bg-graphite700 text-bronze border border-bronze/30 font-display font-medium transition">
+              + Añadir Pista
+            </button>
+            <button onclick="addMultitrackClip()" class="px-2 py-0.5 rounded bg-orange text-carbon font-display font-medium hover:opacity-90 transition">
+              + Nuevo Clip
+            </button>
+          </div>
+        </div>
+
+        <!-- Área Dividida Superior: Controles de Pista a la Izquierda + Línea de Tiempo con Clips Arrastrables -->
+        <div class="flex-1 flex overflow-hidden min-h-0">
+          <!-- Cabeceras de Pistas (Track Headers) -->
+          <div class="w-56 sm:w-64 bg-carbon border-r border-cream/15 flex flex-col shrink-0 z-10">
+            <div class="h-6 border-b border-cream/15 px-3 flex items-center justify-between text-[10px] font-display text-gray300 uppercase">
+              <span id="track-count-label">Pistas (4)</span>
+              <span>M · S · R</span>
+            </div>
+            <div id="track-headers-list" class="flex-1 overflow-y-auto divide-y divide-cream/10">
+              <!-- Se renderizan dinámicamente las pistas -->
+            </div>
+          </div>
+
+          <!-- Lienzo de Línea de Tiempo No Destructiva -->
+          <div class="flex-1 flex flex-col min-w-0 relative overflow-hidden" id="mt-timeline-area">
+            <!-- Regla Multipista -->
+            <div class="h-6 bg-graphite900 border-b border-cream/15 shrink-0">
+              <canvas id="mt-ruler-canvas" class="w-full h-full block"></canvas>
+            </div>
+            <!-- Pistas y Clips interactivos -->
+            <div id="mt-lanes-container" class="flex-1 relative overflow-y-auto divide-y divide-cream/10">
+              <!-- Se renderizan carriles con clips arrastrables y envolventes -->
+            </div>
+            <!-- Cabezal de Reproducción (Playhead) Vertical Naranja -->
+            <div id="mt-playhead" class="absolute top-0 bottom-0 w-[2px] bg-orange pointer-events-none z-20" style="left: 18%;">
+              <div class="w-3 h-3 -ml-[5px] bg-orange rotate-45 transform origin-center"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CONSOLA MEZCLADORA INFERIOR (MIXER CON FADERS VERTICALES POR CADA PISTA CREADA + MASTER A LA DERECHA) -->
+        <div id="mt-mixer-panel" class="h-56 bg-carbon border-t-2 border-cream/15 flex flex-col shrink-0 z-10">
+          <!-- Barra Título del Mixer -->
+          <div class="h-6 bg-graphite900/95 border-b border-cream/10 px-3 flex items-center justify-between text-[10px] font-display uppercase tracking-wider text-gray300 shrink-0">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-orange"></span>
+              <span class="text-cream font-bold">Mezclador de Pistas (Consola de Canales)</span>
+            </div>
+            <span class="tabular-nums text-bronze">Faders VCA · Paneo L/R · Fase · FX</span>
+          </div>
+
+          <!-- Contenedor Horizontal de Tiras de Canal (Pistas dinámicas a la izquierda + Master fijo a la derecha) -->
+          <div class="flex-1 flex overflow-hidden bg-graphite900/60">
+            <!-- Tiras de Canal Dinámicas (1 por cada pista creada, con scroll horizontal) -->
+            <div id="mixer-channels-list" class="flex-1 flex items-stretch overflow-x-auto overflow-y-hidden divide-x divide-cream/10">
+              <!-- Se renderizan dinámicamente las tiras de canal con su fader y parámetros -->
+            </div>
+
+            <!-- Canal MASTER Fijo a la Derecha -->
+            <div class="w-24 bg-carbon border-l-2 border-bronze/40 p-1.5 flex flex-col justify-between shrink-0 select-none">
+              <div class="flex items-center justify-between text-[9px] font-display text-gray300">
+                <span>CENTER</span>
+                <span id="master-fader-db" class="text-orange font-bold tabular-nums">0.0dB</span>
+              </div>
+
+              <!-- Cuerpo del Fader Master + Vúmetro Dual -->
+              <div class="flex-1 flex items-center justify-center gap-1.5 my-1">
+                <!-- Escala dB -->
+                <div class="h-28 flex flex-col justify-between text-[8px] text-gray500 tabular-nums text-right pr-0.5">
+                  <span>+6</span>
+                  <span>0</span>
+                  <span>-6</span>
+                  <span>-12</span>
+                  <span>-24</span>
+                  <span>-48</span>
+                  <span>-∞</span>
+                </div>
+                <!-- Vúmetro Estéreo Vertical -->
+                <div class="h-28 w-2.5 bg-graphite900 rounded-sm border border-cream/10 p-[1px] flex gap-[1px]">
+                  <div class="flex-1 flex flex-col justify-end bg-black/40">
+                    <div id="mixer-master-meter-l" class="w-full bg-gradient-to-t from-emerald-400 via-bronze to-orange transition-all duration-75" style="height: 68%;"></div>
+                  </div>
+                  <div class="flex-1 flex flex-col justify-end bg-black/40">
+                    <div id="mixer-master-meter-r" class="w-full bg-gradient-to-t from-emerald-400 via-bronze to-orange transition-all duration-75" style="height: 64%;"></div>
+                  </div>
+                </div>
+                <!-- Fader Vertical Master -->
+                <div class="mixer-fader-track" onmousedown="startMasterFaderDrag(event)">
+                  <div class="mixer-fader-slot">
+                    <div id="master-fader-cap" class="mixer-fader-cap" style="bottom: 75%;"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pie Canal Master -->
+              <div class="bg-graphite900 rounded px-1.5 py-0.5 text-center border border-cream/10">
+                <span class="font-display font-bold text-[10px] tracking-wider text-cream">MASTER</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- PANEL DERECHO: BASTIDOR DE EFECTOS (EFFECTS RACK) Y PROPIEDADES -->
+    <aside class="w-64 bg-carbon border-l border-cream/10 flex flex-col shrink-0 hidden lg:flex">
+      <div class="p-3 border-b border-cream/10 flex items-center justify-between">
+        <span class="font-display font-bold text-xs uppercase tracking-wider text-cream">Bastidor de Efectos</span>
+        <span id="rack-mode-tag" class="text-[10px] px-2 py-0.5 rounded-full bg-orange/20 text-orange font-display">Directo</span>
+      </div>
+
+      <div class="flex-1 overflow-y-auto p-3 space-y-3">
+        <!-- Slots de Efectos -->
+        <div class="space-y-1.5" id="effects-slots">
+          <div class="p-2.5 rounded-xl bg-surface border border-cream/10 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <input type="checkbox" checked onchange="toggleFxSlot(this)" class="accent-orange rounded">
+              <div>
+                <p class="text-xs font-display font-medium text-cream">EQ Paramétrico 5-Bandas</p>
+                <p class="text-[10px] text-gray300">Realce Vocal +2.5 dB @ 3.2 kHz</p>
+              </div>
+            </div>
+            <span class="text-xs text-bronze">●</span>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-surface border border-cream/10 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <input type="checkbox" checked onchange="toggleFxSlot(this)" class="accent-orange rounded">
+              <div>
+                <p class="text-xs font-display font-medium text-cream">Compresor Dinámico Studio</p>
+                <p class="text-[10px] text-gray300">Ratio 4:1 · Umbral -16 dB</p>
+              </div>
+            </div>
+            <span class="text-xs text-bronze">●</span>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-surface border border-cream/10 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <input type="checkbox" onchange="toggleFxSlot(this)" class="accent-orange rounded">
+              <div>
+                <p class="text-xs font-display font-medium text-cream">Reducción de Ruido Adaptativa</p>
+                <p class="text-[10px] text-gray300">Atenuación -18 dB · FFT 2048</p>
+              </div>
+            </div>
+            <span class="text-xs text-gray500">○</span>
+          </div>
+        </div>
+
+        <!-- Botones de Procesamiento Rápido -->
+        <div class="pt-2 border-t border-cream/10 space-y-2">
+          <p class="text-[11px] font-display text-gray300 uppercase tracking-wider">Procesos Rápidos</p>
+          <div class="grid grid-cols-2 gap-1.5">
+            <button onclick="applyEffect('normalize')" class="p-2 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 text-xs text-left transition">
+              <span class="block font-display font-medium text-cream">Normalizar</span>
+              <span class="text-[10px] text-gray300">-1.0 dBFS</span>
+            </button>
+            <button onclick="applyEffect('fadein')" class="p-2 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 text-xs text-left transition">
+              <span class="block font-display font-medium text-cream">Fade In</span>
+              <span class="text-[10px] text-gray300">Curva Log</span>
+            </button>
+            <button onclick="applyEffect('fadeout')" class="p-2 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 text-xs text-left transition">
+              <span class="block font-display font-medium text-cream">Fade Out</span>
+              <span class="text-[10px] text-gray300">Curva Exp</span>
+            </button>
+            <button onclick="applyEffect('silence')" class="p-2 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 text-xs text-left transition">
+              <span class="block font-display font-medium text-cream">Silenciar</span>
+              <span class="text-[10px] text-gray300">-∞ dB</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Control de Ganancia Maestra / Clip -->
+        <div class="p-3 rounded-xl bg-graphite900 border border-cream/10 space-y-2">
+          <div class="flex justify-between text-xs">
+            <span class="text-gray300">Ganancia de Salida</span>
+            <span id="gain-value" class="font-display font-bold text-orange tabular-nums">+0.0 dB</span>
+          </div>
+          <input type="range" min="-24" max="12" step="0.5" value="0" oninput="updateGain(this.value)" class="w-full daw-slider">
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- 4. BARRA INFERIOR DE TRANSPORTE Y MEDIDORES DE NIVEL (VÚMETROS ESTÉREO) -->
+  <footer class="h-16 bg-carbon border-t border-cream/15 px-4 flex items-center justify-between gap-4 shrink-0 z-20">
+    <!-- Botones de Transporte -->
+    <div class="flex items-center gap-1.5">
+      <button onclick="stopPlayback()" title="Detener (Espacio)"
+        class="w-9 h-9 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 flex items-center justify-center text-cream transition">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+      </button>
+
+      <button id="btn-play" onclick="togglePlay()" title="Reproducir / Pausar (Espacio)"
+        class="w-11 h-9 rounded-lg bg-orange hover:brightness-110 text-carbon flex items-center justify-center shadow-md transition">
+        <svg id="icon-play" class="w-5 h-5 ml-0.5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+        <svg id="icon-pause" class="w-5 h-5 hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+      </button>
+
+      <button onclick="seekToPercent(0)" title="Ir al Inicio"
+        class="w-9 h-9 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 flex items-center justify-center text-gray300 hover:text-cream transition">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+      </button>
+
+      <button id="btn-loop" onclick="toggleLoop()" title="Bucle de Reproducción (L)"
+        class="w-9 h-9 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 flex items-center justify-center text-gray300 transition">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+      </button>
+
+      <button id="btn-rec" onclick="toggleRecord()" title="Grabar Audio (Shift+R)"
+        class="w-9 h-9 rounded-lg bg-surface hover:bg-graphite700 border border-cream/10 flex items-center justify-center text-red-400 transition">
+        <span class="w-3 h-3 rounded-full bg-red-500"></span>
+      </button>
+    </div>
+
+    <!-- Pantalla Digital de Código de Tiempo (Timecode) -->
+    <div class="flex items-center gap-4 bg-graphite900 px-4 py-1.5 rounded-xl border border-cream/15 shadow-inner">
+      <div>
+        <div id="timecode-display" class="font-display font-bold text-xl sm:text-2xl tracking-tight text-orange tabular-nums leading-none">
+          00:05.76
+        </div>
+        <div class="text-[10px] text-gray300 flex justify-between mt-0.5 tabular-nums">
+          <span>HMS · 48kHz</span>
+          <span id="duration-display">00:32.40</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Medidor de Niveles Master Estéreo (dBFS) -->
+    <div class="hidden sm:flex flex-col justify-center w-56 lg:w-72 gap-1">
+      <div class="flex justify-between text-[10px] text-gray300 font-display tabular-nums">
+        <span>NIVEL MASTER (dBFS)</span>
+        <span id="db-readout" class="text-cream">-6.2 dB</span>
+      </div>
+      <!-- Canal L -->
+      <div class="h-2 bg-graphite900 rounded-full overflow-hidden p-[1px] border border-cream/10 flex items-center">
+        <div id="meter-l" class="h-full rounded-full transition-all duration-75"
+          style="width: 72%; background: linear-gradient(90deg, #34d399 0%, #c58f5e 75%, #fd6724 95%);"></div>
+      </div>
+      <!-- Canal R -->
+      <div class="h-2 bg-graphite900 rounded-full overflow-hidden p-[1px] border border-cream/10 flex items-center">
+        <div id="meter-r" class="h-full rounded-full transition-all duration-75"
+          style="width: 68%; background: linear-gradient(90deg, #34d399 0%, #c58f5e 75%, #fd6724 95%);"></div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Toast de Notificación No Intrusivo (Reemplaza cualquier alert) -->
+  <div id="daw-toast" class="fixed bottom-20 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full bg-cream text-carbon font-display font-medium text-xs shadow-xl opacity-0 pointer-events-none transition-all duration-200 z-50">
+    Mensaje del sistema
+  </div>
+
+  <script>
+    // =========================================================================
+    // ESTADO GLOBAL DEL DAW LEONWAVE
+    // =========================================================================
+    const state = {
+      mode: 'waveform', // 'waveform' (Destructivo) | 'multitrack' (No destructivo)
+      activeTool: 'select',
+      isPlaying: false,
+      isLooping: false,
+      isRecording: false,
+      showSpectrum: true,
+      snapEnabled: true,
+      zoom: 1.0,
+      playhead: 0.18, // 0.0 a 1.0
+      selection: { start: 0.25, end: 0.48 }, // Rango seleccionado en Edición de Onda
+      isDraggingSelection: false,
+      gainDb: 0,
+      activeFileIndex: 0,
+      undoStack: [],
+      files: [
+        { name: 'Locución_Principal_LeonRadio.wav', duration: 32.4, color: '#FD6724', seed: 1.1 },
+        { name: 'Cortina_Intro_Synth.wav', duration: 18.0, color: '#C58F5E', seed: 2.4 },
+        { name: 'Beat_LoFi_Cálido_92bpm.wav', duration: 45.0, color: '#10B981', seed: 3.7 },
+        { name: 'SFX_Transición_Puma.wav', duration: 4.2, color: '#F59E0B', seed: 5.2 }
+      ],
+      // Datos reales de amplitud para edición destructiva
+      waveDataL: new Float32Array(600),
+      waveDataR: new Float32Array(600),
+      // Pistas para el modo Multipista (Edición No Destructiva)
+      masterVol: 0.75,
+      tracks: [
+        {
+          id: 1, name: 'Locución', color: '#FD6724', mute: false, solo: false, arm: true, fx: true, phase: false, pan: 0, vol: 0.80,
+          clips: [
+            { id: 'c1', title: 'Intro_Voz_Toma1', start: 0.04, width: 0.34, gain: 1.0 },
+            { id: 'c2', title: 'Desarrollo_BloqueA', start: 0.44, width: 0.42, gain: 1.0 }
+          ]
+        },
+        {
+          id: 2, name: 'Cortina Synth', color: '#C58F5E', mute: false, solo: false, arm: false, fx: true, phase: false, pan: -15, vol: 0.65,
+          clips: [
+            { id: 'c3', title: 'Cortina_Intro_Synth', start: 0.01, width: 0.48, gain: 0.75 },
+            { id: 'c4', title: 'Outro_Ambiente', start: 0.72, width: 0.25, gain: 0.85 }
+          ]
+        },
+        {
+          id: 3, name: 'Beat LoFi', color: '#10B981', mute: false, solo: false, arm: false, fx: false, phase: false, pan: 10, vol: 0.74,
+          clips: [
+            { id: 'c5', title: 'Beat_LoFi_92bpm_Loop', start: 0.12, width: 0.76, gain: 0.9 }
+          ]
+        },
+        {
+          id: 4, name: 'SFX Puma', color: '#F59E0B', mute: false, solo: false, arm: false, fx: true, phase: false, pan: 0, vol: 0.85,
+          clips: [
+            { id: 'c6', title: 'Impacto_LeonWave', start: 0.38, width: 0.08, gain: 1.0 },
+            { id: 'c7', title: 'Sello_Final_Puma', start: 0.88, width: 0.09, gain: 1.0 }
+          ]
+        }
+      ]
+    };
+
+    // =========================================================================
+    // GENERACIÓN DE DATOS DE FORMA DE ONDA REALISTAS
+    // =========================================================================
+    function generateWaveData(seed = 1.1) {
+      const len = state.waveDataL.length;
+      for (let i = 0; i < len; i++) {
+        const t = i / len;
+        // Envolvente tipo locución con frases y pausas naturales
+        const phraseEnv = Math.max(0.04, Math.abs(Math.sin(t * Math.PI * (5 + seed))) * Math.cos(t * Math.PI * 11 * seed));
+        const transient = Math.sin(i * 0.45 * seed) * 0.5 + Math.cos(i * 1.13) * 0.35 + (Math.random() - 0.5) * 0.3;
+        const val = Math.max(-0.95, Math.min(0.95, phraseEnv * transient * 1.35));
+        state.waveDataL[i] = val;
+        state.waveDataR[i] = val * (0.9 + 0.15 * Math.sin(i * 0.2));
+      }
+    }
+
+    function saveUndoSnapshot() {
+      state.undoStack.push({
+        L: new Float32Array(state.waveDataL),
+        R: new Float32Array(state.waveDataR)
+      });
+      if (state.undoStack.length > 15) state.undoStack.shift();
+    }
+
+    function undoAction() {
+      if (state.mode === 'waveform' && state.undoStack.length > 0) {
+        const prev = state.undoStack.pop();
+        state.waveDataL = prev.L;
+        state.waveDataR = prev.R;
+        drawWaveformView();
+        showToast('Deshacer: Restaurado estado anterior de la onda');
+      } else {
+        showToast('No hay más acciones para deshacer');
+      }
+    }
+
+    // =========================================================================
+    // CAMBIO ENTRE ÁREAS DE TRABAJO (EDICIÓN DE ONDA vs MULTIPISTA)
+    // =========================================================================
+    function switchMode(newMode) {
+      state.mode = newMode;
+      const btnWave = document.getElementById('btn-mode-waveform');
+      const btnMulti = document.getElementById('btn-mode-multitrack');
+      const viewWave = document.getElementById('view-waveform');
+      const viewMulti = document.getElementById('view-multitrack');
+      const badgeType = document.getElementById('badge-edit-type');
+      const descType = document.getElementById('desc-edit-type');
+      const rackTag = document.getElementById('rack-mode-tag');
+
+      if (newMode === 'waveform') {
+        btnWave.className = 'flex items-center gap-2 px-3 py-1 rounded-md text-xs font-display font-medium transition-all bg-orange text-carbon shadow-sm';
+        btnMulti.className = 'flex items-center gap-2 px-3 py-1 rounded-md text-xs font-display font-medium transition-all text-gray300 hover:text-cream';
+        viewWave.classList.remove('hidden');
+        viewMulti.classList.add('hidden');
+        badgeType.textContent = 'MODO DESTRUCTIVO';
+        badgeType.className = 'font-display font-bold text-orange uppercase tracking-wider';
+        descType.textContent = 'Altera directamente las muestras del archivo activo. Ideal para limpieza espectral, cortes exactos y normalización.';
+        rackTag.textContent = 'Directo (Destructivo)';
+        rackTag.className = 'text-[10px] px-2 py-0.5 rounded-full bg-orange/20 text-orange font-display';
+        renderContextualToolbar();
+        resizeAllCanvases();
+      } else {
+        btnMulti.className = 'flex items-center gap-2 px-3 py-1 rounded-md text-xs font-display font-medium transition-all bg-orange text-carbon shadow-sm';
+        btnWave.className = 'flex items-center gap-2 px-3 py-1 rounded-md text-xs font-display font-medium transition-all text-gray300 hover:text-cream';
+        viewMulti.classList.remove('hidden');
+        viewWave.classList.add('hidden');
+        badgeType.textContent = 'NO DESTRUCTIVO';
+        badgeType.className = 'font-display font-bold text-bronze uppercase tracking-wider';
+        descType.textContent = 'Mezcla clips, automatiza volúmenes y aplica efectos en tiempo real sin modificar los archivos WAV originales.';
+        rackTag.textContent = 'Inserción (Tiempo Real)';
+        rackTag.className = 'text-[10px] px-2 py-0.5 rounded-full bg-bronze/20 text-bronze font-display';
+        renderContextualToolbar();
+        renderMultitrackWorkspace();
+        resizeAllCanvases();
+      }
+    }
+
+    function renderContextualToolbar() {
+      const container = document.getElementById('contextual-tools');
+      if (state.mode === 'waveform') {
+        container.innerHTML = `
+          <button onclick="applyEffect('crop')" class="w-7 h-7 rounded hover:bg-graphite700 text-orange flex items-center justify-center transition" title="Recortar a Selección">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
+          </button>
+          <button onclick="applyEffect('silence')" class="w-7 h-7 rounded hover:bg-graphite700 text-bronze flex items-center justify-center transition" title="Silenciar Selección (-∞ dB)">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+          </button>
+          <button onclick="applyEffect('normalize')" class="w-7 h-7 rounded hover:bg-graphite700 text-orange flex items-center justify-center transition" title="Normalizar Amplitud (-1.0 dBFS)">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+          </button>
+          <button onclick="applyEffect('reverse')" class="w-7 h-7 rounded hover:bg-graphite700 text-bronze flex items-center justify-center transition" title="Invertir Audio">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          </button>
+        `;
+      } else {
+        container.innerHTML = `
+          <button onclick="splitClipAtPlayhead()" class="w-7 h-7 rounded hover:bg-graphite700 text-orange flex items-center justify-center transition" title="Dividir Clip en el Cabezal">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="3" x2="12" y2="21"/><polyline points="8 7 12 3 16 7"/><polyline points="8 17 12 21 16 17"/></svg>
+          </button>
+          <button onclick="showToast('Fundido cruzado automático activado')" class="w-7 h-7 rounded hover:bg-graphite700 text-bronze flex items-center justify-center transition" title="Fundido Cruzado Automático">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18c6 0 9-12 18-12"/><path d="M3 6c9 0 12 12 18 12"/></svg>
+          </button>
+          <button onclick="showToast('Envolventes de volumen visibles en clips')" class="w-7 h-7 rounded hover:bg-graphite700 text-orange flex items-center justify-center transition" title="Automatización de Volumen">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          </button>
+        `;
+      }
+    }
+
+    // =========================================================================
+    // OPERACIONES DESTRUCTIVAS SOBRE LA ONDA (EDICIÓN DE ONDA)
+    // =========================================================================
+    function applyEffect(type) {
+      if (state.mode !== 'waveform') {
+        showToast(`Efecto "${type}" aplicado en tiempo real (No destructivo)`);
+        return;
+      }
+      saveUndoSnapshot();
+      const len = state.waveDataL.length;
+      const s = Math.floor(Math.min(state.selection.start, state.selection.end) * len);
+      const e = Math.floor(Math.max(state.selection.start, state.selection.end) * len);
+      const hasSel = (e - s) > 4;
+      const startIdx = hasSel ? s : 0;
+      const endIdx = hasSel ? e : len;
+
+      if (type === 'silence') {
+        for (let i = startIdx; i < endIdx; i++) {
+          state.waveDataL[i] = 0;
+          state.waveDataR[i] = 0;
+        }
+        showToast('Destructivo: Región silenciada en el archivo');
+      } else if (type === 'normalize') {
+        let peak = 0.01;
+        for (let i = startIdx; i < endIdx; i++) {
+          peak = Math.max(peak, Math.abs(state.waveDataL[i]), Math.abs(state.waveDataR[i]));
+        }
+        const factor = 0.92 / peak;
+        for (let i = startIdx; i < endIdx; i++) {
+          state.waveDataL[i] *= factor;
+          state.waveDataR[i] *= factor;
+        }
+        showToast('Destructivo: Amplitud normalizada a -1.0 dBFS');
+      } else if (type === 'fadein') {
+        const span = Math.max(1, endIdx - startIdx);
+        for (let i = startIdx; i < endIdx; i++) {
+          const mult = (i - startIdx) / span;
+          state.waveDataL[i] *= mult;
+          state.waveDataR[i] *= mult;
+        }
+        showToast('Destructivo: Fundido de entrada aplicado');
+      } else if (type === 'fadeout') {
+        const span = Math.max(1, endIdx - startIdx);
+        for (let i = startIdx; i < endIdx; i++) {
+          const mult = 1 - ((i - startIdx) / span);
+          state.waveDataL[i] *= mult;
+          state.waveDataR[i] *= mult;
+        }
+        showToast('Destructivo: Fundido de salida aplicado');
+      } else if (type === 'reverse') {
+        const subL = state.waveDataL.slice(startIdx, endIdx).reverse();
+        const subR = state.waveDataR.slice(startIdx, endIdx).reverse();
+        state.waveDataL.set(subL, startIdx);
+        state.waveDataR.set(subR, startIdx);
+        showToast('Destructivo: Muestras invertidas');
+      } else if (type === 'crop' && hasSel) {
+        const subL = state.waveDataL.slice(startIdx, endIdx);
+        const subR = state.waveDataR.slice(startIdx, endIdx);
+        for (let i = 0; i < len; i++) {
+          const srcIdx = Math.floor((i / len) * subL.length);
+          state.waveDataL[i] = subL[srcIdx] || 0;
+          state.waveDataR[i] = subR[srcIdx] || 0;
+        }
+        state.selection = { start: 0, end: 0 };
+        showToast('Destructivo: Archivo recortado a la selección');
+      }
+
+      document.getElementById('dirty-indicator').classList.remove('hidden');
+      drawWaveformView();
+    }
+
+    // =========================================================================
+    // DIBUJO DE FORMA DE ONDA Y ANÁLISIS ESPECTRAL (CANVAS)
+    // =========================================================================
+    function drawWaveformView() {
+      const canvas = document.getElementById('waveform-canvas');
+      const ruler = document.getElementById('wave-ruler-canvas');
+      if (!canvas || !ruler) return;
+
+      const ctx = canvas.getContext('2d');
+      const rCtx = ruler.getContext('2d');
+      const w = canvas.width;
+      const h = canvas.height;
+      const rw = ruler.width;
+      const rh = ruler.height;
+
+      // 1. Dibujar Regla de Tiempo
+      rCtx.clearRect(0, 0, rw, rh);
+      rCtx.fillStyle = '#1A1918';
+      rCtx.fillRect(0, 0, rw, rh);
+      rCtx.strokeStyle = 'rgba(242, 232, 218, 0.25)';
+      rCtx.fillStyle = '#B5A898';
+      rCtx.font = '10px Inter, sans-serif';
+
+      const totalSec = state.files[state.activeFileIndex].duration / state.zoom;
+      const ticks = 16;
+      for (let i = 0; i <= ticks; i++) {
+        const x = (i / ticks) * rw;
+        rCtx.beginPath();
+        rCtx.moveTo(x, rh - 8);
+        rCtx.lineTo(x, rh);
+        rCtx.stroke();
+        const sec = (i / ticks) * totalSec;
+        rCtx.fillText(formatTime(sec), x + 4, rh - 10);
+      }
+
+      // 2. Dibujar Fondo de Canales L y R
+      ctx.clearRect(0, 0, w, h);
+      const halfH = h / 2;
+
+      // Línea divisoria L/R y líneas centrales de 0 dB
+      ctx.strokeStyle = 'rgba(242, 232, 218, 0.14)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, halfH);
+      ctx.lineTo(w, halfH);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(197, 143, 94, 0.25)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, halfH * 0.5);
+      ctx.lineTo(w, halfH * 0.5);
+      ctx.moveTo(0, halfH * 1.5);
+      ctx.lineTo(w, halfH * 1.5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 3. Dibujar Selección Activa (Resaltado Crema/Naranja estilo Audition)
+      const selMin = Math.min(state.selection.start, state.selection.end);
+      const selMax = Math.max(state.selection.start, state.selection.end);
+      if (selMax - selMin > 0.002) {
+        const sx = selMin * w;
+        const sw = (selMax - selMin) * w;
+        ctx.fillStyle = 'rgba(242, 232, 218, 0.14)';
+        ctx.fillRect(sx, 0, sw, h);
+        ctx.strokeStyle = 'rgba(253, 103, 36, 0.7)';
+        ctx.strokeRect(sx, 0, sw, h);
+      }
+
+      // 4. Dibujar Forma de Onda Estéreo (Naranja Ámbar #FD6724)
+      const len = state.waveDataL.length;
+      const visibleSamples = Math.max(20, Math.floor(len / state.zoom));
+      const barWidth = w / visibleSamples;
+
+      for (let i = 0; i < visibleSamples; i++) {
+        const x = i * barWidth;
+        const normPos = i / visibleSamples;
+        const inSel = normPos >= selMin && normPos <= selMax && (selMax - selMin > 0.002);
+
+        const ampL = Math.abs(state.waveDataL[i]) * (halfH * 0.85);
+        const ampR = Math.abs(state.waveDataR[i]) * (halfH * 0.85);
+
+        ctx.fillStyle = inSel ? '#F2E8DA' : '#FD6724';
+        // Canal L
+        ctx.fillRect(x, halfH * 0.5 - ampL, Math.max(1.2, barWidth - 0.6), Math.max(2, ampL * 2));
+        // Canal R
+        ctx.fillRect(x, halfH * 1.5 - ampR, Math.max(1.2, barWidth - 0.6), Math.max(2, ampR * 2));
+      }
+
+      // 5. Dibujar Cabezal de Reproducción (Playhead)
+      const px = state.playhead * w;
+      ctx.strokeStyle = '#F2E8DA';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, h);
+      ctx.stroke();
+
+      // Triángulo superior del cabezal
+      ctx.fillStyle = '#FD6724';
+      ctx.beginPath();
+      ctx.moveTo(px - 6, 0);
+      ctx.lineTo(px + 6, 0);
+      ctx.lineTo(px, 8);
+      ctx.closePath();
+      ctx.fill();
+
+      // Actualizar texto de selección
+      const sTime = formatTime(selMin * totalSec);
+      const eTime = formatTime(selMax * totalSec);
+      document.getElementById('sel-range-display').textContent = `${sTime} — ${eTime}`;
+
+      if (state.showSpectrum) drawSpectrumView();
+    }
+
+    function drawSpectrumView() {
+      const canvas = document.getElementById('spectrum-canvas');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      const w = canvas.width;
+      const h = canvas.height;
+
+      ctx.fillStyle = '#141312';
+      ctx.fillRect(0, 0, w, h);
+
+      const cols = 120;
+      const colW = w / cols;
+      for (let x = 0; x < cols; x++) {
+        const sampleIdx = Math.floor((x / cols) * state.waveDataL.length);
+        const energy = Math.abs(state.waveDataL[sampleIdx]);
+        for (let y = 0; y < 16; y++) {
+          const freqRatio = y / 16;
+          const intensity = energy * Math.exp(-freqRatio * 2.2) * (0.7 + 0.5 * Math.sin(x * 0.3 + y));
+          if (intensity > 0.05) {
+            if (intensity > 0.45) ctx.fillStyle = `rgba(253, 103, 36, ${Math.min(0.95, intensity * 1.4)})`;
+            else if (intensity > 0.2) ctx.fillStyle = `rgba(197, 143, 94, ${intensity * 1.6})`;
+            else ctx.fillStyle = `rgba(134, 86, 50, ${intensity * 1.8})`;
+            ctx.fillRect(x * colW, h - (y + 1) * (h / 16), colW - 1, (h / 16) - 1);
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // RENDERIZADO E INTERACCIÓN DEL MODO MULTIPISTA (NO DESTRUCTIVO)
+    // =========================================================================
+    function volToDbString(vol) {
+      if (vol <= 0.01) return '-∞ dB';
+      const db = (vol - 0.80) * 45;
+      const sign = db > 0.05 ? '+' : '';
+      return `${sign}${db.toFixed(1)}dB`;
+    }
+
+    function renderMultitrackWorkspace() {
+      const headersContainer = document.getElementById('track-headers-list');
+      const lanesContainer = document.getElementById('mt-lanes-container');
+      const mixerContainer = document.getElementById('mixer-channels-list');
+      const ruler = document.getElementById('mt-ruler-canvas');
+      const countLabel = document.getElementById('track-count-label');
+
+      if (countLabel) countLabel.textContent = `Pistas (${state.tracks.length})`;
+
+      // Dibujar Regla Multipista
+      if (ruler) {
+        const rCtx = ruler.getContext('2d');
+        rCtx.fillStyle = '#1A1918';
+        rCtx.fillRect(0, 0, ruler.width, ruler.height);
+        rCtx.strokeStyle = 'rgba(242, 232, 218, 0.2)';
+        rCtx.fillStyle = '#B5A898';
+        rCtx.font = '10px Inter, sans-serif';
+        for (let i = 0; i <= 16; i++) {
+          const x = (i / 16) * ruler.width;
+          rCtx.beginPath();
+          rCtx.moveTo(x, ruler.height - 7);
+          rCtx.lineTo(x, ruler.height);
+          rCtx.stroke();
+          rCtx.fillText(`Compás ${i + 1}`, x + 4, ruler.height - 9);
+        }
+      }
+
+      headersContainer.innerHTML = '';
+      lanesContainer.innerHTML = '';
+      if (mixerContainer) mixerContainer.innerHTML = '';
+
+      state.tracks.forEach((track, tIdx) => {
+        // 1. Cabecera de Pista (Arriba Izquierda)
+        const headerEl = document.createElement('div');
+        headerEl.className = 'h-20 p-2 flex flex-col justify-between bg-carbon hover:bg-surface/40 transition';
+        headerEl.innerHTML = `
+          <div class="flex items-center justify-between gap-1">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${track.color}"></span>
+              <span class="text-xs font-display font-medium text-cream truncate">P${tIdx + 1} · ${track.name}</span>
+            </div>
+            <div class="flex items-center gap-1 text-[10px] font-display font-bold">
+              <button onclick="toggleTrackFlag(${tIdx}, 'mute')" class="w-5 h-5 rounded ${track.mute ? 'bg-orange text-carbon' : 'bg-graphite900 text-gray300 hover:text-cream'}">M</button>
+              <button onclick="toggleTrackFlag(${tIdx}, 'solo')" class="w-5 h-5 rounded ${track.solo ? 'bg-bronze text-carbon' : 'bg-graphite900 text-gray300 hover:text-cream'}">S</button>
+              <button onclick="toggleTrackFlag(${tIdx}, 'arm')" class="w-5 h-5 rounded ${track.arm ? 'bg-red-500 text-white' : 'bg-graphite900 text-gray300 hover:text-cream'}">R</button>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="text-[10px] text-gray300 w-11 tabular-nums">${volToDbString(track.vol)}</span>
+            <input type="range" min="0" max="1" step="0.01" value="${track.vol}"
+              oninput="updateTrackVol(${tIdx}, this.value)" class="flex-1 daw-slider">
+          </div>
+        `;
+        headersContainer.appendChild(headerEl);
+
+        // 2. Carril de Línea de Tiempo con Clips No Destructivos
+        const laneEl = document.createElement('div');
+        laneEl.className = 'h-20 relative bg-graphite900/40 overflow-hidden';
+
+        track.clips.forEach((clip, cIdx) => {
+          const clipEl = document.createElement('div');
+          clipEl.className = 'mt-clip absolute top-1.5 bottom-1.5 rounded-lg border shadow-md cursor-grab active:cursor-grabbing flex flex-col justify-between overflow-hidden transition-shadow hover:shadow-lg';
+          clipEl.style.left = `${clip.start * 100}%`;
+          clipEl.style.width = `${clip.width * 100}%`;
+          clipEl.style.backgroundColor = track.mute ? 'rgba(58, 54, 51, 0.45)' : 'rgba(47, 44, 42, 0.92)';
+          clipEl.style.borderColor = track.mute ? '#6B625A' : track.color;
+
+          // Generar mini forma de onda SVG dentro del clip
+          let barsSvg = '';
+          const numBars = 42;
+          for (let b = 0; b < numBars; b++) {
+            const hVal = 20 + Math.abs(Math.sin(b * 0.6 + cIdx + tIdx)) * 65 * clip.gain;
+            barsSvg += `<rect x="${(b / numBars) * 100}%" y="${50 - hVal / 2}%" width="1.6%" height="${hVal}%" fill="${track.mute ? '#6B625A' : track.color}" opacity="0.85" />`;
+          }
+
+          clipEl.innerHTML = `
+            <div class="px-2 py-0.5 text-[10px] font-display font-medium truncate flex justify-between items-center"
+              style="background-color: ${track.mute ? '#3A3633' : track.color}; color: #1A1918;">
+              <span class="truncate">${clip.title}</span>
+              <span class="opacity-75 text-[9px]">WAV</span>
+            </div>
+            <div class="flex-1 relative px-1 py-1">
+              <svg class="w-full h-full" preserveAspectRatio="none">${barsSvg}</svg>
+              <!-- Línea de automatización de volumen no destructiva -->
+              <div class="absolute left-0 right-0 border-t border-dashed border-cream/60 pointer-events-none" style="top: ${(1 - clip.gain * 0.7) * 100}%"></div>
+            </div>
+          `;
+
+          clipEl.addEventListener('mousedown', (e) => startDraggingClip(e, tIdx, cIdx, laneEl));
+          laneEl.appendChild(clipEl);
+        });
+
+        lanesContainer.appendChild(laneEl);
+
+        // 3. TIRA DE CANAL EN EL MEZCLADOR INFERIOR (Fader Vertical + Parámetros por Pista)
+        if (mixerContainer) {
+          const stripEl = document.createElement('div');
+          stripEl.className = 'w-24 bg-carbon/90 hover:bg-surface/60 p-1.5 flex flex-col justify-between shrink-0 transition select-none';
+          const panLabel = track.pan === 0 ? 'C' : (track.pan < 0 ? `${Math.abs(track.pan)}L` : `${track.pan}R`);
+          const meterHeight = track.mute ? 4 : Math.round(track.vol * 78);
+
+          stripEl.innerHTML = `
+            <!-- Fila Superior: Perilla de Paneo + Lectura dB -->
+            <div class="flex items-center justify-between gap-1">
+              <button onclick="cycleTrackPan(${tIdx})" title="Paneo L/C/R (Clic para ajustar)"
+                class="w-6 h-6 rounded-full bg-graphite900 border border-cream/20 flex items-center justify-center relative hover:border-orange transition">
+                <span class="w-1 h-2 bg-orange rounded-full origin-bottom" style="transform: rotate(${track.pan * 1.4}deg) translateY(-3px);"></span>
+              </button>
+              <div class="text-right leading-tight">
+                <div class="text-[9px] font-display text-bronze tabular-nums">${panLabel}</div>
+                <div class="text-[9px] font-display text-cream tabular-nums">${volToDbString(track.vol)}</div>
+              </div>
+            </div>
+
+            <!-- Centro: Fader Vertical + Vúmetro + Botones de Parámetros (M, S, FX, Fase, Rec) -->
+            <div class="flex-1 flex items-center justify-between my-1 px-0.5">
+              <!-- Vúmetro Vertical de Canal -->
+              <div class="h-28 w-1.5 bg-graphite900 rounded-full overflow-hidden flex flex-col justify-end border border-cream/10">
+                <div id="strip-meter-${tIdx}" class="w-full transition-all duration-75"
+                  style="height: ${meterHeight}%; background: ${track.mute ? '#6B625A' : 'linear-gradient(to top, #34d399, #c58f5e, #fd6724)'};"></div>
+              </div>
+
+              <!-- Fader Vertical Arrastrable -->
+              <div class="mixer-fader-track" onmousedown="startChannelFaderDrag(event, ${tIdx})">
+                <div class="mixer-fader-slot">
+                  <div class="mixer-fader-cap" style="bottom: ${track.vol * 100}%;"></div>
+                </div>
+              </div>
+
+              <!-- Columna de Parámetros de Canal (M, S, FX, Fase Ø, Rec) -->
+              <div class="flex flex-col gap-1 text-[9px] font-display font-bold">
+                <button onclick="toggleTrackFlag(${tIdx}, 'mute')" title="Silenciar Pista (Mute)"
+                  class="w-5 h-4 rounded flex items-center justify-center ${track.mute ? 'bg-orange text-carbon' : 'bg-graphite900 text-gray300 hover:text-cream border border-cream/10'}">M</button>
+                <button onclick="toggleTrackFlag(${tIdx}, 'solo')" title="Solo Pista"
+                  class="w-5 h-4 rounded flex items-center justify-center ${track.solo ? 'bg-bronze text-carbon' : 'bg-graphite900 text-gray300 hover:text-cream border border-cream/10'}">S</button>
+                <button onclick="toggleTrackFlag(${tIdx}, 'fx')" title="Inserciones de Efectos (FX)"
+                  class="w-5 h-4 rounded flex items-center justify-center ${track.fx ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-graphite900 text-gray500 border border-cream/10'}">FX</button>
+                <button onclick="toggleTrackFlag(${tIdx}, 'phase')" title="Invertir Fase (Ø)"
+                  class="w-5 h-4 rounded flex items-center justify-center ${track.phase ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-graphite900 text-gray500 border border-cream/10'}">Ø</button>
+                <button onclick="toggleTrackFlag(${tIdx}, 'arm')" title="Armar Grabación"
+                  class="w-5 h-4 rounded flex items-center justify-center ${track.arm ? 'bg-red-500 text-white' : 'bg-graphite900 text-gray300 border border-cream/10'}">●</button>
+              </div>
+            </div>
+
+            <!-- Etiqueta Inferior con Color y Número de Pista -->
+            <div class="rounded overflow-hidden border border-cream/10">
+              <div class="px-1 py-0.5 text-[10px] font-display font-medium text-cream truncate text-center bg-graphite900">
+                ${track.name}
+              </div>
+              <div class="h-1.5 w-full flex items-center justify-center text-[8px] font-bold text-carbon" style="background:${track.color};">
+              </div>
+            </div>
+          `;
+          mixerContainer.appendChild(stripEl);
+        }
+      });
+
+      updatePlayheadUI();
+    }
+
+    // Interacción táctil / mouse con el fader vertical de cada canal en el Mixer
+    function startChannelFaderDrag(e, tIdx) {
+      e.preventDefault();
+      e.stopPropagation();
+      const trackEl = e.currentTarget;
+      const rect = trackEl.getBoundingClientRect();
+
+      function updateFromY(clientY) {
+        const relY = 1 - Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+        state.tracks[tIdx].vol = relY;
+        renderMultitrackWorkspace();
+      }
+
+      updateFromY(e.clientY);
+
+      function onMove(ev) {
+        updateFromY(ev.clientY);
+      }
+      function onUp() {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      }
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    }
+
+    function startMasterFaderDrag(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const trackEl = e.currentTarget;
+      const rect = trackEl.getBoundingClientRect();
+
+      function updateMaster(clientY) {
+        const relY = 1 - Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+        state.masterVol = relY;
+        const cap = document.getElementById('master-fader-cap');
+        const label = document.getElementById('master-fader-db');
+        if (cap) cap.style.bottom = `${relY * 100}%`;
+        if (label) label.textContent = volToDbString(relY);
+      }
+
+      updateMaster(e.clientY);
+      function onMove(ev) { updateMaster(ev.clientY); }
+      function onUp() {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      }
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    }
+
+    function cycleTrackPan(tIdx) {
+      const steps = [0, -35, 35, -75, 75];
+      const curr = state.tracks[tIdx].pan;
+      const nextIdx = (steps.indexOf(curr) + 1) % steps.length;
+      state.tracks[tIdx].pan = steps[nextIdx];
+      renderMultitrackWorkspace();
+    }
+
+    function addNewTrack() {
+      const palette = ['#FD6724', '#C58F5E', '#10B981', '#F59E0B', '#38BDF8', '#A78BFA'];
+      const num = state.tracks.length + 1;
+      const color = palette[(num - 1) % palette.length];
+      state.tracks.push({
+        id: Date.now(),
+        name: `Audio ${num}`,
+        color: color,
+        mute: false,
+        solo: false,
+        arm: false,
+        fx: false,
+        phase: false,
+        pan: 0,
+        vol: 0.80,
+        clips: [
+          { id: 'c_' + Date.now(), title: `Toma_Pista_${num}`, start: 0.15, width: 0.30, gain: 1.0 }
+        ]
+      });
+      renderMultitrackWorkspace();
+      showToast(`Nueva pista creada: P${num} (Sincronizada con el Mezclador)`);
+    }
+
+    function startDraggingClip(e, tIdx, cIdx, laneEl) {
+      e.stopPropagation();
+      if (state.activeTool === 'razor') {
+        splitClipAtPlayhead();
+        return;
+      }
+      const startX = e.clientX;
+      const laneRect = laneEl.getBoundingClientRect();
+      const origStart = state.tracks[tIdx].clips[cIdx].start;
+      const clipWidth = state.tracks[tIdx].clips[cIdx].width;
+
+      function onMouseMove(ev) {
+        const dx = (ev.clientX - startX) / laneRect.width;
+        let nextStart = Math.max(0, Math.min(1 - clipWidth, origStart + dx));
+        if (state.snapEnabled) {
+          nextStart = Math.round(nextStart * 32) / 32;
+        }
+        state.tracks[tIdx].clips[cIdx].start = nextStart;
+        renderMultitrackWorkspace();
+      }
+
+      function onMouseUp() {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+      }
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    }
+
+    function splitClipAtPlayhead() {
+      const p = state.playhead;
+      let splitCount = 0;
+      state.tracks.forEach(track => {
+        const newClips = [];
+        track.clips.forEach(clip => {
+          if (p > clip.start + 0.02 && p < clip.start + clip.width - 0.02) {
+            const leftW = p - clip.start;
+            const rightW = clip.width - leftW;
+            newClips.push({ ...clip, id: clip.id + '_a', width: leftW });
+            newClips.push({ ...clip, id: clip.id + '_b', title: clip.title + ' (Parte 2)', start: p, width: rightW });
+            splitCount++;
+          } else {
+            newClips.push(clip);
+          }
+        });
+        track.clips = newClips;
+      });
+      renderMultitrackWorkspace();
+      showToast(splitCount > 0 ? `Cuchilla: ${splitCount} clip(s) dividido(s) sin alterar el original` : 'Coloca el cabezal sobre un clip para dividirlo');
+    }
+
+    function toggleTrackFlag(tIdx, flag) {
+      state.tracks[tIdx][flag] = !state.tracks[tIdx][flag];
+      renderMultitrackWorkspace();
+    }
+
+    function updateTrackVol(tIdx, val) {
+      state.tracks[tIdx].vol = parseFloat(val);
+      renderMultitrackWorkspace();
+    }
+
+    function addMultitrackClip() {
+      const t = state.tracks[0];
+      t.clips.push({
+        id: 'c_' + Date.now(),
+        title: 'Inserción_Voz_Extra',
+        start: Math.min(0.8, state.playhead),
+        width: 0.16,
+        gain: 1.0
+      });
+      renderMultitrackWorkspace();
+      showToast('Clip añadido a Pista 1 (No destructivo)');
+    }
+
+    // =========================================================================
+    // MOTOR DE REPRODUCCIÓN Y TRANSPORTE (CON SÍNTESIS DE AUDIO REAL TONE.JS)
+    // =========================================================================
+    let animFrameId = null;
+    let synth = null;
+
+    async function togglePlay() {
+      state.isPlaying = !state.isPlaying;
+      const iconPlay = document.getElementById('icon-play');
+      const iconPause = document.getElementById('icon-pause');
+
+      if (state.isPlaying) {
+        iconPlay.classList.add('hidden');
+        iconPause.classList.remove('hidden');
+        try {
+          if (typeof Tone !== 'undefined') {
+            await Tone.start();
+            if (!synth) {
+              synth = new Tone.PolySynth(Tone.Synth, {
+                oscillator: { type: 'triangle' },
+                envelope: { attack: 0.05, decay: 0.2, sustain: 0.3, release: 0.8 }
+              }).toDestination();
+              synth.volume.value = -14;
+            }
+            synth.triggerAttackRelease(['C4', 'E4', 'G4', 'B4'], '8n');
+          }
+        } catch (err) {}
+        lastTick = performance.now();
+        animFrameId = requestAnimationFrame(playbackLoop);
+      } else {
+        iconPlay.classList.remove('hidden');
+        iconPause.classList.add('hidden');
+        cancelAnimationFrame(animFrameId);
+      }
+    }
+
+    let lastTick = 0;
+    function playbackLoop(now) {
+      if (!state.isPlaying) return;
+      const dt = (now - lastTick) / 1000;
+      lastTick = now;
+
+      const totalDur = state.files[state.activeFileIndex].duration;
+      state.playhead += dt / totalDur;
+
+      if (state.playhead >= 1) {
+        if (state.isLooping) {
+          state.playhead = 0;
+        } else {
+          state.playhead = 0;
+          togglePlay();
+          updatePlayheadUI();
+          return;
+        }
+      }
+
+      updatePlayheadUI();
+      animateMeters();
+      animFrameId = requestAnimationFrame(playbackLoop);
+    }
+
+    function stopPlayback() {
+      if (state.isPlaying) togglePlay();
+      state.playhead = 0;
+      updatePlayheadUI();
+      document.getElementById('meter-l').style.width = '4%';
+      document.getElementById('meter-r').style.width = '4%';
+      document.getElementById('db-readout').textContent = '-∞ dB';
+    }
+
+    function seekToPercent(pct) {
+      state.playhead = Math.max(0, Math.min(1, pct));
+      updatePlayheadUI();
+    }
+
+    function updatePlayheadUI() {
+      const totalDur = state.files[state.activeFileIndex].duration;
+      document.getElementById('timecode-display').textContent = formatTime(state.playhead * totalDur);
+      document.getElementById('duration-display').textContent = formatTime(totalDur);
+
+      if (state.mode === 'waveform') {
+        drawWaveformView();
+      } else {
+        const mtHead = document.getElementById('mt-playhead');
+        if (mtHead) mtHead.style.left = `${state.playhead * 100}%`;
+      }
+    }
+
+    function animateMeters() {
+      const idx = Math.floor(state.playhead * (state.waveDataL.length - 1));
+      const ampL = Math.abs(state.waveDataL[idx] || 0.2);
+      const ampR = Math.abs(state.waveDataR[idx] || 0.2);
+      const pctL = Math.min(98, Math.max(12, ampL * 105 + Math.random() * 12));
+      const pctR = Math.min(98, Math.max(12, ampR * 105 + Math.random() * 12));
+
+      document.getElementById('meter-l').style.width = `${pctL}%`;
+      document.getElementById('meter-r').style.width = `${pctR}%`;
+      const db = (20 * Math.log10(Math.max(0.01, (pctL / 100)))).toFixed(1);
+      document.getElementById('db-readout').textContent = `${db} dB`;
+
+      // Animar también vúmetros verticales del mezclador Multipista
+      const mL = document.getElementById('mixer-master-meter-l');
+      const mR = document.getElementById('mixer-master-meter-r');
+      if (mL) mL.style.height = `${pctL * state.masterVol}%`;
+      if (mR) mR.style.height = `${pctR * state.masterVol}%`;
+
+      state.tracks.forEach((t, i) => {
+        const sm = document.getElementById(`strip-meter-${i}`);
+        if (sm) {
+          const val = t.mute ? 4 : Math.min(96, Math.max(10, t.vol * (65 + Math.random() * 35)));
+          sm.style.height = `${val}%`;
+        }
+      });
+    }
+
+    // =========================================================================
+    // UTILIDADES DE INTERFAZ Y EVENTOS DEL LIENZO
+    // =========================================================================
+    function formatTime(sec) {
+      const mins = Math.floor(sec / 60).toString().padStart(2, '0');
+      const wholeSec = Math.floor(sec % 60).toString().padStart(2, '0');
+      const ms = Math.floor((sec % 1) * 100).toString().padStart(2, '0');
+      return `${mins}:${wholeSec}.${ms}`;
+    }
+
+    function loadFileToWaveform(idx) {
+      state.activeFileIndex = idx;
+      const file = state.files[idx];
+      document.getElementById('active-wav-title').textContent = file.name;
+      document.getElementById('dirty-indicator').classList.add('hidden');
+      generateWaveData(file.seed);
+      state.selection = { start: 0.2, end: 0.42 };
+      state.playhead = 0.08;
+
+      document.querySelectorAll('.file-item').forEach((el, i) => {
+        if (i === idx) {
+          el.classList.add('bg-surface/80', 'border-orange/40');
+          el.classList.remove('border-transparent');
+        } else {
+          el.classList.remove('bg-surface/80', 'border-orange/40');
+          el.classList.add('border-transparent');
+        }
+      });
+
+      switchMode('waveform');
+      showToast(`Cargado en Editor de Onda: ${file.name}`);
+    }
+
+    function setActiveTool(tool) {
+      state.activeTool = tool;
+      document.querySelectorAll('.tool-btn').forEach(btn => {
+        btn.className = 'tool-btn w-7 h-7 rounded hover:bg-graphite700 text-gray300 flex items-center justify-center shrink-0 transition';
+      });
+      const activeBtn = document.getElementById(`tool-${tool}`);
+      if (activeBtn) {
+        activeBtn.className = 'tool-btn active w-7 h-7 rounded bg-orange/20 text-orange border border-orange/40 flex items-center justify-center shrink-0 transition';
+      }
+    }
+
+    function toggleSpectrum() {
+      state.showSpectrum = !state.showSpectrum;
+      const panel = document.getElementById('spectrum-panel');
+      const btn = document.getElementById('btn-spectrum');
+      if (state.showSpectrum) {
+        panel.classList.remove('hidden');
+        if (btn) btn.textContent = 'Espectro: ON';
+      } else {
+        panel.classList.add('hidden');
+        if (btn) btn.textContent = 'Espectro: OFF';
+      }
+      resizeAllCanvases();
+    }
+
+    function toggleSnap() {
+      state.snapEnabled = !state.snapEnabled;
+      const btn = document.getElementById('btn-snap');
+      btn.className = state.snapEnabled
+        ? 'w-7 h-7 rounded bg-bronze/20 text-bronze border border-bronze/40 flex items-center justify-center transition'
+        : 'w-7 h-7 rounded bg-graphite900 text-gray300 border border-cream/10 flex items-center justify-center transition';
+    }
+
+    function changeZoom(delta) {
+      state.zoom = Math.max(1.0, Math.min(4.0, state.zoom + delta));
+      document.getElementById('zoom-label').textContent = `${Math.round(state.zoom * 100)}%`;
+      drawWaveformView();
+    }
+
+    function toggleLoop() {
+      state.isLooping = !state.isLooping;
+      const btn = document.getElementById('btn-loop');
+      btn.classList.toggle('text-orange', state.isLooping);
+      btn.classList.toggle('border-orange/50', state.isLooping);
+      showToast(state.isLooping ? 'Bucle activado' : 'Bucle desactivado');
+    }
+
+    function toggleRecord() {
+      state.isRecording = !state.isRecording;
+      const btn = document.getElementById('btn-rec');
+      btn.classList.toggle('bg-red-500/20', state.isRecording);
+      btn.classList.toggle('border-red-500', state.isRecording);
+      showToast(state.isRecording ? 'Grabando entrada de audio...' : 'Grabación detenida');
+    }
+
+    function updateGain(val) {
+      state.gainDb = parseFloat(val);
+      const sign = state.gainDb > 0 ? '+' : '';
+      document.getElementById('gain-value').textContent = `${sign}${state.gainDb.toFixed(1)} dB`;
+    }
+
+    function setLeftTab(tab) {
+      document.getElementById('left-panel-files').classList.toggle('hidden', tab !== 'files');
+      document.getElementById('left-panel-markers').classList.toggle('hidden', tab !== 'markers');
+      document.getElementById('ltab-files').className = tab === 'files'
+        ? 'flex-1 py-2 text-center border-b-2 border-orange text-cream font-medium'
+        : 'flex-1 py-2 text-center border-b-2 border-transparent text-gray300 hover:text-cream';
+      document.getElementById('ltab-markers').className = tab === 'markers'
+        ? 'flex-1 py-2 text-center border-b-2 border-orange text-cream font-medium'
+        : 'flex-1 py-2 text-center border-b-2 border-transparent text-gray300 hover:text-cream';
+    }
+
+    function addNewSessionClip() {
+      showToast('Selector de medios listo para importar WAV / FLAC / OGG');
+    }
+
+    function toggleFxSlot(checkbox) {
+      showToast(checkbox.checked ? 'Efecto activado en cadena' : 'Efecto en bypass');
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById('daw-toast');
+      el.textContent = msg;
+      el.classList.remove('opacity-0');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('opacity-0'), 2400);
+    }
+
+    // Selección interactiva con mouse/touch en el lienzo de Forma de Onda
+    function setupWaveformInteraction() {
+      const canvas = document.getElementById('waveform-canvas');
+      if (!canvas) return;
+
+      canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        state.isDraggingSelection = true;
+        state.selection.start = pct;
+        state.selection.end = pct;
+        state.playhead = pct;
+        updatePlayheadUI();
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!state.isDraggingSelection) return;
+        const rect = canvas.getBoundingClientRect();
+        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        state.selection.end = pct;
+        drawWaveformView();
+      });
+
+      window.addEventListener('mouseup', () => {
+        state.isDraggingSelection = false;
+      });
+
+      // Clic en la línea de tiempo Multipista para mover el cabezal
+      const mtTimeline = document.getElementById('mt-timeline-area');
+      if (mtTimeline) {
+        mtTimeline.addEventListener('mousedown', (e) => {
+          const rect = mtTimeline.getBoundingClientRect();
+          const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          seekToPercent(pct);
+        });
+      }
+    }
+
+    function resizeAllCanvases() {
+      const ids = ['waveform-canvas', 'wave-ruler-canvas', 'spectrum-canvas', 'mt-ruler-canvas'];
+      ids.forEach(id => {
+        const c = document.getElementById(id);
+        if (c && c.parentElement) {
+          c.width = c.parentElement.clientWidth || 800;
+          c.height = c.parentElement.clientHeight || 200;
+        }
+      });
+      if (state.mode === 'waveform') drawWaveformView();
+      else renderMultitrackWorkspace();
+    }
+
+    // Atajo de teclado Espacio para Play/Pause
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && document.activeElement.tagName !== 'INPUT') {
+        e.preventDefault();
+        togglePlay();
+      }
+    });
+
+    // Inicialización al cargar
+    window.addEventListener('resize', resizeAllCanvases);
+    window.onload = function () {
+      generateWaveData(1.1);
+      renderContextualToolbar();
+      setupWaveformInteraction();
+      resizeAllCanvases();
+    };
+  </script>
+</body>
+</html>

@@ -1,0 +1,150 @@
+//! Edición de Onda (destructiva): cada operador cambia las muestras del archivo activo,
+//! sobre la selección o, si no hay, sobre todo el archivo.
+
+use serde_json::{json, Value};
+
+use super::{f, s, u};
+use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
+use crate::core::dsp;
+use crate::core::project::{AudioFile, Marker, PALETTE};
+use crate::core::wav;
+
+pub struct WaveModule;
+
+/// Archivo y rango (muestras) que toca un operador: argumentos explícitos o el contexto.
+fn target<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(&'a mut AudioFile, usize, usize, bool), String> {
+    let id = u(a, "file").unwrap_or(cx.ctx.active_file);
+    let (cs, ce) = cx.ctx.sel_sorted();
+    let st = f(a, "start").unwrap_or(cs);
+    let en = f(a, "end").unwrap_or(ce);
+    let file = cx.project.file_mut(id).ok_or("no hay un archivo activo")?;
+    let (s0, e0, has) = dsp::range_or_all(file, st, en);
+    Ok((file, s0, e0, has))
+}
+
+fn where_(has: bool) -> &'static str {
+    if has {
+        "la selección"
+    } else {
+        "todo el archivo"
+    }
+}
+
+impl Addon for WaveModule {
+    fn manifest(&self) -> AddonManifest {
+        AddonManifest { id: "wave".into(), name: "Edición de Onda".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Procesos destructivos sobre muestras: amplitud, fundidos, recorte.".into(), permissions: vec![], stage: Stage::Core }
+    }
+    fn register(&self, r: &mut Registrar) -> Result<(), String> {
+        r.operator(op("normalize", "Normalizar", |cx, a| {
+            let target_db = f(a, "target_db").unwrap_or(dsp::NORMALIZE_DEFAULT_DB);
+            let (file, s0, e0, has) = target(cx, a)?;
+            let g = dsp::normalize(file, s0, e0, target_db)?;
+            Ok(format!("Normalizado {} a {:.1} dBFS (ganancia {:+.2} dB)", where_(has), target_db, dsp::lin_to_db(g)))
+        }).category("Efectos").desc("Lleva el pico a un nivel objetivo (por defecto -1.0 dBFS). L/R por igual."))?;
+
+        r.operator(op("amplify", "Amplificar", |cx, a| {
+            let db = f(a, "gain_db").unwrap_or(3.0);
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::apply_gain(file, s0, e0, dsp::db_to_lin(db) as f32);
+            Ok(format!("Amplificado {} {:+.1} dB", where_(has), db))
+        }).category("Efectos").desc("Ganancia constante; +3 dB = 141.254 % como el preset original."))?;
+
+        r.operator(op("fade_in", "Fundido de entrada", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::fade(file, s0, e0, true);
+            Ok(format!("Fundido de entrada en {}", where_(has)))
+        }).category("Efectos"))?;
+
+        r.operator(op("fade_out", "Fundido de salida", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::fade(file, s0, e0, false);
+            Ok(format!("Fundido de salida en {}", where_(has)))
+        }).category("Efectos"))?;
+
+        r.operator(op("silence", "Silenciar", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::silence(file, s0, e0);
+            Ok(format!("Silenciado {} (-∞ dB)", where_(has)))
+        }).category("Efectos"))?;
+
+        r.operator(op("reverse", "Invertir en el tiempo", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::reverse(file, s0, e0);
+            Ok(format!("Invertido {}", where_(has)))
+        }).category("Efectos"))?;
+
+        r.operator(op("invert", "Invertir fase", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            dsp::invert(file, s0, e0);
+            Ok(format!("Fase invertida en {}", where_(has)))
+        }).category("Efectos"))?;
+
+        r.operator(
+            op("crop", "Recortar a la selección", |cx, a| {
+                let (file, s0, e0, has) = target(cx, a)?;
+                if !has {
+                    return Err("Selecciona primero la parte que quieres conservar".into());
+                }
+                dsp::crop(file, s0, e0);
+                let d = file.duration();
+                cx.ctx.selection = (0.0, 0.0);
+                cx.ctx.playhead = cx.ctx.playhead.min(d);
+                Ok(format!("Archivo recortado a {}", dsp::fmt_time(d)))
+            })
+            .category("Edición")
+            .poll(|_, c| if c.has_selection() { Ok(()) } else { Err("Necesita una selección".into()) }),
+        )?;
+
+        r.operator(
+            op("delete", "Borrar selección", |cx, a| {
+                let (file, s0, e0, has) = target(cx, a)?;
+                if !has {
+                    return Err("No hay selección para borrar".into());
+                }
+                dsp::delete(file, s0, e0);
+                let start = s0 as f64 / file.sample_rate as f64;
+                cx.ctx.selection = (start, start);
+                cx.ctx.playhead = start;
+                Ok("Selección borrada".into())
+            })
+            .category("Edición")
+            .shortcut("Delete")
+            .poll(|_, c| if c.has_selection() { Ok(()) } else { Err("Necesita una selección".into()) }),
+        )?;
+
+        r.operator(op("add_marker", "Añadir marcador en el cabezal", |cx, a| {
+            let id = u(a, "file").unwrap_or(cx.ctx.active_file);
+            let t = f(a, "time").unwrap_or(cx.ctx.playhead);
+            let file = cx.project.file_mut(id).ok_or("no hay archivo activo")?;
+            let n = file.markers.len() + 1;
+            let name = s(a, "name").map(|x| x.to_string()).unwrap_or(format!("M{:02} · Marcador", n));
+            file.markers.push(Marker { name: name.clone(), time: t });
+            file.markers.sort_by(|x, y| x.time.total_cmp(&y.time));
+            Ok(format!("{name} en {}", dsp::fmt_time(t)))
+        }).category("Edición").shortcut("M"))?;
+
+        r.operator(op("import", "Importar audio", |cx, a| {
+            let path = s(a, "path").ok_or("falta la ruta")?;
+            let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer: {e}"))?;
+            let w = wav::read(&bytes)?;
+            let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
+            let id = cx.project.alloc_id();
+            let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+            let file = AudioFile::new(id, &name, color, w.sample_rate, w.l, w.r);
+            let d = file.duration();
+            cx.project.files.push(file);
+            cx.ctx.active_file = id;
+            cx.ctx.selection = (0.0, 0.0);
+            cx.ctx.playhead = 0.0;
+            Ok(format!("Importado {name} ({})", dsp::fmt_time(d)))
+        }).category("Archivo"))?;
+
+        r.operator(op("set_selection", "Fijar selección", |cx, a| {
+            let st = f(a, "start").unwrap_or(0.0);
+            let en = f(a, "end").unwrap_or(st);
+            cx.ctx.selection = (st, en);
+            Ok(json!({"start": st, "end": en}).to_string())
+        }).ui_only().category("Edición"))?;
+        Ok(())
+    }
+}

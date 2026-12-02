@@ -1,0 +1,251 @@
+//! Datos del proyecto (equivalente a `bpy.data`): archivos de audio, pistas, clips y mezcla.
+//! Todo lo que cambia aquí pasa por un operador, así el deshacer/rehacer lo cubre.
+//! Los buffers de audio viven en `Arc`: copiar el proyecto para deshacer es barato
+//! y solo se duplica un canal cuando un operador lo modifica (copy-on-write).
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use super::synth;
+
+static VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Versión global única: sirve de llave para cachés (picos, espectro, mezcla).
+pub fn next_version() -> u64 {
+    VERSION.fetch_add(1, Ordering::Relaxed)
+}
+
+pub const SESSION_RATE: u32 = 48_000;
+
+#[derive(Clone, Debug)]
+pub struct Marker {
+    pub name: String,
+    pub time: f64,
+}
+
+#[derive(Clone)]
+pub struct AudioFile {
+    pub id: u32,
+    pub name: String,
+    pub color: [u8; 3],
+    pub sample_rate: u32,
+    pub stereo: bool,
+    pub l: Arc<Vec<f32>>,
+    pub r: Arc<Vec<f32>>,
+    pub version: u64,
+    pub dirty: bool,
+    pub markers: Vec<Marker>,
+}
+
+impl AudioFile {
+    pub fn new(id: u32, name: &str, color: [u8; 3], sample_rate: u32, l: Vec<f32>, r: Option<Vec<f32>>) -> Self {
+        let stereo = r.is_some();
+        let l = Arc::new(l);
+        let r = match r {
+            Some(r) => Arc::new(r),
+            None => l.clone(),
+        };
+        Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![] }
+    }
+    pub fn len(&self) -> usize {
+        self.l.len()
+    }
+    pub fn duration(&self) -> f64 {
+        self.len() as f64 / self.sample_rate as f64
+    }
+    pub fn to_index(&self, t: f64) -> usize {
+        ((t.max(0.0) * self.sample_rate as f64) as usize).min(self.len())
+    }
+    /// Acceso mutable a los dos canales; marca la versión nueva y "modificado".
+    pub fn channels_mut(&mut self) -> (&mut Vec<f32>, &mut Vec<f32>) {
+        self.version = next_version();
+        self.dirty = true;
+        if !self.stereo {
+            // En mono ambos canales comparten datos: se editan juntos y se vuelven a unir.
+            let l = Arc::make_mut(&mut self.l);
+            let r = Arc::make_mut(&mut self.r);
+            return (l, r);
+        }
+        (Arc::make_mut(&mut self.l), Arc::make_mut(&mut self.r))
+    }
+    /// Tras editar un archivo mono, ambos canales vuelven a apuntar al mismo buffer.
+    pub fn relink_mono(&mut self) {
+        if !self.stereo {
+            self.r = self.l.clone();
+        }
+    }
+    pub fn color32(&self) -> eframe::egui::Color32 {
+        eframe::egui::Color32::from_rgb(self.color[0], self.color[1], self.color[2])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub id: u32,
+    pub title: String,
+    pub file: u32,
+    /// Inicio en la sesión (segundos).
+    pub start: f64,
+    /// Desde qué punto del archivo fuente se lee (segundos).
+    pub offset: f64,
+    pub len: f64,
+    /// Ganancia lineal del clip (1.0 = 0 dB).
+    pub gain: f32,
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+impl Clip {
+    pub fn end(&self) -> f64 {
+        self.start + self.len
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub id: u32,
+    pub name: String,
+    pub color: [u8; 3],
+    pub mute: bool,
+    pub solo: bool,
+    pub arm: bool,
+    pub fx: bool,
+    pub phase: bool,
+    /// -100 (izquierda) .. 100 (derecha)
+    pub pan: f32,
+    /// Posición del fader 0..1 (0.8 = 0 dB).
+    pub vol: f32,
+    pub clips: Vec<Clip>,
+}
+
+impl Track {
+    pub fn color32(&self) -> eframe::egui::Color32 {
+        eframe::egui::Color32::from_rgb(self.color[0], self.color[1], self.color[2])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FxSlot {
+    pub name: String,
+    pub detail: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone)]
+pub struct Project {
+    pub session_name: String,
+    pub files: Vec<AudioFile>,
+    pub tracks: Vec<Track>,
+    /// Fader master 0..1 (0.8 = 0 dB).
+    pub master_vol: f32,
+    pub out_gain_db: f32,
+    pub fx_slots: Vec<FxSlot>,
+    pub tempo: f32,
+    pub bars: u32,
+    /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
+    pub ext: BTreeMap<String, Value>,
+    pub next_id: u32,
+}
+
+pub const PALETTE: [[u8; 3]; 6] = [
+    [0xFD, 0x67, 0x24],
+    [0xC5, 0x8F, 0x5E],
+    [0x10, 0xB9, 0x81],
+    [0xF5, 0x9E, 0x0B],
+    [0x38, 0xBD, 0xF8],
+    [0xA7, 0x8B, 0xFA],
+];
+
+impl Project {
+    pub fn session_len(&self) -> f64 {
+        self.bars as f64 * 4.0 * 60.0 / self.tempo as f64
+    }
+    pub fn bar_len(&self) -> f64 {
+        4.0 * 60.0 / self.tempo as f64
+    }
+    pub fn alloc_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+    pub fn file(&self, id: u32) -> Option<&AudioFile> {
+        self.files.iter().find(|f| f.id == id)
+    }
+    pub fn file_mut(&mut self, id: u32) -> Option<&mut AudioFile> {
+        self.files.iter_mut().find(|f| f.id == id)
+    }
+    pub fn track(&self, id: u32) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+    pub fn track_mut(&mut self, id: u32) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+    pub fn clip(&self, track: u32, clip: u32) -> Option<&Clip> {
+        self.track(track)?.clips.iter().find(|c| c.id == clip)
+    }
+    pub fn clip_mut(&mut self, track: u32, clip: u32) -> Option<&mut Clip> {
+        self.track_mut(track)?.clips.iter_mut().find(|c| c.id == clip)
+    }
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.solo)
+    }
+
+    /// Proyecto de demostración con los medios y la sesión del diseño de LeonWave.
+    pub fn demo() -> Project {
+        let sr = SESSION_RATE;
+        let mut files = vec![];
+        let (l, r) = synth::voice(sr, 32.4, 1.1);
+        let mut f1 = AudioFile::new(1, "Locución_Principal_LeonRadio.wav", PALETTE[0], sr, l, Some(r));
+        f1.markers = vec![
+            Marker { name: "M01 · Entrada Voz".into(), time: 3.84 },
+            Marker { name: "M02 · Pico Dinámico".into(), time: 14.40 },
+            Marker { name: "M03 · Cierre Sello".into(), time: 24.96 },
+        ];
+        files.push(f1);
+        let (l, r) = synth::pad(sr, 18.0);
+        files.push(AudioFile::new(2, "Cortina_Intro_Synth.wav", PALETTE[1], sr, l, Some(r)));
+        let (l, r) = synth::beat(sr, 45.0, 92.0);
+        files.push(AudioFile::new(3, "Beat_LoFi_Cálido_92bpm.wav", PALETTE[2], sr, l, Some(r)));
+        let m = synth::whoosh(sr, 4.2);
+        files.push(AudioFile::new(4, "SFX_Transición_Puma.wav", PALETTE[3], sr, m, None));
+
+        let mut p = Project {
+            session_name: "Episodio_04_LeonRadio_Mix.lwx".into(),
+            files,
+            tracks: vec![],
+            master_vol: 0.8,
+            out_gain_db: 0.0,
+            fx_slots: vec![
+                FxSlot { name: "EQ Paramétrico 5-Bandas".into(), detail: "Realce Vocal +2.5 dB @ 3.2 kHz".into(), enabled: true },
+                FxSlot { name: "Compresor Dinámico Studio".into(), detail: "Ratio 4:1 · Umbral -16 dB".into(), enabled: true },
+                FxSlot { name: "Reducción de Ruido Adaptativa".into(), detail: "Atenuación -18 dB · FFT 2048".into(), enabled: false },
+            ],
+            tempo: 92.0,
+            bars: 16,
+            ext: BTreeMap::new(),
+            next_id: 100,
+        };
+        let s = p.session_len();
+        // (nombre, color, pan, vol, fx, arm, clips: (título, archivo, inicio%, ancho%, offset s, ganancia))
+        type C = (&'static str, u32, f64, f64, f64, f32);
+        let layout: Vec<(&str, [u8; 3], f32, f32, bool, bool, Vec<C>)> = vec![
+            ("Locución", PALETTE[0], 0.0, 0.80, true, true, vec![("Intro_Voz_Toma1", 1, 0.04, 0.34, 0.0, 1.0), ("Desarrollo_BloqueA", 1, 0.44, 0.42, 14.2, 1.0)]),
+            ("Cortina Synth", PALETTE[1], -15.0, 0.65, true, false, vec![("Cortina_Intro_Synth", 2, 0.01, 0.48, 0.0, 0.75), ("Outro_Ambiente", 2, 0.72, 0.25, 6.0, 0.85)]),
+            ("Beat LoFi", PALETTE[2], 10.0, 0.74, false, false, vec![("Beat_LoFi_92bpm_Loop", 3, 0.12, 0.76, 0.0, 0.9)]),
+            ("SFX Puma", PALETTE[3], 0.0, 0.85, true, false, vec![("Impacto_LeonWave", 4, 0.38, 0.08, 0.0, 1.0), ("Sello_Final_Puma", 4, 0.88, 0.09, 0.0, 1.0)]),
+        ];
+        for (name, color, pan, vol, fx, arm, clips) in layout {
+            let id = p.alloc_id();
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, pan, vol, clips: vec![] };
+            for (title, file, st, w, off, gain) in clips {
+                let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
+                let len = (w * s).min(fdur - off).max(0.1);
+                let cid = p.alloc_id();
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0 });
+            }
+            p.tracks.push(t);
+        }
+        p
+    }
+}

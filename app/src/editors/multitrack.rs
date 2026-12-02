@@ -1,0 +1,332 @@
+//! Multipista (no destructivo): cabeceras de pista (M/S/R + volumen), carriles con clips
+//! arrastrables entre pistas, cuchilla, regla por compases y cabezal.
+
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
+use serde_json::json;
+
+use super::timeline::{self, TimeMap};
+use super::waveform::pill_at;
+use crate::api::{Editor, EditorCx};
+use crate::core::context::Tool;
+use crate::core::dsp::{self, fmt_db, fader_db};
+use crate::core::project::{Clip, Track};
+use crate::theme;
+
+pub struct MultitrackEditor;
+
+pub const TRACK_H: f32 = 80.0;
+pub const HEADER_W: f32 = 210.0;
+
+#[derive(Clone, Default)]
+struct ClipDrag {
+    clip: u32,
+    grab: f64,
+    key: String,
+}
+
+/// Llave estable durante un gesto de arrastre (para agrupar el deshacer).
+pub fn gesture_key(ui: &egui::Ui, resp: &egui::Response, base: &str) -> String {
+    let id = resp.id.with("gesture");
+    if resp.drag_started() || resp.double_clicked() || resp.clicked() {
+        let k = format!("{base}-{:.3}", ui.input(|i| i.time));
+        ui.ctx().data_mut(|d| d.insert_temp(id, k.clone()));
+        return k;
+    }
+    ui.ctx().data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| base.to_string())
+}
+
+fn flag_button(p: &egui::Painter, ui: &egui::Ui, r: Rect, id: egui::Id, label: &str, on: bool, on_bg: egui::Color32, on_fg: egui::Color32, tip: &str) -> bool {
+    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip);
+    let bg = if on { on_bg } else if resp.hovered() { theme::GRAPHITE700 } else { theme::GRAPHITE900 };
+    let fg = if on { on_fg } else if resp.hovered() { theme::CREAM } else { theme::GRAY300 };
+    p.rect_filled(r, CornerRadius::same(3), bg);
+    if !on {
+        p.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.0, theme::cream_a(0.1)), StrokeKind::Inside);
+    }
+    p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(10.0), fg);
+    resp.clicked()
+}
+
+/// Deslizador horizontal con el estilo del diseño (pista fina, perilla naranja).
+pub fn hslider(ui: &egui::Ui, p: &egui::Painter, r: Rect, id: egui::Id, value: f32) -> (egui::Response, Option<f32>) {
+    let resp = ui.interact(r, id, Sense::click_and_drag());
+    let cy = r.center().y;
+    p.line_segment([pos2(r.min.x, cy), pos2(r.max.x, cy)], Stroke::new(4.0, theme::GRAPHITE700));
+    let x = r.min.x + value.clamp(0.0, 1.0) * r.width();
+    p.line_segment([pos2(r.min.x, cy), pos2(x, cy)], Stroke::new(4.0, theme::orange_a(0.45)));
+    p.circle_filled(pos2(x, cy), if resp.hovered() || resp.dragged() { 7.0 } else { 6.0 }, theme::ORANGE);
+    p.circle_stroke(pos2(x, cy), 6.0, Stroke::new(2.0, theme::GRAPHITE900));
+    let mut out = None;
+    if resp.double_clicked() {
+        out = Some(0.8);
+    } else if resp.dragged() || resp.clicked() {
+        if let Some(pp) = resp.interact_pointer_pos() {
+            out = Some(((pp.x - r.min.x) / r.width().max(1.0)).clamp(0.0, 1.0));
+        }
+    }
+    (resp, out)
+}
+
+fn draw_clip(p: &egui::Painter, cx: &mut EditorCx, r: Rect, c: &Clip, t: &Track, selected: bool, audible: bool) {
+    let col = if audible { t.color32() } else { theme::GRAY500 };
+    p.rect_filled(r, CornerRadius::same(6), if audible { theme::with_a(theme::SURFACE, 0.92) } else { theme::with_a(theme::GRAPHITE700, 0.45) });
+    let head = Rect::from_min_max(r.min, pos2(r.max.x, (r.min.y + 15.0).min(r.max.y)));
+    p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, if audible { col } else { theme::GRAPHITE700 });
+    let pt = p.with_clip_rect(head.shrink2(vec2(6.0, 0.0)).intersect(p.clip_rect()));
+    pt.text(pos2(head.min.x + 7.0, head.center().y), Align2::LEFT_CENTER, &c.title, FontId::proportional(10.0), theme::GRAPHITE900);
+    if r.width() > 90.0 {
+        pt.text(pos2(head.max.x - 7.0, head.center().y), Align2::RIGHT_CENTER, "WAV", FontId::proportional(9.0), theme::with_a(theme::GRAPHITE900, 0.75));
+    }
+    let body = Rect::from_min_max(pos2(r.min.x + 3.0, head.max.y + 3.0), pos2(r.max.x - 3.0, r.max.y - 3.0));
+    let project = cx.project;
+    if let Some(f) = project.file(c.file) {
+        let peaks = cx.caches.peaks(f);
+        let cy = body.center().y;
+        let amp = body.height() * 0.5;
+        let w = body.width().max(1.0);
+        let mut x = 0.0;
+        let pb = p.with_clip_rect(body.intersect(p.clip_rect()));
+        while x < w {
+            let t0 = c.offset + (x / w) as f64 * c.len;
+            let t1 = c.offset + ((x + 2.0) / w) as f64 * c.len;
+            let a = f.to_index(t0);
+            let b = f.to_index(t1).max(a + 1);
+            let (mn, mx) = peaks.range(f, false, a, b);
+            let env = dsp::clip_env(c, (x / w) as f64 * c.len);
+            let h = (mx.abs().max(mn.abs()) * env).min(1.0) * amp;
+            pb.line_segment([pos2(body.min.x + x, cy - h), pos2(body.min.x + x, cy + h.max(0.5))], Stroke::new(1.2, theme::with_a(col, 0.85)));
+            x += 2.0;
+        }
+        // Línea de ganancia del clip (envolvente de volumen no destructiva).
+        let gy = body.min.y + (1.0 - (c.gain * 0.7).min(1.0)) * body.height();
+        pb.extend(Shape::dashed_line(&[pos2(body.min.x, gy), pos2(body.max.x, gy)], Stroke::new(1.0, theme::cream_a(0.6)), 4.0, 3.0));
+        // Fundidos
+        let fx = |sec: f64| (sec / c.len.max(1e-6)) as f32 * w;
+        if c.fade_in > 0.0 {
+            pb.add(Shape::convex_polygon(vec![pos2(body.min.x, body.min.y), pos2(body.min.x + fx(c.fade_in), body.min.y), pos2(body.min.x, body.max.y)], theme::with_a(theme::GRAPHITE900, 0.55), Stroke::new(1.0, theme::cream_a(0.5))));
+        }
+        if c.fade_out > 0.0 {
+            pb.add(Shape::convex_polygon(vec![pos2(body.max.x - fx(c.fade_out), body.min.y), pos2(body.max.x, body.min.y), pos2(body.max.x, body.max.y)], theme::with_a(theme::GRAPHITE900, 0.55), Stroke::new(1.0, theme::cream_a(0.5))));
+        }
+    }
+    p.rect_stroke(r, CornerRadius::same(6), Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { theme::CREAM } else { col }), StrokeKind::Inside);
+}
+
+impl Editor for MultitrackEditor {
+    fn ui(&self, ui: &mut egui::Ui, cx: &mut EditorCx) {
+        let project = cx.project;
+        let session = project.session_len();
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let p = ui.painter_at(full);
+
+        // ---- Cabecera de sesión ----
+        let head = Rect::from_min_size(full.min, vec2(full.width(), 28.0));
+        p.rect_filled(head, CornerRadius::ZERO, theme::with_a(theme::CARBON, 0.92));
+        p.line_segment([pos2(head.min.x, head.max.y - 0.5), pos2(head.max.x, head.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+        let mut x = head.min.x + 10.0;
+        x += pill_at(&p, pos2(x, head.center().y), "SESIÓN .LWX", theme::BRONZE) + 8.0;
+        p.text(pos2(x, head.center().y), Align2::LEFT_CENTER, &project.session_name, FontId::proportional(12.0), theme::CREAM);
+        let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(8.0, 3.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        if theme::button(&mut hui, "+ Nuevo Clip", true).on_hover_text("Inserta el archivo activo en la pista seleccionada, en el cabezal").clicked() {
+            cx.invoke("core.mt.add_clip", json!({}));
+        }
+        if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
+            cx.invoke("core.mt.add_track", json!({}));
+        }
+        hui.label(egui::RichText::new(format!("Tempo: {:.0} BPM · {} compases", project.tempo, project.bars)).size(11.0).color(theme::GRAY300));
+
+        // ---- Geometría ----
+        let ruler_y = head.max.y;
+        let body_top = ruler_y + 22.0;
+        let left = Rect::from_min_max(pos2(full.min.x, body_top), pos2((full.min.x + HEADER_W).min(full.max.x), full.max.y - 10.0));
+        let lanes = Rect::from_min_max(pos2(left.max.x, body_top), pos2(full.max.x, full.max.y - 10.0));
+        let ruler = Rect::from_min_max(pos2(lanes.min.x, ruler_y), pos2(lanes.max.x, body_top));
+        let sbar = Rect::from_min_max(pos2(lanes.min.x, full.max.y - 10.0), full.max);
+        let tm = TimeMap::new(lanes, cx.view, session);
+
+        // Regla por compases
+        let corner = Rect::from_min_max(pos2(full.min.x, ruler_y), pos2(left.max.x, body_top));
+        p.rect_filled(corner, CornerRadius::ZERO, theme::CARBON);
+        p.text(pos2(corner.min.x + 10.0, corner.center().y), Align2::LEFT_CENTER, format!("PISTAS ({})", project.tracks.len()), FontId::proportional(10.0), theme::GRAY300);
+        p.text(pos2(corner.max.x - 10.0, corner.center().y), Align2::RIGHT_CENTER, "M · S · R", FontId::proportional(10.0), theme::GRAY300);
+        p.rect_filled(ruler, CornerRadius::ZERO, theme::GRAPHITE900);
+        let bar = project.bar_len();
+        let bar_px = (bar / tm.visible) as f32 * ruler.width();
+        let every = [1u32, 2, 4, 8, 16].into_iter().find(|e| bar_px * *e as f32 >= 74.0).unwrap_or(16);
+        for b in 0..=project.bars {
+            let bx = tm.x(b as f64 * bar);
+            if bx < ruler.min.x - 1.0 || bx > ruler.max.x {
+                continue;
+            }
+            p.line_segment([pos2(bx, ruler.max.y - 7.0), pos2(bx, ruler.max.y)], Stroke::new(1.0, theme::cream_a(0.2)));
+            if b % every == 0 && b < project.bars {
+                p.text(pos2(bx + 4.0, ruler.max.y - 9.0), Align2::LEFT_BOTTOM, format!("Compás {}", b + 1), FontId::proportional(10.0), theme::GRAY300);
+            }
+        }
+        p.line_segment([pos2(full.min.x, body_top - 0.5), pos2(full.max.x, body_top - 0.5)], Stroke::new(1.0, theme::cream_a(0.15)));
+        let rresp = ui.interact(ruler, ui.id().with("mt-ruler"), Sense::click_and_drag());
+        if rresp.clicked() || rresp.dragged() {
+            if let Some(pp) = rresp.interact_pointer_pos() {
+                cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);
+            }
+        }
+
+        // ---- Desplazamiento vertical ----
+        let yid = ui.id().with("mt-yscroll");
+        let content_h = project.tracks.len() as f32 * TRACK_H;
+        let max_y = (content_h - left.height()).max(0.0);
+        let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
+
+        p.rect_filled(lanes, CornerRadius::ZERO, theme::GRAPHITE900);
+        theme::brand_grid(&ui.painter_at(lanes), lanes);
+        let pl = ui.painter_at(lanes);
+        let ph = ui.painter_at(left);
+        p.rect_filled(left, CornerRadius::ZERO, theme::CARBON);
+        p.line_segment([pos2(left.max.x - 0.5, ruler_y), pos2(left.max.x - 0.5, full.max.y)], Stroke::new(1.0, theme::cream_a(0.15)));
+
+        let drag_id = ui.id().with("mt-clip-drag");
+        let mut drag: Option<ClipDrag> = ui.ctx().data(|d| d.get_temp(drag_id));
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let any_solo = project.any_solo();
+        let mut row_rects: Vec<(u32, Rect)> = vec![];
+
+        for (ti, t) in project.tracks.iter().enumerate() {
+            let y = body_top + ti as f32 * TRACK_H - yscroll;
+            let hr = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 1.0, TRACK_H));
+            let lr = Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + TRACK_H));
+            row_rects.push((t.id, lr));
+            if hr.max.y < left.min.y || hr.min.y > left.max.y {
+                continue;
+            }
+            let selected_track = cx.ctx.selected_track == Some(t.id);
+            let audible = !t.mute && (!any_solo || t.solo);
+            // Cabecera de pista
+            ph.rect_filled(hr, CornerRadius::ZERO, if selected_track { theme::with_a(theme::SURFACE, 0.9) } else { theme::CARBON });
+            ph.line_segment([pos2(hr.min.x, hr.max.y - 0.5), pos2(hr.max.x, hr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            if selected_track {
+                ph.rect_filled(Rect::from_min_size(hr.min, vec2(3.0, TRACK_H)), CornerRadius::ZERO, theme::ORANGE);
+            }
+            let hresp = ui.interact(hr, ui.id().with(("trk-head", t.id)), Sense::click());
+            if hresp.clicked() {
+                cx.ctx.selected_track = Some(t.id);
+            }
+            ph.circle_filled(pos2(hr.min.x + 14.0, hr.min.y + 16.0), 5.0, t.color32());
+            let pt = ph.with_clip_rect(Rect::from_min_max(hr.min, pos2(hr.max.x - 80.0, hr.max.y)).intersect(left));
+            pt.text(pos2(hr.min.x + 26.0, hr.min.y + 16.0), Align2::LEFT_CENTER, format!("P{} · {}", ti + 1, t.name), FontId::proportional(12.0), theme::CREAM);
+            let bx = hr.max.x - 8.0 - 3.0 * 22.0;
+            let flags = [("M", "mute", t.mute, theme::ORANGE, theme::CARBON, "Silenciar pista"), ("S", "solo", t.solo, theme::BRONZE, theme::CARBON, "Solo"), ("R", "arm", t.arm, theme::RED, egui::Color32::WHITE, "Armar grabación")];
+            for (k, (lab, field, on, bg, fg, tip)) in flags.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(bx + k as f32 * 22.0, hr.min.y + 6.0), vec2(20.0, 20.0));
+                if flag_button(&ph, ui, r, ui.id().with(("flag", t.id, *field)), lab, *on, *bg, *fg, tip) {
+                    cx.invoke("core.mt.set_track", json!({"track": t.id, "field": field}));
+                }
+            }
+            ph.text(pos2(hr.min.x + 12.0, hr.max.y - 22.0), Align2::LEFT_CENTER, fmt_db(fader_db(t.vol)), FontId::proportional(10.0), theme::GRAY300);
+            let sr = Rect::from_min_max(pos2(hr.min.x + 62.0, hr.max.y - 30.0), pos2(hr.max.x - 12.0, hr.max.y - 14.0));
+            let (sresp, val) = hslider(ui, &ph, sr, ui.id().with(("trk-vol", t.id)), t.vol);
+            if let Some(v) = val {
+                let key = gesture_key(ui, &sresp, &format!("vol-{}", t.id));
+                cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "vol", "value": v}), key);
+            }
+
+            // Carril
+            pl.rect_filled(lr, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, if selected_track { 0.2 } else { 0.4 }));
+            pl.line_segment([pos2(lr.min.x, lr.max.y - 0.5), pos2(lr.max.x, lr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            for c in &t.clips {
+                let x0 = tm.x(c.start);
+                let x1 = tm.x(c.end());
+                if x1 < lanes.min.x || x0 > lanes.max.x {
+                    continue;
+                }
+                let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
+                let sel = cx.ctx.selected_clip == Some((t.id, c.id));
+                draw_clip(&pl, cx, r, c, t, sel, audible);
+            }
+            // Interacción del carril
+            let lresp = ui.interact(lr.intersect(lanes), ui.id().with(("lane", t.id)), Sense::click_and_drag());
+            let hit = |pp: Pos2| t.clips.iter().rev().find(|c| pp.x >= tm.x(c.start) && pp.x <= tm.x(c.end()) && pp.y >= lr.min.y + 6.0 && pp.y <= lr.max.y - 6.0).cloned();
+            if lresp.hovered() {
+                if let Some(pp) = pointer {
+                    if hit(pp).is_some() {
+                        ui.ctx().set_cursor_icon(if cx.ctx.tool == Tool::Razor { egui::CursorIcon::Crosshair } else { egui::CursorIcon::Grab });
+                    }
+                }
+            }
+            if lresp.drag_started() && cx.ctx.tool != Tool::Razor {
+                if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                    if let Some(c) = hit(o) {
+                        cx.ctx.selected_clip = Some((t.id, c.id));
+                        cx.ctx.selected_track = Some(t.id);
+                        drag = Some(ClipDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("move-{}-{:.3}", c.id, ui.input(|i| i.time)) });
+                    }
+                }
+            }
+            if lresp.clicked() {
+                if let Some(pp) = lresp.interact_pointer_pos() {
+                    match hit(pp) {
+                        Some(c) if cx.ctx.tool == Tool::Razor => {
+                            cx.invoke("core.mt.split", json!({"track": t.id, "clip": c.id, "time": tm.t(pp.x)}));
+                        }
+                        Some(c) => {
+                            cx.ctx.selected_clip = Some((t.id, c.id));
+                            cx.ctx.selected_track = Some(t.id);
+                        }
+                        None => {
+                            cx.ctx.selected_track = Some(t.id);
+                            cx.ctx.selected_clip = None;
+                            cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);
+                        }
+                    }
+                }
+            }
+            if lresp.drag_stopped() {
+                drag = None;
+            }
+        }
+
+        // Arrastre de clip en curso (puede cambiar de pista)
+        if let (Some(d), Some(pp)) = (&drag, pointer) {
+            if ui.input(|i| i.pointer.primary_down()) {
+                let track_now = project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == d.clip)).map(|t| t.id);
+                if let Some(tid) = track_now {
+                    let to = row_rects.iter().find(|(_, r)| pp.y >= r.min.y && pp.y < r.max.y).map(|(id, _)| *id).unwrap_or(tid);
+                    let start = tm.t(pp.x) - d.grab;
+                    cx.invoke_coalesced("core.mt.move_clip", json!({"track": tid, "clip": d.clip, "start": start, "to_track": to}), d.key.clone());
+                }
+            } else {
+                drag = None;
+            }
+        }
+        ui.ctx().data_mut(|dd| match &drag {
+            Some(d) => dd.insert_temp(drag_id, d.clone()),
+            None => dd.remove::<ClipDrag>(drag_id),
+        });
+
+        // Cabezal
+        let px = tm.x(cx.ctx.playhead);
+        if px >= lanes.min.x && px <= lanes.max.x {
+            p.line_segment([pos2(px, ruler.min.y), pos2(px, lanes.max.y)], Stroke::new(2.0, theme::ORANGE));
+            p.add(Shape::convex_polygon(vec![pos2(px, ruler.min.y + 2.0), pos2(px + 6.0, ruler.min.y + 8.0), pos2(px, ruler.min.y + 14.0), pos2(px - 6.0, ruler.min.y + 8.0)], theme::ORANGE, Stroke::NONE));
+        }
+
+        // Rueda: vertical (pistas), Shift = tiempo, Ctrl = zoom
+        let area_resp = ui.interact(Rect::from_min_max(left.min, lanes.max), ui.id().with("mt-wheel"), Sense::hover());
+        if area_resp.hovered() {
+            let (sd, ctrl, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl, i.modifiers.shift));
+            if ctrl || shift || max_y <= 0.0 {
+                let lane_resp = ui.interact(lanes, ui.id().with("mt-wheel-lanes"), Sense::hover());
+                timeline::wheel(ui, &lane_resp, cx.view, &tm, session);
+            } else if sd.y != 0.0 {
+                yscroll = (yscroll - sd.y).clamp(0.0, max_y);
+            }
+        }
+        if cx.ctx.playing && cx.view.zoom > 1.0 && (cx.ctx.playhead > tm.start + tm.visible || cx.ctx.playhead < tm.start) {
+            cx.view.scroll = (cx.ctx.playhead - tm.visible * 0.1).max(0.0);
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(yid, yscroll));
+        let corner2 = Rect::from_min_max(pos2(full.min.x, sbar.min.y), pos2(left.max.x, full.max.y));
+        p.rect_filled(corner2, CornerRadius::ZERO, theme::CARBON);
+        timeline::scrollbar(ui, sbar, cx.view, session, ui.id().with("mt-sbar"));
+    }
+}

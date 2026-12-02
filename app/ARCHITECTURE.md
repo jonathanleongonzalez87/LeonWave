@@ -1,0 +1,140 @@
+# LeonWave — arquitectura
+
+Stack: **Rust + eframe/egui** (modo inmediato). Se eligió sobre React/TS porque el mismo
+binario hace audio real (cpal), dibuja miles de muestras por fotograma sin DOM y no hay
+reconciliación de componentes: dividir o re-dibujar paneles no tiene costo de "re-render".
+
+```
+cargo build && cargo test          # compilar y 11 pruebas del núcleo
+target/debug/leonwave              # abrir
+leonwave --workspace 2             # abrir directo en la sala 2 (Multipista)
+leonwave --screenshot shots/x.png  # 120 fotogramas, captura y salida
+```
+
+## 1. Árbol y comunicación
+
+```
+src/
+├─ main.rs                 argumentos y ventana
+├─ app.rs                  shell: barras, salas, transporte, DESPACHADOR de operadores
+├─ api/mod.rs              CONTRATO público v1: Addon, Registrar, OperatorSpec, OpCx, Editor, EditorCx, Request
+├─ core/                   modelo y servicios (sin UI)
+│  ├─ project.rs           Project (≈ bpy.data): archivos, pistas, clips, mezcla, ext{namespace→datos}
+│  ├─ context.rs           AppContext (≈ bpy.context): archivo activo, selección, cabezal, modo, herramienta
+│  ├─ registry.rs          Registry: operadores, editores, paneles, ganchos, atajos, ALIAS, conflictos
+│  ├─ history.rs           deshacer/rehacer por memento (Arc copy-on-write) con "coalesce"
+│  ├─ events.rs            Event + EventLog (consola)
+│  ├─ dsp.rs, synth.rs, wav.rs, audio.rs, caches.rs, meters.rs
+│  └─ modules/             módulos del NÚCLEO, escritos con la misma API que un addon
+│     ├─ transport.rs      core.transport.*
+│     ├─ wave.rs           core.wave.*   (destructivo)
+│     └─ multitrack.rs     core.mt.*     (no destructivo)
+├─ editors/                editores del núcleo (core.editors.*): waveform, multitrack, mixer,
+│                          effects, files, inspector, console, addons_ui (+ timeline util)
+├─ workspaces/             Node (árbol de divisiones), Area, Workspace, presets, guardar/cargar
+│  └─ layout.rs            dibujo del árbol, divisores, cabecera de área, aislamiento de pánicos
+└─ addons/                 addons de la comunidad
+   ├─ host.rs              catálogo, activar/desactivar, permisos, etapas, promover/revertir, recarga
+   ├─ disk.rs              addons declarativos desde addons/<id>/manifest.json (macros + paneles)
+   ├─ spectrum.rs          "Analizador Espectral" (aprobado → listo para promover)
+   ├─ tones.rs             "Generador de Tonos" (en pruebas)
+   └─ crash_lab.rs         "Laboratorio de Fallos" (experimental; demuestra aislamiento)
+addons/limpieza_voz/manifest.json   addon de disco de ejemplo
+```
+
+Flujo de una acción (igual para UI nativa, menú, atajo, consola o addon):
+
+```
+Editor / menú / atajo / addon ──Request::Invoke{op, args, coalesce}──► cola
+  despachador (app.rs::run):
+    1. resolve(id) por alias      2. poll()            3. permiso project.write si es de addon
+    4. before = project.clone()   5. catch_unwind(exec(OpCx))
+    6. Ok → history.push (agrupado por coalesce) → log → Event::OpDone → ganchos
+       Err → restaurar before, log, Event::OpFailed
+       pánico → restaurar before, aislar y desactivar el addon dueño
+```
+
+Los editores **leen** `&Project`, **cambian** el contexto (selección, cabezal: no es deshacible,
+como en un DAW real) y **piden** operadores. Nunca mutan el proyecto directamente.
+
+### Estructuras clave
+```rust
+enum Node { Leaf(Area), Split { dir: Dir, ratio: f32, a: Box<Node>, b: Box<Node> } }
+struct Area { id: u32, editor: String /* "core.editors.mixer" */, view: AreaView { zoom, scroll, tab } }
+struct Workspace { name, mode: EditMode, root: Node, builtin: bool }
+struct OpDef { id, label, category, owner: Owner, undoable, writes, shortcut, poll, exec }
+enum Owner { Core(module), Addon(id) }
+```
+Un área guarda solo el **id** del editor: cambiar el tipo es cambiar un string; si el editor
+desaparece (addon desactivado) el área muestra "Editor no disponible" con botón para reactivarlo.
+
+## 2. Ciclo de vida de un addon
+
+| Etapa | Qué significa | Cómo se avanza |
+|---|---|---|
+| Experimental | carpeta/manifiesto nuevo; se activa a mano concediendo permisos | «Pasar a pruebas» |
+| En pruebas | se usa en áreas reales; se ven conflictos y fallos en el Gestor | «Aprobar» (exige: activo, sin fallos, sin conflictos) |
+| Aprobado | listo para graduarse | «Promover a núcleo» |
+| Núcleo | registrado como `core.<id>`, dueño `Owner::Core` | «Revertir a addon» (para probar) |
+
+Promoción en caliente (`AddonHost::promote`):
+1. desactiva (`unregister` + `remove_owner`), 2. reactiva con espacio `core.<id>` y dueño núcleo,
+3. agrega alias `addon.<id>.X → core.<id>.X` (salas guardadas, macros de disco y atajos siguen
+funcionando), 4. migra `project.ext["addon.<id>"]` → `["core.<id>"]` con `Addon::migrate()`
+como **un paso de deshacer**. El estado queda en `%APPDATA%/LeonWave/addons.json`.
+
+Promoción en el código fuente (cuando la comunidad aprueba): mover `src/addons/<id>.rs` a
+`src/core/modules/<id>.rs`, sumarlo a `core_modules()` y declarar los alias viejos. La lógica no
+se duplica: es el mismo `impl Addon`, solo cambia quién lo carga y su espacio de nombres.
+
+## 3. Contrato de API (v1, `src/api/mod.rs`)
+
+```rust
+trait Addon {
+    fn manifest(&self) -> AddonManifest;          // id, nombre, versión, api_version, permisos, etapa
+    fn register(&self, r: &mut Registrar) -> Result<(), String>;
+    fn unregister(&self, namespace: &str) {}      // limpieza propia
+    fn migrate(&self, data: Value) -> Value { data } // al promover/revertir
+}
+impl Registrar {
+    fn operator(OperatorSpec) -> Result<id>       // exige project.write si writes
+    fn editor(local, label, Arc<dyn Editor>)      // nuevo tipo de área
+    fn panel(local, label, space /* "efectos" | "inspector" */, draw)
+    fn on_event(local, |&Event| -> Option<String>) // exige "events"
+    fn namespace() / full_id()
+}
+op("id", "Etiqueta", |cx: &mut OpCx, args| ...).category(..).shortcut("Ctrl+Shift+T").poll(..).ui_only()
+OpCx { project, ctx, call(id, args) }   // componer operadores en un solo paso de deshacer
+EditorCx { project, ctx, view, registry, caches, invoke(), invoke_coalesced(), toast(), ext(ns) }
+Event: OpDone, OpFailed, AddonEnabled/Disabled/Fault/Promoted, Workspace, Undo, Redo
+Permission: project.read, project.write, ui.shortcuts, events
+```
+Registro **atómico**: si `register()` devuelve error o entra en pánico, se quita lo poco que
+llegó a registrar. Desactivar quita todo lo del dueño. API distinta a v1 → no se carga.
+
+Addons de disco (JSON): sin código ejecutable; `operators[].steps[]` encadena operadores
+existentes y `panels[]` agrega botones. Ids validados (`[a-z0-9_]`), tamaño máximo 256 KB.
+
+## 4. Prototipo — qué probar
+- Dividir/unir/intercambiar/maximizar áreas con los íconos de su cabecera; arrastrar divisores;
+  cambiar el editor de cualquier área en su selector.
+- Salas: Edición de Onda, Multipista, Mezcla, Pruebas y Scripting (Ctrl+1…4); «+» crea una sala
+  desde la actual, clic derecho renombra/duplica/elimina; Archivo › Guardar salas.
+- Sala Pruebas y Scripting → Gestor de Addons: activar Laboratorio de Fallos (concede permisos),
+  provocar un pánico (el addon se aísla, el resto sigue), ver el conflicto de atajo Espacio;
+  aprobar Generador de Tonos; **Promover a núcleo** el Analizador Espectral y ver en la consola
+  (pestaña Operadores) los alias `addon.spectrum.* -> core.spectrum.*`.
+- Consola: `core.wave.amplify {"gain_db": -3}` o `addon.tones.generate {"freq": 1000}`.
+- Editar `addons/limpieza_voz/manifest.json` y pulsar «Recargar carpeta».
+
+## 5. Riesgos y trade-offs
+| Riesgo | Mitigación actual | Límite / siguiente paso |
+|---|---|---|
+| Aislamiento de fallos | `catch_unwind` en editores, paneles, operadores y ganchos; el proyecto se restaura del snapshot y el addon se desactiva | Un bucle infinito o un `abort` no se atrapan: para código de terceros real, cargar addons como WASM (wasmtime con límite de combustible) o en proceso aparte |
+| Seguridad | permisos explícitos; addons de disco sin código; ids validados | los addons compilados dentro del binario confían en su autor |
+| Colisión de ids | espacio de nombres obligatorio `addon.<id>.*`; `id_taken` rechaza duplicados | — |
+| Colisión de atajos | el núcleo se registra primero y gana; el conflicto queda visible en el Gestor y bloquea «Aprobar» | falta un editor de atajos para reasignar |
+| Rendimiento al dividir/redibujar | egui no tiene árbol de componentes: el costo es lineal en lo visible. Formas de onda con caché de picos (256 muestras/bloque) y espectrograma en caché por versión | áreas con muchas pistas podrían virtualizar más |
+| Memoria del deshacer | memento con `Arc`: solo se copian los canales modificados | ediciones grandes repetidas consumen RAM; límite 100 pasos |
+| Migración de datos addon→núcleo | datos por espacio de nombres en `project.ext`, `migrate()` con versión de esquema y paso de deshacer | sin formato de sesión en disco todavía, la migración vive en memoria |
+| Compatibilidad hacia atrás | alias `addon.X → core.X` y reversa al degradar | alias se acumulan: depurar en versiones mayores |

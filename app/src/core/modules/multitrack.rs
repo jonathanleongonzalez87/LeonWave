@@ -1,0 +1,239 @@
+//! Multipista (no destructiva): pistas, clips, mezcla y bastidor. Los archivos no se tocan.
+
+use serde_json::Value;
+
+use super::{b, f, s, u};
+use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
+use crate::core::dsp;
+use crate::core::project::{Clip, Track, PALETTE};
+
+pub struct MultitrackModule;
+
+/// Margen mínimo para dividir un clip: 2 % de la sesión (prototipo HTML, splitClipAtPlayhead).
+pub const SPLIT_MARGIN_FRAC: f64 = 0.02;
+/// Cuadrícula del ajuste magnético: 1/32 de la sesión (prototipo HTML, startDraggingClip).
+pub const SNAP_DIVISIONS: f64 = 32.0;
+/// Fundido no destructivo por defecto de un clip (estimado).
+pub const CLIP_FADE_DEFAULT_S: f64 = 1.0;
+
+fn sel_clip(cx: &OpCx, a: &Value) -> Result<(u32, u32), String> {
+    match (u(a, "track"), u(a, "clip")) {
+        (Some(t), Some(c)) => Ok((t, c)),
+        _ => cx.ctx.selected_clip.ok_or_else(|| "Selecciona un clip primero".to_string()),
+    }
+}
+
+fn clip_mut<'a>(cx: &'a mut OpCx, a: &Value) -> Result<&'a mut Clip, String> {
+    let (t, c) = sel_clip(cx, a)?;
+    cx.project.clip_mut(t, c).ok_or_else(|| "El clip ya no existe".to_string())
+}
+
+pub fn snap_time(session: f64, t: f64) -> f64 {
+    let step = session / SNAP_DIVISIONS;
+    (t / step).round() * step
+}
+
+fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> bool {
+    let margin = SPLIT_MARGIN_FRAC * cx.project.session_len();
+    let new_id = cx.project.alloc_id();
+    let Some(t) = cx.project.track_mut(track) else { return false };
+    let Some(idx) = t.clips.iter().position(|c| c.id == clip) else { return false };
+    let c = t.clips[idx].clone();
+    if at <= c.start + margin || at >= c.end() - margin {
+        return false;
+    }
+    let left_len = at - c.start;
+    let mut right = c.clone();
+    right.id = new_id;
+    right.title = format!("{} (Parte 2)", c.title.trim_end_matches(" (Parte 2)"));
+    right.start = at;
+    right.offset = c.offset + left_len;
+    right.len = c.len - left_len;
+    right.fade_in = 0.0;
+    t.clips[idx].len = left_len;
+    t.clips[idx].fade_out = 0.0;
+    t.clips.insert(idx + 1, right);
+    true
+}
+
+impl Addon for MultitrackModule {
+    fn manifest(&self) -> AddonManifest {
+        AddonManifest { id: "mt".into(), name: "Multipista y mezcla".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Pistas, clips no destructivos, mezclador y bastidor de efectos.".into(), permissions: vec![], stage: Stage::Core }
+    }
+    fn register(&self, r: &mut Registrar) -> Result<(), String> {
+        r.operator(op("add_track", "Añadir pista", |cx, _| {
+            let n = cx.project.tracks.len() + 1;
+            let id = cx.project.alloc_id();
+            let color = PALETTE[(n - 1) % PALETTE.len()];
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+            cx.ctx.selected_track = Some(id);
+            Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
+        }).category("Multipista").shortcut("Ctrl+Shift+N"))?;
+
+        r.operator(op("add_clip", "Insertar clip del archivo activo", |cx, a| {
+            let file_id = u(a, "file").unwrap_or(cx.ctx.active_file);
+            let file = cx.project.file(file_id).ok_or("No hay archivo activo")?;
+            let (title, dur) = (file.name.trim_end_matches(".wav").to_string(), file.duration());
+            let track = u(a, "track").or(cx.ctx.selected_track).or(cx.project.tracks.first().map(|t| t.id)).ok_or("Añade una pista primero")?;
+            let session = cx.project.session_len();
+            let mut start = f(a, "start").unwrap_or(cx.ctx.playhead).clamp(0.0, session);
+            if cx.ctx.snap {
+                start = snap_time(session, start);
+            }
+            let len = dur.min(session - start).max(0.1);
+            let id = cx.project.alloc_id();
+            let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+            let tname = t.name.clone();
+            cx.ctx.selected_clip = Some((track, id));
+            Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
+        }).category("Multipista"))?;
+
+        r.operator(op("move_clip", "Mover clip", |cx, a| {
+            let (tid, cid) = sel_clip(cx, a)?;
+            let session = cx.project.session_len();
+            let to_track = u(a, "to_track").unwrap_or(tid);
+            let mut start = f(a, "start").ok_or("falta el inicio")?;
+            if cx.ctx.snap && !b(a, "free").unwrap_or(false) {
+                start = snap_time(session, start);
+            }
+            let src = cx.project.track_mut(tid).ok_or("pista inexistente")?;
+            let idx = src.clips.iter().position(|c| c.id == cid).ok_or("clip inexistente")?;
+            let mut clip = src.clips.remove(idx);
+            clip.start = start.clamp(0.0, (session - clip.len).max(0.0));
+            let dest = if cx.project.track(to_track).is_some() { to_track } else { tid };
+            let dst = cx.project.track_mut(dest).ok_or("pista inexistente")?;
+            let dst_id = dst.id;
+            dst.clips.push(clip);
+            dst.clips.sort_by(|x, y| x.start.total_cmp(&y.start));
+            cx.ctx.selected_clip = Some((dst_id, cid));
+            Ok("Clip movido".into())
+        }).category("Clip"))?;
+
+        r.operator(op("split", "Dividir clips en el cabezal", |cx, a| {
+            let at = f(a, "time").unwrap_or(cx.ctx.playhead);
+            let targets: Vec<(u32, u32)> = match (u(a, "track"), u(a, "clip")) {
+                (Some(t), Some(c)) => vec![(t, c)],
+                _ => cx.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.id, c.id))).collect(),
+            };
+            let mut n = 0;
+            for (t, c) in targets {
+                if split_clip(cx, t, c, at) {
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err("Coloca el cabezal sobre un clip para dividirlo".into());
+            }
+            Ok(format!("Cuchilla: {n} clip(s) dividido(s) sin alterar el original"))
+        }).category("Clip").shortcut("Ctrl+K"))?;
+
+        r.operator(op("delete_clip", "Quitar clip", |cx, a| {
+            let (t, c) = sel_clip(cx, a)?;
+            let tr = cx.project.track_mut(t).ok_or("pista inexistente")?;
+            tr.clips.retain(|x| x.id != c);
+            cx.ctx.selected_clip = None;
+            Ok("Clip quitado de la sesión (el archivo sigue intacto)".into())
+        }).category("Clip"))?;
+
+        r.operator(op("set_track", "Ajustar pista", |cx, a| {
+            let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
+            let field = s(a, "field").ok_or("falta el campo")?;
+            let toggle = |x: &mut bool| {
+                *x = b(a, "value").unwrap_or(!*x);
+                *x
+            };
+            let msg = match field {
+                "mute" => format!("{}: mute {}", t.name, if toggle(&mut t.mute) { "ON" } else { "OFF" }),
+                "solo" => format!("{}: solo {}", t.name, if toggle(&mut t.solo) { "ON" } else { "OFF" }),
+                "arm" => format!("{}: grabación {}", t.name, if toggle(&mut t.arm) { "armada" } else { "desarmada" }),
+                "fx" => format!("{}: inserciones {}", t.name, if toggle(&mut t.fx) { "ON" } else { "en bypass" }),
+                "phase" => format!("{}: fase {}", t.name, if toggle(&mut t.phase) { "invertida" } else { "normal" }),
+                "vol" => {
+                    t.vol = f(a, "value").ok_or("falta valor")?.clamp(0.0, 1.0) as f32;
+                    format!("{}: {}", t.name, dsp::fmt_db(dsp::fader_db(t.vol)))
+                }
+                "pan" => {
+                    t.pan = f(a, "value").ok_or("falta valor")?.clamp(-100.0, 100.0) as f32;
+                    format!("{}: paneo {:.0}", t.name, t.pan)
+                }
+                "name" => {
+                    t.name = s(a, "value").ok_or("falta valor")?.to_string();
+                    format!("Pista renombrada: {}", t.name)
+                }
+                other => return Err(format!("campo desconocido: {other}")),
+            };
+            Ok(msg)
+        }).category("Mezcla"))?;
+
+        r.operator(op("set_clip", "Ajustar clip", |cx, a| {
+            let c = clip_mut(cx, a)?;
+            if let Some(g) = f(a, "gain_db") {
+                c.gain = if g <= -96.0 { 0.0 } else { dsp::db_to_lin(g) as f32 };
+            }
+            if let Some(v) = f(a, "fade_in") {
+                c.fade_in = v.clamp(0.0, c.len);
+            }
+            if let Some(v) = f(a, "fade_out") {
+                c.fade_out = v.clamp(0.0, c.len);
+            }
+            if let Some(v) = s(a, "title") {
+                c.title = v.to_string();
+            }
+            Ok(format!("Clip «{}» ajustado", c.title))
+        }).category("Clip"))?;
+
+        r.operator(op("clip_normalize", "Normalizar clip (no destructivo)", |cx, a| {
+            let target_db = f(a, "target_db").unwrap_or(dsp::NORMALIZE_DEFAULT_DB);
+            let (t, cid) = sel_clip(cx, a)?;
+            let c = cx.project.clip(t, cid).ok_or("clip inexistente")?.clone();
+            let file = cx.project.file(c.file).ok_or("archivo inexistente")?;
+            let a0 = file.to_index(c.offset);
+            let b0 = file.to_index(c.offset + c.len);
+            let pk = dsp::peak(file, a0, b0).max(dsp::NORMALIZE_MIN_PEAK);
+            let g = dsp::db_to_lin(target_db) / pk;
+            let cm = cx.project.clip_mut(t, cid).ok_or("clip inexistente")?;
+            cm.gain = g as f32;
+            Ok(format!("Ganancia del clip {:+.1} dB (pico a {:.1} dBFS, archivo intacto)", dsp::lin_to_db(g), target_db))
+        }).category("Clip"))?;
+
+        r.operator(op("clip_fade_in", "Fundido de entrada del clip", |cx, a| {
+            let len = f(a, "seconds").unwrap_or(CLIP_FADE_DEFAULT_S);
+            let c = clip_mut(cx, a)?;
+            c.fade_in = len.min(c.len);
+            Ok(format!("Fundido de entrada de {:.1} s (no destructivo)", c.fade_in))
+        }).category("Clip"))?;
+
+        r.operator(op("clip_fade_out", "Fundido de salida del clip", |cx, a| {
+            let len = f(a, "seconds").unwrap_or(CLIP_FADE_DEFAULT_S);
+            let c = clip_mut(cx, a)?;
+            c.fade_out = len.min(c.len);
+            Ok(format!("Fundido de salida de {:.1} s (no destructivo)", c.fade_out))
+        }).category("Clip"))?;
+
+        r.operator(op("clip_silence", "Silenciar clip", |cx, a| {
+            let c = clip_mut(cx, a)?;
+            c.gain = 0.0;
+            Ok(format!("Clip «{}» silenciado (-∞ dB)", c.title))
+        }).category("Clip"))?;
+
+        r.operator(op("set_master", "Ajustar master", |cx, a| {
+            if let Some(v) = f(a, "vol") {
+                cx.project.master_vol = v.clamp(0.0, 1.0) as f32;
+            }
+            if let Some(v) = f(a, "out_gain_db") {
+                cx.project.out_gain_db = v.clamp(-24.0, 12.0) as f32;
+            }
+            Ok(format!("Master {} · salida {:+.1} dB", dsp::fmt_db(dsp::fader_db(cx.project.master_vol)), cx.project.out_gain_db))
+        }).category("Mezcla"))?;
+
+        r.operator(op("fx_toggle", "Activar/omitir efecto del bastidor", |cx, a| {
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            slot.enabled = !slot.enabled;
+            Ok(format!("{}: {}", slot.name, if slot.enabled { "activado en cadena" } else { "en bypass" }))
+        }).category("Efectos"))?;
+        Ok(())
+    }
+}

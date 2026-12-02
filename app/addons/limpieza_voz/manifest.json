@@ -1,0 +1,31 @@
+{
+  "id": "limpieza_voz",
+  "name": "Limpieza de Voz Rápida",
+  "version": "0.2.0",
+  "api_version": 1,
+  "author": "Comunidad LeonWave",
+  "description": "Macro declarativa: normaliza a -1 dBFS (selección o archivo) y suaviza el arranque con un fundido de entrada de 0.5 s.",
+  "stage": "pruebas",
+  "permissions": ["project.read", "project.write", "ui.shortcuts"],
+  "operators": [
+    {
+      "id": "run",
+      "label": "Limpieza de voz (normalizar + fundido)",
+      "category": "Efectos",
+      "shortcut": "Ctrl+Shift+L",
+      "steps": [
+        { "op": "core.wave.normalize", "args": { "target_db": -1.0 } },
+        { "op": "core.wave.fade_in", "args": { "start": 0.0, "end": 0.5 } }
+      ]
+    }
+  ],
+  "panels": [
+    {
+      "id": "panel",
+      "label": "Limpieza de voz",
+      "space": "efectos",
+      "text": "Un solo paso de deshacer para toda la cadena. Edita este archivo y pulsa «Recargar carpeta» en el Gestor de Addons para probar cambios en caliente.",
+      "buttons": ["run"]
+    }
+  ]
+}

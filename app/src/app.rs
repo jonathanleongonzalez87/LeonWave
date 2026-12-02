@@ -1,0 +1,1148 @@
+//! Ventana principal: barra de menús + salas de trabajo, barra de herramientas, árbol de
+//! áreas, transporte. Aquí vive el despachador de operadores (validación, ejecución aislada,
+//! deshacer, registro y eventos) que usan por igual la interfaz nativa y los addons.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Sense, Stroke};
+use serde_json::{json, Value};
+
+use crate::addons::host::AddonHost;
+use crate::api::{AddonAction, Invocation, OpCx, Owner, Request};
+use crate::core::audio::{AudioEngine, PlayBuf};
+use crate::core::caches::Caches;
+use crate::core::context::{AppContext, EditMode, Tool};
+use crate::core::dsp::{self, fmt_time};
+use crate::core::events::{Event, EventLog, LogKind};
+use crate::core::history::History;
+use crate::core::meters::Meters;
+use crate::core::project::{Project, SESSION_RATE};
+use crate::core::registry::Registry;
+use crate::editors::timeline::{self, TimeMap};
+use crate::theme::{self, Icon};
+use crate::workspaces::{self, layout, Workspace};
+
+/// Duración del aviso flotante (prototipo HTML: 2400 ms).
+pub const TOAST_SECS: f64 = 2.4;
+/// Fotogramas antes de la captura con --screenshot.
+pub const SCREENSHOT_FRAMES: u64 = 120;
+
+pub struct LeonWaveApp {
+    project: Project,
+    ctx: AppContext,
+    registry: Registry,
+    host: AddonHost,
+    history: History,
+    log: EventLog,
+    caches: Caches,
+    meters: Meters,
+    workspaces: Vec<Workspace>,
+    active_ws: usize,
+    swap_source: Option<u32>,
+    hovered_area: Option<(u32, String)>,
+    last_timeline_area: Option<u32>,
+    requests: Vec<Request>,
+    toast: Option<(String, f64)>,
+    audio: AudioEngine,
+    mix_dirty: bool,
+    last_mix_build: f64,
+    was_playing: bool,
+    last_play_file_version: u64,
+    saved_playhead: [f64; 2],
+    screenshot: Option<PathBuf>,
+    frame: u64,
+    shot_requested: bool,
+    persist: bool,
+    rename: Option<(usize, String)>,
+}
+
+impl LeonWaveApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let persist = screenshot.is_none();
+        let mut registry = Registry::default();
+        let mut log = EventLog::default();
+        log.push(LogKind::Info, "LeonWave iniciado · API de addons v1");
+        let host = AddonHost::new(&mut registry, &mut log, persist);
+        let (workspaces, active_ws) = match persist.then(workspaces::load).flatten() {
+            Some(s) => {
+                let a = s.active.min(s.list.len() - 1);
+                (s.list, a)
+            }
+            None => (workspaces::presets(), 0),
+        };
+        let active_ws = start_ws.filter(|i| *i < workspaces.len()).unwrap_or(active_ws);
+        let audio = if persist { AudioEngine::new() } else { AudioEngine::disabled() };
+        log.push(LogKind::Info, format!("Salida de audio: {} ({} Hz)", audio.device_name, audio.device_rate));
+        let mut ctx = AppContext::default();
+        ctx.mode = workspaces[active_ws].mode;
+        if ctx.mode == EditMode::NonDestructive {
+            ctx.playhead = 0.18 * Project::demo_session_len();
+        }
+        let mut app = Self {
+            project: Project::demo(),
+            ctx,
+            registry,
+            host,
+            history: History::default(),
+            log,
+            caches: Caches::default(),
+            meters: Meters::default(),
+            workspaces,
+            active_ws,
+            swap_source: None,
+            hovered_area: None,
+            last_timeline_area: None,
+            requests: vec![],
+            toast: None,
+            audio,
+            mix_dirty: true,
+            last_mix_build: 0.0,
+            was_playing: false,
+            last_play_file_version: 0,
+            saved_playhead: [5.76, 0.18 * Project::demo_session_len()],
+            screenshot,
+            frame: 0,
+            shot_requested: false,
+            persist,
+            rename: None,
+        };
+        app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
+        app
+    }
+
+    fn ws(&self) -> &Workspace {
+        &self.workspaces[self.active_ws]
+    }
+
+    fn toast(&mut self, msg: impl Into<String>, now: f64) {
+        let m = msg.into();
+        if !m.is_empty() {
+            self.toast = Some((m, now + TOAST_SECS));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Despachador de operadores
+    // ------------------------------------------------------------------
+    fn run(&mut self, inv: Invocation, now: f64) {
+        let Some(op) = self.registry.op(&inv.op).cloned() else {
+            self.log.push(LogKind::Error, format!("Operador desconocido: {}", inv.op));
+            self.toast(format!("Operador desconocido: {}", inv.op), now);
+            return;
+        };
+        if let Some(p) = &op.poll {
+            if let Err(e) = p(&self.project, &self.ctx) {
+                self.toast(e.clone(), now);
+                self.log.push(LogKind::Warn, format!("{}: {e}", op.label));
+                return;
+            }
+        }
+        if op.writes {
+            if let Owner::Addon(a) = &op.owner {
+                let allowed = self.host.find(a).map(|e| e.granted.contains(&crate::api::Permission::WriteProject)).unwrap_or(false);
+                if !allowed {
+                    self.toast(format!("{}: el addon no tiene permiso para modificar el proyecto", op.label), now);
+                    return;
+                }
+            }
+        }
+        let before = self.project.clone();
+        let exec = op.exec.clone();
+        let registry = &self.registry;
+        let project = &mut self.project;
+        let ctx = &mut self.ctx;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let mut cx = OpCx { project, ctx, reg: registry, depth: 0 };
+            exec(&mut cx, &inv.args)
+        }));
+        let quiet = inv.coalesce.is_some();
+        match res {
+            Ok(Ok(msg)) => {
+                if op.undoable {
+                    let coalesced = inv.coalesce.is_some() && self.history.undo.last().and_then(|e| e.coalesce.clone()) == inv.coalesce;
+                    self.history.push(op.label.clone(), before, inv.coalesce.clone());
+                    self.mix_dirty = true;
+                    if !coalesced {
+                        self.log.push(LogKind::Op, format!("{} -> {}", op.id, if msg.is_empty() { &op.label } else { &msg }));
+                        self.emit(Event::OpDone { id: op.id.clone(), label: op.label.clone() });
+                    }
+                } else if !msg.is_empty() && !quiet && op.id != "core.transport.seek" {
+                    self.log.push(LogKind::Info, msg.clone());
+                }
+                if !quiet && !msg.is_empty() && op.id != "core.wave.set_selection" {
+                    self.toast(msg, now);
+                }
+            }
+            Ok(Err(e)) => {
+                self.project = before;
+                self.log.push(LogKind::Warn, format!("{} falló: {e}", op.id));
+                self.emit(Event::OpFailed { id: op.id.clone(), error: e.clone() });
+                self.toast(e, now);
+            }
+            Err(_) => {
+                // Pánico: se restaura el proyecto y, si es de un addon, se aísla.
+                self.project = before;
+                let msg = format!("pánico en el operador {}", op.id);
+                self.log.push(LogKind::Error, msg.clone());
+                if let Owner::Addon(a) = &op.owner {
+                    let a = a.clone();
+                    self.host.fault(&a, msg.clone(), &mut self.registry, &mut self.log);
+                    self.emit(Event::AddonFault { id: a, error: msg.clone() });
+                }
+                self.toast(format!("{msg}: proyecto restaurado"), now);
+            }
+        }
+    }
+
+    fn emit(&mut self, e: Event) {
+        let hooks = self.registry.hooks.clone();
+        let mut faulted = vec![];
+        for h in hooks {
+            match catch_unwind(AssertUnwindSafe(|| (h.f)(&e))) {
+                Ok(Some(msg)) => self.log.push(LogKind::Addon, msg),
+                Ok(None) => {}
+                Err(_) => faulted.push(h.owner.clone()),
+            }
+        }
+        for o in faulted {
+            if let Owner::Addon(a) = o {
+                self.host.fault(&a, "pánico en un gancho de eventos".into(), &mut self.registry, &mut self.log);
+            }
+        }
+    }
+
+    fn undo(&mut self, now: f64) {
+        match self.history.undo(&mut self.project) {
+            Some(l) => {
+                self.mix_dirty = true;
+                self.log.push(LogKind::Op, format!("Deshacer: {l}"));
+                self.toast(format!("Deshacer: {l}"), now);
+                self.emit(Event::Undo(l));
+                self.fix_context();
+            }
+            None => self.toast("No hay más acciones para deshacer", now),
+        }
+    }
+
+    fn redo(&mut self, now: f64) {
+        match self.history.redo(&mut self.project) {
+            Some(l) => {
+                self.mix_dirty = true;
+                self.log.push(LogKind::Op, format!("Rehacer: {l}"));
+                self.toast(format!("Rehacer: {l}"), now);
+                self.emit(Event::Redo(l));
+                self.fix_context();
+            }
+            None => self.toast("No hay nada para rehacer", now),
+        }
+    }
+
+    /// Tras deshacer, el contexto puede apuntar a algo que ya no existe.
+    fn fix_context(&mut self) {
+        if self.project.file(self.ctx.active_file).is_none() {
+            self.ctx.active_file = self.project.files.first().map(|f| f.id).unwrap_or(0);
+        }
+        if let Some((t, c)) = self.ctx.selected_clip {
+            if self.project.clip(t, c).is_none() {
+                self.ctx.selected_clip = None;
+            }
+        }
+        if let Some(f) = self.project.file(self.ctx.active_file) {
+            let d = f.duration();
+            if self.ctx.mode == EditMode::Destructive {
+                self.ctx.playhead = self.ctx.playhead.min(d);
+                self.ctx.selection = (self.ctx.selection.0.min(d), self.ctx.selection.1.min(d));
+            }
+        }
+    }
+
+    fn set_workspace(&mut self, i: usize, now: f64) {
+        if i >= self.workspaces.len() || i == self.active_ws {
+            return;
+        }
+        let old_mode = self.ctx.mode;
+        self.active_ws = i;
+        let new_mode = self.workspaces[i].mode;
+        if new_mode != old_mode {
+            self.ctx.playing = false;
+            let oi = if old_mode == EditMode::Destructive { 0 } else { 1 };
+            let ni = if new_mode == EditMode::Destructive { 0 } else { 1 };
+            self.saved_playhead[oi] = self.ctx.playhead;
+            self.ctx.playhead = self.saved_playhead[ni];
+            self.ctx.mode = new_mode;
+        }
+        self.swap_source = None;
+        let name = self.workspaces[i].name.clone();
+        self.log.push(LogKind::Info, format!("Sala de trabajo: {name}"));
+        self.emit(Event::Workspace(name.clone()));
+        self.toast(format!("Sala: {name}"), now);
+    }
+
+    fn save_workspaces(&mut self, now: f64) {
+        match workspaces::save(&self.workspaces, self.active_ws) {
+            Ok(p) => self.toast(format!("Salas guardadas en {}", p.display()), now),
+            Err(e) => self.toast(format!("No se pudieron guardar las salas: {e}"), now),
+        }
+    }
+
+    fn handle_addon(&mut self, a: AddonAction, now: f64) {
+        match a {
+            AddonAction::Enable(id) => match self.host.enable(&id, &mut self.registry, &mut self.log) {
+                Ok(()) => {
+                    self.toast(format!("Addon activado: {id}"), now);
+                    self.emit(Event::AddonEnabled(id));
+                }
+                Err(e) => self.toast(format!("No se pudo activar {id}: {e}"), now),
+            },
+            AddonAction::Disable(id) => {
+                self.host.disable(&id, &mut self.registry, &mut self.log);
+                self.toast(format!("Addon desactivado: {id} (sus áreas muestran un aviso)"), now);
+                self.emit(Event::AddonDisabled(id));
+            }
+            AddonAction::Grant(id, p, on) => self.host.grant(&id, p, on),
+            AddonAction::SetStage(id, s) => match self.host.set_stage(&id, s, &self.registry) {
+                Ok(()) => {
+                    self.log.push(LogKind::Addon, format!("{id}: etapa «{}»", s.label()));
+                    self.toast(format!("{id}: {}", s.label()), now);
+                }
+                Err(e) => self.toast(e, now),
+            },
+            AddonAction::Promote(id) | AddonAction::Demote(id) => {
+                let promote = !self.host.find(&id).map(|e| e.promoted).unwrap_or(false);
+                let res = if promote { self.host.promote(&id, &mut self.registry, &mut self.log) } else { self.host.demote(&id, &mut self.registry, &mut self.log) };
+                match res {
+                    Ok(m) => {
+                        // Migración de datos del proyecto, como un paso de deshacer más.
+                        if let Some(data) = self.project.ext.get(&m.from_ns).cloned() {
+                            let before = self.project.clone();
+                            self.project.ext.remove(&m.from_ns);
+                            let migrated = m.addon.migrate(data);
+                            self.project.ext.insert(m.to_ns.clone(), migrated);
+                            self.history.push(format!("Migrar datos {} -> {}", m.from_ns, m.to_ns), before, None);
+                            self.log.push(LogKind::Addon, format!("Datos migrados: {} -> {}", m.from_ns, m.to_ns));
+                        }
+                        // Las áreas guardadas con el id viejo siguen funcionando por alias.
+                        self.emit(Event::AddonPromoted { id: id.clone(), to: m.to_ns.clone() });
+                        self.toast(if promote { format!("«{id}» ahora es parte del núcleo ({})", m.to_ns) } else { format!("«{id}» volvió a ser addon") }, now);
+                    }
+                    Err(e) => self.toast(e, now),
+                }
+            }
+            AddonAction::Reload => {
+                let n = self.host.reload_disk(&mut self.registry, &mut self.log);
+                self.toast(format!("Addons de disco releídos: {n}"), now);
+            }
+        }
+    }
+
+    fn process_requests(&mut self, ctx: &egui::Context, now: f64) {
+        let reqs = std::mem::take(&mut self.requests);
+        for r in reqs {
+            match r {
+                Request::Invoke(inv) => self.run(inv, now),
+                Request::Toast(m) => self.toast(m, now),
+                Request::Undo => self.undo(now),
+                Request::Redo => self.redo(now),
+                Request::UndoSteps(n) => {
+                    for _ in 0..n {
+                        self.undo(now);
+                    }
+                }
+                Request::Addon(a) => self.handle_addon(a, now),
+                Request::OpenWorkspaceMode(m) => {
+                    if self.ctx.mode != m {
+                        if let Some(i) = self.workspaces.iter().position(|w| w.mode == m) {
+                            self.set_workspace(i, now);
+                        }
+                    }
+                }
+                Request::Import => {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Audio WAV", &["wav"]).pick_file() {
+                        self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": path.to_string_lossy()}), coalesce: None }, now);
+                    }
+                }
+                Request::Export => self.export(now),
+                Request::ClearLog => self.log.entries.clear(),
+            }
+        }
+        if !self.requests.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn export(&mut self, now: f64) {
+        let (name, sr, l, r) = if self.ctx.mode == EditMode::Destructive {
+            let Some(f) = self.project.file(self.ctx.active_file) else { return };
+            let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
+            let l: Vec<f32> = f.l.iter().map(|v| v * g).collect();
+            let r: Vec<f32> = f.r.iter().map(|v| v * g).collect();
+            (f.name.clone(), f.sample_rate, l, r)
+        } else {
+            let (l, r) = dsp::mixdown(&self.project);
+            (self.project.session_name.replace(".lwx", "_mezcla.wav"), SESSION_RATE, l, r)
+        };
+        if let Some(path) = rfd::FileDialog::new().add_filter("WAV 24-bit", &["wav"]).set_file_name(&name).save_file() {
+            match crate::core::wav::write(&path, sr, &l, &r) {
+                Ok(()) => {
+                    self.log.push(LogKind::Info, format!("Exportado {}", path.display()));
+                    self.toast(format!("Exportado: {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("")), now);
+                }
+                Err(e) => self.toast(format!("No se pudo exportar: {e}"), now),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Transporte y medidores
+    // ------------------------------------------------------------------
+    fn content_len(&self) -> f64 {
+        match self.ctx.mode {
+            EditMode::Destructive => self.project.file(self.ctx.active_file).map(|f| f.duration()).unwrap_or(0.0),
+            EditMode::NonDestructive => self.project.session_len(),
+        }
+    }
+
+    fn play_buffer(&mut self) -> Option<PlayBuf> {
+        match self.ctx.mode {
+            EditMode::Destructive => {
+                let f = self.project.file(self.ctx.active_file)?;
+                self.last_play_file_version = f.version;
+                Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain: dsp::db_to_lin(self.project.out_gain_db as f64) as f32 })
+            }
+            EditMode::NonDestructive => {
+                let (l, r) = dsp::mixdown(&self.project);
+                self.mix_dirty = false;
+                Some(PlayBuf { l: Arc::new(l), r: Arc::new(r), sr: SESSION_RATE, gain: 1.0 })
+            }
+        }
+    }
+
+    fn loop_range(&self) -> (f64, f64) {
+        if self.ctx.mode == EditMode::Destructive && self.ctx.has_selection() {
+            self.ctx.sel_sorted()
+        } else {
+            (0.0, self.content_len())
+        }
+    }
+
+    fn sync_transport(&mut self, dt: f64, now: f64) {
+        let len = self.content_len();
+        let use_engine = self.audio.available();
+        if self.ctx.playing && !self.was_playing {
+            if self.ctx.playhead >= len - 0.01 {
+                self.ctx.playhead = 0.0;
+            }
+            if use_engine {
+                if let Some(buf) = self.play_buffer() {
+                    self.audio.start(buf, self.ctx.playhead, self.loop_range(), self.ctx.looping);
+                    self.last_mix_build = now;
+                }
+            }
+        }
+        if !self.ctx.playing && self.was_playing && use_engine {
+            self.audio.stop();
+        }
+        if self.ctx.playing {
+            if use_engine {
+                if !self.audio.is_playing() {
+                    self.ctx.playing = false;
+                    self.ctx.playhead = 0.0;
+                } else {
+                    let pos = self.audio.position();
+                    // Si la interfaz movió el cabezal, el motor salta allí.
+                    if (self.ctx.playhead - pos).abs() > 0.25 && self.was_playing {
+                        self.audio.seek(self.ctx.playhead);
+                    } else {
+                        self.ctx.playhead = pos;
+                    }
+                }
+                self.audio.set_looping(self.ctx.looping);
+                let stale = match self.ctx.mode {
+                    EditMode::NonDestructive => self.mix_dirty && now - self.last_mix_build > 0.15,
+                    EditMode::Destructive => self.project.file(self.ctx.active_file).map(|f| f.version != self.last_play_file_version).unwrap_or(false),
+                };
+                if stale {
+                    if let Some(b) = self.play_buffer() {
+                        self.audio.swap_buffer(b);
+                        self.last_mix_build = now;
+                    }
+                }
+            } else {
+                self.ctx.playhead += dt;
+                let (ls, le) = self.loop_range();
+                let end = if self.ctx.looping { le } else { len };
+                if self.ctx.playhead >= end {
+                    if self.ctx.looping {
+                        self.ctx.playhead = ls;
+                    } else {
+                        self.ctx.playing = false;
+                        self.ctx.playhead = 0.0;
+                    }
+                }
+            }
+        }
+        self.was_playing = self.ctx.playing;
+
+        // Medidores
+        let dtf = dt as f32;
+        let (mut ml, mut mr) = (0.0, 0.0);
+        if self.ctx.playing {
+            if use_engine {
+                let (l, r) = self.audio.take_peaks();
+                ml = l;
+                mr = r;
+            } else if self.ctx.mode == EditMode::Destructive {
+                if let Some(f) = self.project.file(self.ctx.active_file) {
+                    let a = f.to_index(self.ctx.playhead);
+                    let b = (a + 1024).min(f.len());
+                    let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
+                    for i in a..b {
+                        ml = f32::max(ml, f.l[i].abs() * g);
+                        mr = f32::max(mr, f.r[i].abs() * g);
+                    }
+                }
+            }
+        }
+        if self.ctx.mode == EditMode::NonDestructive {
+            let mg = dsp::fader_gain(self.project.master_vol) * dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
+            let (mut sl, mut sr) = (0.0f32, 0.0f32);
+            let ids: Vec<u32> = self.project.tracks.iter().map(|t| t.id).collect();
+            for (i, id) in ids.iter().enumerate() {
+                let (l, r) = if self.ctx.playing { dsp::track_level(&self.project, &self.project.tracks[i], self.ctx.playhead) } else { (0.0, 0.0) };
+                sl += l;
+                sr += r;
+                self.meters.update_track(*id, l, r, dtf);
+            }
+            if self.ctx.playing && !use_engine {
+                ml = sl * mg;
+                mr = sr * mg;
+            }
+        }
+        self.meters.update_master(ml, mr, dtf);
+    }
+
+    // ------------------------------------------------------------------
+    // Atajos de teclado
+    // ------------------------------------------------------------------
+    fn shortcuts(&mut self, ctx: &egui::Context, now: f64) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let z = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::Z)));
+        let y = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Y)));
+        if z || y {
+            self.redo(now);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Z))) {
+            self.undo(now);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Space))) {
+            if let Some((id, _)) = self.hovered_area.clone() {
+                let ws = &mut self.workspaces[self.active_ws];
+                ws.maximized = if ws.maximized == Some(id) { None } else { Some(id) };
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.swap_source = None;
+        }
+        // Teclas numéricas: cambiar de sala (Ctrl+1..9)
+        for (k, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6].iter().enumerate() {
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, *key))) {
+                self.set_workspace(k, now);
+            }
+        }
+        let mut binds = self.registry.keymap.clone();
+        binds.sort_by_key(|b| std::cmp::Reverse(b.shortcut.ctrl as u8 + b.shortcut.shift as u8 + b.shortcut.alt as u8));
+        for b in binds {
+            let sc = KeyboardShortcut::new(b.shortcut.modifiers(), b.shortcut.key);
+            let hit = ctx.input_mut(|i| {
+                if b.shortcut.modifiers().is_none() && !i.modifiers.is_none() {
+                    return false;
+                }
+                i.consume_shortcut(&sc)
+            });
+            if hit {
+                self.requests.push(Request::Invoke(Invocation { op: b.op.clone(), args: Value::Object(Default::default()), coalesce: None }));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Interfaz
+    // ------------------------------------------------------------------
+    fn op_item(&mut self, ui: &mut egui::Ui, id: &str, label: Option<&str>) {
+        let Some(op) = self.registry.op(id) else { return };
+        let ok = op.poll.as_ref().map(|p| p(&self.project, &self.ctx).is_ok()).unwrap_or(true);
+        let mut b = egui::Button::new(label.unwrap_or(&op.label));
+        if let Some(sc) = op.shortcut {
+            b = b.shortcut_text(sc.label());
+        }
+        let resp = ui.add_enabled(ok, b);
+        let resp = if let Owner::Addon(a) = &op.owner { resp.on_hover_text(format!("Aportado por el addon «{a}»")) } else { resp };
+        if resp.clicked() {
+            self.requests.push(Request::Invoke(Invocation { op: op.id.clone(), args: json!({}), coalesce: None }));
+            ui.close_menu();
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui, now: f64) {
+        ui.horizontal_centered(|ui| {
+            // Identidad
+            let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            theme::paint_icon(ui.painter(), r, Icon::Logo, theme::ORANGE);
+            ui.add_space(2.0);
+            ui.label(RichText::new("Leon").size(16.0).strong().color(theme::CREAM));
+            ui.add_space(-6.0);
+            ui.label(RichText::new("Wave").size(16.0).color(theme::BRONZE));
+            ui.add_space(10.0);
+            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
+                if ui.button("Importar audio (WAV)...").clicked() {
+                    self.requests.push(Request::Import);
+                    ui.close_menu();
+                }
+                if ui.button(if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV 24-bit)..." } else { "Exportar mezcla de la sesión (WAV 24-bit)..." }).clicked() {
+                    self.requests.push(Request::Export);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Guardar salas de trabajo").clicked() {
+                    self.save_workspaces(now);
+                    ui.close_menu();
+                }
+                if ui.button("Salir").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(RichText::new("Edición").size(11.5).color(theme::GRAY300), |ui| {
+                let ul = self.history.undo.last().map(|e| format!("Deshacer: {}", e.label)).unwrap_or_else(|| "Deshacer".into());
+                if ui.add_enabled(!self.history.undo.is_empty(), egui::Button::new(ul).shortcut_text("Ctrl+Z")).clicked() {
+                    self.requests.push(Request::Undo);
+                    ui.close_menu();
+                }
+                let rl = self.history.redo.last().map(|e| format!("Rehacer: {}", e.label)).unwrap_or_else(|| "Rehacer".into());
+                if ui.add_enabled(!self.history.redo.is_empty(), egui::Button::new(rl).shortcut_text("Ctrl+Shift+Z")).clicked() {
+                    self.requests.push(Request::Redo);
+                    ui.close_menu();
+                }
+                ui.separator();
+                self.op_item(ui, "core.wave.crop", None);
+                self.op_item(ui, "core.wave.delete", None);
+                self.op_item(ui, "core.wave.add_marker", None);
+                if ui.button("Seleccionar todo").clicked() {
+                    let d = self.content_len();
+                    self.ctx.selection = (0.0, d);
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button(RichText::new("Multipista").size(11.5).color(theme::GRAY300), |ui| {
+                self.op_item(ui, "core.mt.add_track", None);
+                self.op_item(ui, "core.mt.add_clip", None);
+                self.op_item(ui, "core.mt.split", None);
+                self.op_item(ui, "core.mt.delete_clip", None);
+            });
+            ui.menu_button(RichText::new("Efectos").size(11.5).color(theme::GRAY300), |ui| {
+                let ids: Vec<(String, String)> = self.registry.operators.values().filter(|o| matches!(o.category.as_str(), "Efectos" | "Generar" | "Addons")).map(|o| (o.id.clone(), o.category.clone())).collect();
+                let mut last = String::new();
+                for (id, cat) in ids {
+                    if cat != last {
+                        if !last.is_empty() {
+                            ui.separator();
+                        }
+                        ui.label(RichText::new(cat.to_uppercase()).size(9.5).color(theme::GRAY300));
+                        last = cat;
+                    }
+                    self.op_item(ui, &id, None);
+                }
+            });
+            ui.menu_button(RichText::new("Vista").size(11.5).color(theme::GRAY300), |ui| {
+                for i in 0..self.workspaces.len() {
+                    let name = self.workspaces[i].name.clone();
+                    if ui.add(egui::Button::new(name).selected(i == self.active_ws).shortcut_text(if i < 6 { format!("Ctrl+{}", i + 1) } else { String::new() })).clicked() {
+                        self.set_workspace(i, now);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("Nueva sala desde la actual").clicked() {
+                    self.duplicate_ws(now);
+                    ui.close_menu();
+                }
+                if ui.button("Restablecer salas predefinidas").clicked() {
+                    let user: Vec<Workspace> = self.workspaces.iter().filter(|w| !w.builtin).cloned().collect();
+                    self.workspaces = workspaces::presets();
+                    self.workspaces.extend(user);
+                    self.active_ws = 0;
+                    self.ctx.mode = self.workspaces[0].mode;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button(RichText::new("Transporte").size(11.5).color(theme::GRAY300), |ui| {
+                for id in ["core.transport.play", "core.transport.stop", "core.transport.to_start", "core.transport.loop", "core.transport.record"] {
+                    self.op_item(ui, id, None);
+                }
+            });
+            ui.menu_button(RichText::new("Addons").size(11.5).color(theme::GRAY300), |ui| {
+                if ui.button("Abrir gestor de addons (sala Pruebas y Scripting)").clicked() {
+                    if let Some(i) = self.workspaces.iter().position(|w| w.name.starts_with("Pruebas")) {
+                        self.set_workspace(i, now);
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Recargar carpeta de addons").clicked() {
+                    self.requests.push(Request::Addon(AddonAction::Reload));
+                    ui.close_menu();
+                }
+                ui.separator();
+                let rows: Vec<(String, String, bool)> = self.host.entries.iter().map(|e| (e.manifest.id.clone(), e.manifest.name.clone(), e.is_active())).collect();
+                for (id, name, on) in rows {
+                    let mut v = on;
+                    if ui.checkbox(&mut v, name).changed() {
+                        self.requests.push(Request::Addon(if v { AddonAction::Enable(id) } else { AddonAction::Disable(id) }));
+                    }
+                }
+            });
+            ui.menu_button(RichText::new("Ayuda").size(11.5).color(theme::GRAY300), |ui| {
+                ui.label(RichText::new("ATAJOS").size(9.5).color(theme::GRAY300));
+                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
+                    ui.label(format!("{k}  —  {v}"));
+                }
+                for b in self.registry.keymap.iter() {
+                    let label = self.registry.operators.get(&b.op).map(|o| o.label.clone()).unwrap_or_default();
+                    ui.label(format!("{}  —  {}", b.shortcut.label(), label));
+                }
+            });
+            ui.add_space(12.0);
+
+            // Selector de salas de trabajo
+            egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(2)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for i in 0..self.workspaces.len() {
+                    let w = &self.workspaces[i];
+                    let active = i == self.active_ws;
+                    let icon = if w.mode == EditMode::Destructive { Icon::Wave } else { Icon::Tracks };
+                    let galley = ui.painter().layout_no_wrap(w.name.clone(), FontId::proportional(11.5), if active { theme::CARBON } else { theme::GRAY300 });
+                    let size = vec2(galley.size().x + 32.0, 24.0);
+                    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let p = ui.painter();
+                    if active {
+                        p.rect_filled(r, CornerRadius::same(4), theme::ORANGE);
+                    } else if resp.hovered() {
+                        p.rect_filled(r, CornerRadius::same(4), theme::SURFACE);
+                    }
+                    let fg = if active { theme::CARBON } else if resp.hovered() { theme::CREAM } else { theme::GRAY300 };
+                    theme::paint_icon(p, egui::Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 7.0), vec2(14.0, 14.0)), icon, fg);
+                    p.galley(pos2(r.min.x + 26.0, r.center().y - galley.size().y / 2.0), galley, fg);
+                    let resp = resp.on_hover_text(if w.mode == EditMode::Destructive { "Edición destructiva" } else { "Edición no destructiva" });
+                    if resp.clicked() {
+                        self.set_workspace(i, now);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Renombrar...").clicked() {
+                            self.rename = Some((i, self.workspaces[i].name.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicar").clicked() {
+                            self.set_workspace(i, now);
+                            self.duplicate_ws(now);
+                            ui.close_menu();
+                        }
+                        if ui.button("Guardar todas las salas").clicked() {
+                            self.save_workspaces(now);
+                            ui.close_menu();
+                        }
+                        let can_delete = !self.workspaces[i].builtin && self.workspaces.len() > 1;
+                        if ui.add_enabled(can_delete, egui::Button::new("Eliminar")).clicked() {
+                            self.workspaces.remove(i);
+                            if self.active_ws >= self.workspaces.len() {
+                                self.active_ws = self.workspaces.len() - 1;
+                            }
+                            self.ctx.mode = self.workspaces[self.active_ws].mode;
+                            ui.close_menu();
+                        }
+                    });
+                }
+                if theme::mini_icon_button(ui, Icon::Plus, "Nueva sala a partir de la actual", false).clicked() {
+                    self.duplicate_ws(now);
+                }
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                ui.painter().rect_filled(r, CornerRadius::same(4), if resp.hovered() { theme::GRAPHITE700 } else { theme::SURFACE });
+                ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, theme::bronze_a(0.3)), egui::StrokeKind::Inside);
+                theme::paint_icon(ui.painter(), r.shrink(7.0), Icon::Logo, theme::ORANGE);
+                if resp.on_hover_text("Acerca de LeonWave").clicked() {
+                    self.requests.push(Request::Toast("LeonWave · editor de audio con áreas, salas y addons".into()));
+                }
+                egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.1))).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (d, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(d.center(), 3.0, if self.audio.available() { theme::EMERALD } else { theme::GRAY500 });
+                        let rate = self.project.file(self.ctx.active_file).map(|f| f.sample_rate).unwrap_or(SESSION_RATE);
+                        ui.label(RichText::new(format!("{:.1} kHz · 24-bit", rate as f32 / 1000.0)).size(10.5).color(theme::GRAY300))
+                            .on_hover_text(format!("Salida: {}", self.audio.device_name));
+                    });
+                });
+            });
+        });
+    }
+
+    fn duplicate_ws(&mut self, now: f64) {
+        let mut w = self.ws().clone();
+        w.builtin = false;
+        w.maximized = None;
+        let n = self.workspaces.iter().filter(|w| !w.builtin).count() + 1;
+        w.name = format!("Mi sala {n}");
+        self.workspaces.push(w);
+        let i = self.workspaces.len() - 1;
+        self.active_ws = i;
+        self.rename = Some((i, self.workspaces[i].name.clone()));
+        if self.persist {
+            let _ = workspaces::save(&self.workspaces, self.active_ws);
+        }
+        self.toast("Sala nueva creada: cambia sus áreas y se guarda con «Guardar salas»", now);
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let tools = [(Tool::Select, Icon::Select, "Selección de tiempo (T)", "core.transport.tool_select"), (Tool::Move, Icon::Move, "Mover / desplazar (V)", "core.transport.tool_move"), (Tool::Razor, Icon::Razor, "Cuchilla / dividir clip (R)", "core.transport.tool_razor")];
+            for (t, icon, tip, op) in tools {
+                let active = self.ctx.tool == t;
+                if theme::icon_button(ui, icon, tip, active, if active { theme::ORANGE } else { theme::GRAY300 }).clicked() {
+                    self.requests.push(Request::Invoke(Invocation { op: op.into(), args: json!({}), coalesce: Some("tool".into()) }));
+                }
+            }
+            if theme::icon_button(ui, Icon::Undo, "Deshacer (Ctrl+Z)", false, theme::GRAY300).clicked() {
+                self.requests.push(Request::Undo);
+            }
+            if theme::icon_button(ui, Icon::Redo, "Rehacer (Ctrl+Shift+Z)", false, theme::GRAY300).clicked() {
+                self.requests.push(Request::Redo);
+            }
+            let (r, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
+            ui.painter().line_segment([pos2(r.center().x, r.min.y), pos2(r.center().x, r.max.y)], Stroke::new(1.0, theme::cream_a(0.15)));
+            // Herramientas contextuales según la sala
+            let ctxtools: Vec<(Icon, &str, &str, Color32)> = if self.ctx.mode == EditMode::Destructive {
+                vec![(Icon::Crop, "Recortar a la selección", "core.wave.crop", theme::ORANGE), (Icon::Silence, "Silenciar selección (-∞ dB)", "core.wave.silence", theme::BRONZE), (Icon::Normalize, "Normalizar amplitud (-1.0 dBFS)", "core.wave.normalize", theme::ORANGE), (Icon::Reverse, "Invertir audio", "core.wave.reverse", theme::BRONZE)]
+            } else {
+                vec![(Icon::Split, "Dividir clips en el cabezal (Ctrl+K)", "core.mt.split", theme::ORANGE), (Icon::Crossfade, "Fundidos de 1 s en el clip seleccionado", "crossfade", theme::BRONZE), (Icon::Envelope, "Normalizar clip seleccionado (no destructivo)", "core.mt.clip_normalize", theme::ORANGE)]
+            };
+            for (icon, tip, op, col) in ctxtools {
+                if theme::icon_button(ui, icon, tip, false, col).clicked() {
+                    if op == "crossfade" {
+                        self.requests.push(Request::Invoke(Invocation { op: "core.mt.clip_fade_in".into(), args: json!({}), coalesce: None }));
+                        self.requests.push(Request::Invoke(Invocation { op: "core.mt.clip_fade_out".into(), args: json!({}), coalesce: None }));
+                    } else {
+                        self.requests.push(Request::Invoke(Invocation { op: op.into(), args: json!({}), coalesce: None }));
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Zoom
+                let target = self.last_timeline_area;
+                let ws = &mut self.workspaces[self.active_ws];
+                let total = match self.ctx.mode {
+                    EditMode::Destructive => self.project.file(self.ctx.active_file).map(|f| f.duration()).unwrap_or(1.0),
+                    EditMode::NonDestructive => self.project.session_len(),
+                };
+                let zoom = target.and_then(|id| ws.root.leaf(id)).map(|a| a.view.zoom).unwrap_or(1.0);
+                let mut change: Option<f32> = None;
+                egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.1))).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(2, 0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if theme::mini_icon_button(ui, Icon::ZoomIn, "Acercar zoom (Ctrl+rueda)", false).clicked() {
+                            change = Some(timeline::ZOOM_STEP);
+                        }
+                        ui.add_sized(vec2(46.0, 20.0), egui::Label::new(RichText::new(format!("{:.0}%", zoom * 100.0)).size(10.0).color(theme::GRAY300)));
+                        if theme::mini_icon_button(ui, Icon::ZoomOut, "Alejar zoom", false).clicked() {
+                            change = Some(1.0 / timeline::ZOOM_STEP);
+                        }
+                    });
+                });
+                if let (Some(f), Some(id)) = (change, target) {
+                    if let Some(a) = ws.root.leaf_mut(id) {
+                        let tm = TimeMap { rect: egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 10.0)), start: a.view.scroll, visible: total / a.view.zoom as f64 };
+                        let anchor = if self.ctx.playhead >= tm.start && self.ctx.playhead <= tm.start + tm.visible { self.ctx.playhead } else { tm.start + tm.visible / 2.0 };
+                        timeline::zoom_at(&mut a.view, f, anchor, &tm, total);
+                    }
+                }
+                let snap = self.ctx.snap;
+                if theme::icon_button(ui, Icon::Snap, "Ajuste magnético a cuadrícula / compás (S)", snap, if snap { theme::BRONZE } else { theme::GRAY300 }).clicked() {
+                    self.requests.push(Request::Invoke(Invocation { op: "core.transport.snap".into(), args: json!({}), coalesce: None }));
+                }
+                if self.swap_source.is_some() {
+                    ui.label(RichText::new("Intercambio: haz clic en otra área (Esc cancela)").size(11.0).color(theme::ORANGE));
+                }
+            });
+        });
+    }
+
+    fn transport_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let mut tbtn = |ui: &mut egui::Ui, icon: Icon, tip: &str, w: f32, primary: bool, active: bool| -> bool {
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+                let p = ui.painter();
+                if primary {
+                    p.rect_filled(r, CornerRadius::same(8), if resp.hovered() { Color32::from_rgb(0xFF, 0x7A, 0x3D) } else { theme::ORANGE });
+                } else {
+                    p.rect_filled(r, CornerRadius::same(8), if resp.hovered() { theme::GRAPHITE700 } else { theme::SURFACE });
+                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, if active { theme::orange_a(0.5) } else { theme::cream_a(0.1) }), egui::StrokeKind::Inside);
+                }
+                let c = if primary { theme::CARBON } else if active { theme::ORANGE } else if resp.hovered() { theme::CREAM } else { theme::GRAY300 };
+                theme::paint_icon(p, egui::Rect::from_center_size(r.center(), vec2(18.0, 18.0)), icon, c);
+                resp.on_hover_text(tip).clicked()
+            };
+            let mut inv = |op: &str| Request::Invoke(Invocation { op: op.into(), args: json!({}), coalesce: None });
+            if tbtn(ui, Icon::Stop, "Detener", 36.0, false, false) {
+                self.requests.push(inv("core.transport.stop"));
+            }
+            if tbtn(ui, if self.ctx.playing { Icon::Pause } else { Icon::Play }, "Reproducir / Pausar (Espacio)", 44.0, true, false) {
+                self.requests.push(inv("core.transport.play"));
+            }
+            if tbtn(ui, Icon::ToStart, "Ir al inicio (Inicio)", 36.0, false, false) {
+                self.requests.push(inv("core.transport.to_start"));
+            }
+            if tbtn(ui, Icon::Loop, "Bucle de reproducción (L)", 36.0, false, self.ctx.looping) {
+                self.requests.push(inv("core.transport.loop"));
+            }
+            if tbtn(ui, Icon::Record, "Grabar (Shift+R)", 36.0, false, self.ctx.recording) {
+                self.requests.push(inv("core.transport.record"));
+            }
+            ui.add_space(12.0);
+            // Código de tiempo
+            let len = self.content_len();
+            egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(fmt_time(self.ctx.playhead)).size(24.0).strong().monospace().color(theme::ORANGE));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if self.ctx.mode == EditMode::Destructive { "HMS · archivo" } else { "HMS · sesión" }).size(10.0).color(theme::GRAY300));
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(fmt_time(len)).size(10.0).color(theme::GRAY300));
+                    });
+                });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Medidor master estéreo horizontal
+                let w = 280.0f32.min(ui.available_width() * 0.5).max(120.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+                let p = ui.painter();
+                let peak = self.meters.master[0].max(self.meters.master[1]);
+                p.text(pos2(r.min.x, r.min.y + 7.0), Align2::LEFT_CENTER, "NIVEL MASTER (dBFS)", FontId::proportional(10.0), theme::GRAY300);
+                p.text(pos2(r.max.x, r.min.y + 7.0), Align2::RIGHT_CENTER, if peak > 1e-5 { format!("{:.1} dB", 20.0 * peak.log10()) } else { "-∞ dB".into() }, FontId::proportional(10.0), theme::CREAM);
+                let l = egui::Rect::from_min_size(pos2(r.min.x, r.min.y + 17.0), vec2(w, 8.0));
+                let rr = egui::Rect::from_min_size(pos2(r.min.x, r.min.y + 29.0), vec2(w, 8.0));
+                theme::meter(p, l, Meters::frac(self.meters.master[0]), false, false);
+                theme::meter(p, rr, Meters::frac(self.meters.master[1]), false, false);
+                p.rect_stroke(l, CornerRadius::same(4), Stroke::new(1.0, theme::cream_a(0.1)), egui::StrokeKind::Outside);
+                p.rect_stroke(rr, CornerRadius::same(4), Stroke::new(1.0, theme::cream_a(0.1)), egui::StrokeKind::Outside);
+                ui.add_space(14.0);
+                let last = self.log.entries.back().map(|e| e.text.clone()).unwrap_or_default();
+                ui.add(egui::Label::new(RichText::new(last).size(10.5).color(theme::GRAY500)).truncate());
+            });
+            let _ = &mut inv;
+        });
+    }
+
+    fn apply_area_actions(&mut self, actions: Vec<layout::AreaAction>, now: f64) {
+        for a in actions {
+            let ws = &mut self.workspaces[self.active_ws];
+            match a {
+                layout::AreaAction::Split(id, dir) => {
+                    let nid = ws.root.max_id() + 1;
+                    ws.root.split(id, dir, nid);
+                }
+                layout::AreaAction::Join(id) => {
+                    if ws.root.join(id) && ws.maximized == Some(id) {
+                        ws.maximized = None;
+                    }
+                }
+                layout::AreaAction::SwapStart(id) => {
+                    self.swap_source = if self.swap_source == Some(id) { None } else { Some(id) };
+                }
+                layout::AreaAction::SwapWith(id) => {
+                    if let Some(src) = self.swap_source.take() {
+                        ws.swap(src, id);
+                    }
+                }
+                layout::AreaAction::SetEditor(id, ed) => {
+                    if let Some(a) = ws.root.leaf_mut(id) {
+                        a.editor = ed;
+                        a.view = Default::default();
+                    }
+                }
+                layout::AreaAction::Maximize(id) => {
+                    ws.maximized = if ws.maximized == Some(id) { None } else { Some(id) };
+                }
+            }
+        }
+        let _ = now;
+    }
+}
+
+impl Project {
+    pub fn demo_session_len() -> f64 {
+        16.0 * 4.0 * 60.0 / 92.0
+    }
+}
+
+impl eframe::App for LeonWaveApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame += 1;
+        let now = ctx.input(|i| i.time);
+        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+
+        self.shortcuts(ctx, now);
+
+        egui::TopBottomPanel::top("menubar").exact_height(40.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.1)))).show(ctx, |ui| {
+            self.menu_bar(ui, now);
+        });
+        egui::TopBottomPanel::top("toolbar").exact_height(36.0).frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(Margin::symmetric(12, 0))).show(ctx, |ui| {
+            self.toolbar(ui);
+        });
+        egui::TopBottomPanel::bottom("transport").exact_height(64.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.15)))).show(ctx, |ui| {
+            self.transport_bar(ui);
+        });
+
+        let mut actions = vec![];
+        let mut faults = vec![];
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::DEEP)).show(ctx, |ui| {
+            let ws = &mut self.workspaces[self.active_ws];
+            let mut env = layout::Env {
+                project: &self.project,
+                ctx: &mut self.ctx,
+                registry: &self.registry,
+                host: &self.host,
+                log: &self.log,
+                history: &self.history,
+                caches: &mut self.caches,
+                meters: &self.meters,
+                requests: &mut self.requests,
+                actions: vec![],
+                faults: vec![],
+                swap_source: self.swap_source,
+                hovered_area: None,
+                can_join: false,
+            };
+            layout::draw(ui, ws, &mut env);
+            actions = std::mem::take(&mut env.actions);
+            faults = std::mem::take(&mut env.faults);
+            if let Some(h) = env.hovered_area.take() {
+                if h.1.ends_with(".waveform") || h.1.ends_with(".multitrack") {
+                    self.last_timeline_area = Some(h.0);
+                }
+                self.hovered_area = Some(h);
+            }
+        });
+        if self.last_timeline_area.is_none() {
+            let mut areas = vec![];
+            self.ws().root.areas(&mut areas);
+            self.last_timeline_area = areas.iter().find(|a| a.editor.ends_with(".waveform") || a.editor.ends_with(".multitrack")).map(|a| a.id);
+        }
+        self.apply_area_actions(actions, now);
+        for (owner, msg) in faults {
+            match owner {
+                Owner::Addon(a) => {
+                    self.host.fault(&a, msg.clone(), &mut self.registry, &mut self.log);
+                    self.emit(Event::AddonFault { id: a, error: msg.clone() });
+                    self.toast(format!("Fallo aislado: {msg}"), now);
+                }
+                Owner::Core(_) => {
+                    self.log.push(LogKind::Error, msg.clone());
+                    self.toast(msg, now);
+                }
+            }
+        }
+
+        self.process_requests(ctx, now);
+        self.sync_transport(dt, now);
+
+        // Renombrar sala
+        if let Some((i, mut name)) = self.rename.take() {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("Nombre de la sala").collapsible(false).resizable(false).anchor(Align2::CENTER_TOP, vec2(0.0, 90.0)).open(&mut open).show(ctx, |ui| {
+                let r = ui.text_edit_singleline(&mut name);
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = true;
+                }
+                if ui.button("Aceptar").clicked() {
+                    done = true;
+                }
+            });
+            if done {
+                if let Some(w) = self.workspaces.get_mut(i) {
+                    if !name.trim().is_empty() {
+                        w.name = name.trim().to_string();
+                    }
+                }
+                if self.persist {
+                    let _ = workspaces::save(&self.workspaces, self.active_ws);
+                }
+            } else if open {
+                self.rename = Some((i, name));
+            }
+        }
+
+        // Aviso flotante
+        if let Some((msg, until)) = self.toast.clone() {
+            if now > until {
+                self.toast = None;
+            } else {
+                let screen = ctx.screen_rect();
+                egui::Area::new(egui::Id::new("toast")).fixed_pos(pos2(screen.center().x, screen.max.y - 84.0)).pivot(Align2::CENTER_BOTTOM).interactable(false).order(egui::Order::Tooltip).show(ctx, |ui| {
+                    egui::Frame::new().fill(theme::CREAM).corner_radius(CornerRadius::same(255)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(12.0).color(theme::CARBON));
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+
+        if self.ctx.playing || self.meters.master[0] > 1e-4 || self.meters.master[1] > 1e-4 {
+            ctx.request_repaint();
+        }
+
+        // --screenshot: ~120 fotogramas, captura y salida
+        if let Some(path) = self.screenshot.clone() {
+            ctx.request_repaint();
+            if self.frame >= SCREENSHOT_FRAMES && !self.shot_requested {
+                self.shot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            let img = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = img {
+                let [w, h] = img.size;
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                    Some(buf) => {
+                        if let Err(e) = buf.save(&path) {
+                            eprintln!("no se pudo guardar la captura: {e}");
+                        }
+                    }
+                    None => eprintln!("captura con tamaño inválido"),
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if self.frame > SCREENSHOT_FRAMES + 600 {
+                eprintln!("la captura no llegó a tiempo");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+}

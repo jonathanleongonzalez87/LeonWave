@@ -1,0 +1,15 @@
+target/
+# Archivos internos de Craft Anything (transcripts, logs, costos)
+agent-session.jsonl
+build-activity.log
+craft.json
+feed.json
+usage.json
+inbox/
+checks/
+capture/
+investigation.cany/
+# Secretos
+.env*
+*.pem
+*.key
