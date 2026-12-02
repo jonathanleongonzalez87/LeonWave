@@ -1296,9 +1296,12 @@ impl eframe::App for LeonWaveApp {
             ctx.request_repaint();
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.is_dirty() && self.pending.is_none() {
+        // Con cambios sin guardar, cerrar la ventana nunca cierra directo: solo la respuesta del aviso.
+        if ctx.input(|i| i.viewport().close_requested()) && self.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Close);
+            if !matches!(self.pending, Some(Pending::Close)) {
+                self.pending = Some(Pending::Close);
+            }
         }
         self.pending_dialog(ctx, now);
         let title = format!("{}{} — LeonWave", self.project.session_name, if self.is_dirty() { " •" } else { "" });

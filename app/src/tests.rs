@@ -283,3 +283,15 @@ fn sesion_muestras_no_finitas_se_vuelven_silencio() {
     let q = crate::core::session::parse(&b).unwrap();
     assert_eq!(q.files[0].l[0], 0.0);
 }
+
+#[test]
+fn sesion_limita_ganancias_absurdas() {
+    let mut p = small_project();
+    p.out_gain_db = 300.0;
+    p.tracks[0].clips[0].gain = 1e9;
+    let path = tmp_path("ganancias.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.out_gain_db, 12.0);
+    assert_eq!(q.tracks[0].clips[0].gain, 16.0);
+}

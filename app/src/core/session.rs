@@ -18,7 +18,7 @@ const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
 /// Límites al abrir (un archivo corrupto o malicioso no puede pedir memoria sin tope).
 const MAX_HEADER: usize = 8 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 const MAX_TRACKS: usize = 1024;
 const MAX_CLIPS: usize = 100_000;
@@ -228,6 +228,9 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
     for (v, w) in [(h.master_vol, "volumen master"), (h.out_gain_db, "ganancia de salida")] {
         fin(v as f64, w)?;
     }
+    if h.next_id > 1_000_000_000 {
+        return Err("sesión dañada: contador de ids inválido".into());
+    }
 
     // El audio debe ocupar exactamente lo que dice la cabecera: ni más ni menos.
     let audio = &bytes[8 + hlen..];
@@ -290,7 +293,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain, fade_in: fi, fade_out: fo });
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
@@ -303,7 +306,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         files,
         tracks,
         master_vol: h.master_vol.clamp(0.0, 1.0),
-        out_gain_db: h.out_gain_db,
+        out_gain_db: h.out_gain_db.clamp(-24.0, 12.0),
         fx_slots: h.fx_slots.iter().map(|f| Ok(FxSlot { name: text(&f.name, "efecto")?, detail: text(&f.detail, "efecto")?, enabled: f.enabled })).collect::<Result<_, String>>()?,
         tempo: h.tempo,
         bars: h.bars,
