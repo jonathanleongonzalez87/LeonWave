@@ -215,7 +215,7 @@ fn sesion_mono_se_guarda_una_vez() {
     let m = q.files.last().unwrap();
     assert!(!m.stereo);
     assert_eq!(m.len(), 100);
-    assert!(std::sync::Arc::ptr_eq(&m.l, &m.r));
+    assert!(crate::core::samples::Samples::ptr_eq(&m.l, &m.r));
 }
 
 #[test]

@@ -4,11 +4,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::samples::Samples;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 pub struct PlayBuf {
-    pub l: Arc<Vec<f32>>,
-    pub r: Arc<Vec<f32>>,
+    pub l: Samples,
+    pub r: Samples,
     pub sr: u32,
     pub gain: f32,
 }

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use super::samples::Samples;
 use super::synth;
 
 static VERSION: AtomicU64 = AtomicU64::new(1);
@@ -32,8 +33,8 @@ pub struct AudioFile {
     pub color: [u8; 3],
     pub sample_rate: u32,
     pub stereo: bool,
-    pub l: Arc<Vec<f32>>,
-    pub r: Arc<Vec<f32>>,
+    pub l: Samples,
+    pub r: Samples,
     pub version: u64,
     pub dirty: bool,
     pub markers: Vec<Marker>,
@@ -42,9 +43,9 @@ pub struct AudioFile {
 impl AudioFile {
     pub fn new(id: u32, name: &str, color: [u8; 3], sample_rate: u32, l: Vec<f32>, r: Option<Vec<f32>>) -> Self {
         let stereo = r.is_some();
-        let l = Arc::new(l);
+        let l = Samples::from_vec(l);
         let r = match r {
-            Some(r) => Arc::new(r),
+            Some(r) => Samples::from_vec(r),
             None => l.clone(),
         };
         Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![] }
@@ -64,11 +65,11 @@ impl AudioFile {
         self.dirty = true;
         if !self.stereo {
             // En mono ambos canales comparten datos: se editan juntos y se vuelven a unir.
-            let l = Arc::make_mut(&mut self.l);
-            let r = Arc::make_mut(&mut self.r);
+            let l = self.l.make_mut();
+            let r = self.r.make_mut();
             return (l, r);
         }
-        (Arc::make_mut(&mut self.l), Arc::make_mut(&mut self.r))
+        (self.l.make_mut(), self.r.make_mut())
     }
     /// Tras editar un archivo mono, ambos canales vuelven a apuntar al mismo buffer.
     pub fn relink_mono(&mut self) {
