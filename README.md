@@ -12,7 +12,9 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 - **Mezclador** con faders, paneo, mute, solo y medidores.
 - **Operadores con deshacer y rehacer**: botones, menús, atajos, consola y addons pasan por el mismo sistema.
 - **Addons** con permisos, activación en caliente y aislamiento de fallos. Maduran por etapas: experimental → en pruebas → aprobado → núcleo.
-- **Audio real** (reproducción por `cpal`), importación y exportación de WAV.
+- **Audio real** (reproducción por `cpal`). Abre **WAV, MP3, FLAC, OGG, M4A/AAC y AIFF**; guarda y exporta **WAV, FLAC y MP3** (256 kbps; codificador LAME, LGPL).
+- **Edición de Onda es destructiva**: guarda directo en los archivos que abres (Ctrl+S, con confirmación). **Multipista** guarda sesiones `.lwx` (Ctrl+S).
+- **Arrastrar y soltar** audio al Multipista: sobre una pista lo coloca ahí; debajo de las pistas crea una pista nueva.
 
 | Edición de Onda | Multipista |
 |---|---|
@@ -41,7 +43,6 @@ Primera versión (v0.1.0). Todavía **no** hay:
 
 - grabación desde el micrófono (el botón solo arma la grabación);
 - procesamiento real del EQ, el compresor y la reducción de ruido (se encienden y apagan, sin cambiar el sonido);
-- guardar y abrir sesiones;
 - cambio de atajos de teclado desde la interfaz;
 - aislamiento fuerte de addons de terceros (uno que entre en un bucle infinito no se puede frenar).
 
