@@ -2,6 +2,9 @@
 //! selección, el cabezal y el transporte. No entra en el deshacer (como en un DAW real,
 //! deshacer no mueve el cabezal), pero los operadores lo leen y pueden ajustarlo.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum EditMode {
     /// Edición de Onda: los operadores cambian las muestras del archivo.
@@ -32,6 +35,20 @@ pub struct AppContext {
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
+    /// Archivo de origen de cada medio (para «Guardar» en Edición de Onda).
+    pub paths: HashMap<u32, PathBuf>,
+    /// Versión del archivo en el último guardado: distinta de la actual = cambios sin guardar.
+    /// Vive aquí y no en el proyecto para que deshacer no la falsee.
+    pub saved: HashMap<u32, u64>,
+    /// Qué se sabe del archivo de origen de cada medio (canales, avisos, fecha en disco).
+    pub src: HashMap<u32, SrcInfo>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SrcInfo {
+    pub channels: usize,
+    pub note: Option<String>,
+    pub mtime: Option<std::time::SystemTime>,
 }
 
 impl Default for AppContext {
@@ -49,11 +66,28 @@ impl Default for AppContext {
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,
+            paths: HashMap::new(),
+            saved: HashMap::new(),
+            src: HashMap::new(),
         }
     }
 }
 
 impl AppContext {
+    /// Anota de dónde salió un medio, para «Guardar» en Edición de Onda.
+    pub fn register_source(&mut self, id: u32, path: &std::path::Path, version: u64, channels: usize, note: Option<String>) {
+        self.paths.insert(id, path.to_path_buf());
+        self.saved.insert(id, version);
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.src.insert(id, SrcInfo { channels, note, mtime });
+    }
+
+    pub fn file_dirty(&self, f: &super::project::AudioFile) -> bool {
+        match self.saved.get(&f.id) {
+            Some(v) => *v != f.version,
+            None => f.dirty,
+        }
+    }
     pub fn has_selection(&self) -> bool {
         (self.selection.1 - self.selection.0).abs() > 0.0005
     }

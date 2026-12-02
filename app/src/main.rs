@@ -8,6 +8,7 @@ mod api;
 mod app;
 mod core;
 mod editors;
+mod platform;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -20,11 +21,15 @@ fn main() -> eframe::Result<()> {
     let mut screenshot: Option<PathBuf> = None;
     let mut workspace: Option<usize> = None;
     let mut hold_splash = false;
+    let mut empty = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" {
             screenshot = args.get(i + 1).map(PathBuf::from);
             i += 1;
+        } else if args[i] == "--nueva" {
+            // Arranca con una sesión en blanco.
+            empty = true;
         } else if args[i] == "--splash" {
             // Con --screenshot: muestra y captura la pantalla de inicio en vez de la app.
             hold_splash = true;
@@ -45,5 +50,5 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace, splash, hold_splash)))))
+    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace, splash, hold_splash, empty)))))
 }

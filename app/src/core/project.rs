@@ -165,6 +165,10 @@ impl Project {
     pub fn bar_len(&self) -> f64 {
         4.0 * 60.0 / self.tempo as f64
     }
+    /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
+    pub fn loaded_frames(&self) -> usize {
+        self.files.iter().map(|f| f.len()).sum()
+    }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
@@ -189,6 +193,26 @@ impl Project {
     }
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.solo)
+    }
+
+    /// Sesión en blanco: sin archivos ni pistas, a 120 BPM.
+    pub fn empty() -> Project {
+        Project {
+            session_name: "Sin_título.lwx".into(),
+            files: vec![],
+            tracks: vec![],
+            master_vol: 0.8,
+            out_gain_db: 0.0,
+            fx_slots: vec![
+                FxSlot { name: "EQ Paramétrico 5-Bandas".into(), detail: "Realce Vocal +2.5 dB @ 3.2 kHz".into(), enabled: false },
+                FxSlot { name: "Compresor Dinámico Studio".into(), detail: "Ratio 4:1 · Umbral -16 dB".into(), enabled: false },
+                FxSlot { name: "Reducción de Ruido Adaptativa".into(), detail: "Atenuación -18 dB · FFT 2048".into(), enabled: false },
+            ],
+            tempo: 120.0,
+            bars: 16,
+            ext: BTreeMap::new(),
+            next_id: 100,
+        }
     }
 
     /// Proyecto de demostración con los medios y la sesión del diseño de LeonWave.

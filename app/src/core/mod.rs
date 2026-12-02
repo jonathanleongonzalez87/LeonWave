@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_io;
 pub mod caches;
 pub mod context;
 pub mod dsp;
@@ -8,5 +9,6 @@ pub mod meters;
 pub mod modules;
 pub mod project;
 pub mod registry;
+pub mod session;
 pub mod synth;
 pub mod wav;

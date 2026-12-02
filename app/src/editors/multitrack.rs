@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::timeline::{self, TimeMap};
 use super::waveform::pill_at;
-use crate::api::{Editor, EditorCx};
+use crate::api::{Editor, EditorCx, Request};
 use crate::core::context::Tool;
 use crate::core::dsp::{self, fmt_db, fader_db};
 use crate::core::project::{Clip, Track};
@@ -310,6 +310,55 @@ impl Editor for MultitrackEditor {
             Some(d) => dd.insert_temp(drag_id, d.clone()),
             None => dd.remove::<ClipDrag>(drag_id),
         });
+
+        // Arrastrar audio desde el explorador: sobre una pista la usa; debajo de las pistas crea una nueva.
+        {
+            let dctx = ui.ctx().clone();
+            let media = egui::DragAndDrop::payload::<crate::api::MediaDrag>(&dctx).map(|m| (m.file, m.name.clone()));
+            let media_release = media.is_some() && dctx.input(|i| i.pointer.any_released());
+            let hovering = dctx.input(|i| !i.raw.hovered_files.is_empty()) || media.is_some();
+            let has_drop = dctx.input(|i| !i.raw.dropped_files.is_empty()) || media_release;
+            if hovering || has_drop {
+                if hovering {
+                    dctx.request_repaint_after(std::time::Duration::from_millis(30));
+                }
+                let cursor = if media.is_some() { dctx.input(|i| i.pointer.latest_pos()) } else { crate::platform::cursor_in_window(&dctx) };
+                if let Some(pos) = cursor {
+                    if lanes.contains(pos) {
+                        let target = row_rects.iter().find(|(_, r)| pos.y >= r.min.y && pos.y < r.max.y).map(|(id, _)| *id);
+                        let time = tm.t(pos.x).max(0.0);
+                        let shown = if cx.ctx.snap { crate::core::modules::multitrack::snap_time(session, time) } else { time };
+                        let pl = ui.painter_at(lanes);
+                        let zone = match target {
+                            Some(id) => row_rects.iter().find(|(t, _)| *t == id).map(|(_, r)| r.intersect(lanes)).unwrap_or(lanes),
+                            None => {
+                                let y0 = row_rects.last().map(|(_, r)| r.max.y).unwrap_or(lanes.min.y).max(lanes.min.y);
+                                Rect::from_min_size(pos2(lanes.min.x, y0), vec2(lanes.width(), TRACK_H)).intersect(lanes)
+                            }
+                        };
+                        pl.rect_filled(zone, CornerRadius::ZERO, theme::orange_a(if target.is_some() { 0.14 } else { 0.08 }));
+                        pl.rect_stroke(zone, CornerRadius::ZERO, Stroke::new(1.5, theme::ORANGE), StrokeKind::Inside);
+                        if target.is_none() && zone.height() > 14.0 {
+                            pl.text(zone.center(), Align2::CENTER_CENTER, "Nueva pista", FontId::proportional(12.0), theme::ORANGE);
+                        }
+                        let x = tm.x(shown);
+                        pl.line_segment([pos2(x, zone.min.y), pos2(x, zone.max.y)], Stroke::new(2.0, theme::CREAM));
+                        if media_release {
+                            if let Some((file, _)) = &media {
+                                cx.requests.push(Request::DropMedia { file: *file, track: target, time });
+                            }
+                            egui::DragAndDrop::clear_payload(&dctx);
+                        } else if has_drop {
+                            let files = dctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+                            let paths: Vec<std::path::PathBuf> = files.into_iter().filter_map(|f| f.path).collect();
+                            if !paths.is_empty() {
+                                cx.requests.push(Request::DropAudio { paths, track: target, time });
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Cabezal
         let px = tm.x(cx.ctx.playhead);

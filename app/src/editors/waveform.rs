@@ -45,7 +45,7 @@ impl Editor for WaveformEditor {
         let nw = name.size().x;
         p.galley(pos2(x, head.center().y - name.size().y / 2.0), name, theme::CREAM);
         x += nw + 10.0;
-        if file.dirty {
+        if cx.ctx.file_dirty(file) {
             p.text(pos2(x, head.center().y), Align2::LEFT_CENTER, "* Modificado", FontId::proportional(10.5), theme::AMBER);
         }
         let (s0, s1) = cx.ctx.sel_sorted();
