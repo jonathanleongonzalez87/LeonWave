@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Tests
+        run: cargo test --locked
+      - name: Clippy (informativo por ahora)
+        run: cargo clippy --locked --all-targets
+        continue-on-error: true
+      - name: Compilar release
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: leonwave-windows
+          path: app/target/release/leonwave.exe
+          if-no-files-found: error
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Auditoría de dependencias
+        # RUSTSEC-2026-0194/0195 (quick-xml 0.30.0): llega solo por accesskit_unix
+        # (zbus_xml), que se compila únicamente en Linux/BSD; LeonWave se distribuye
+        # para Windows. Lo fija eframe 0.31; se resuelve al subir eframe (quick-xml >= 0.41.0).
+        # Anotado 2026-12-02.
+        run: cargo audit --file app/Cargo.lock --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
