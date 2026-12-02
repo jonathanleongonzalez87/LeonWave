@@ -51,7 +51,7 @@ impl Editor for FilesEditor {
                     });
                     for f in &project.files {
                         let active = f.id == cx.ctx.active_file;
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click_and_drag());
                         let p = ui.painter();
                         if active {
                             p.rect_filled(r, CornerRadius::same(8), theme::with_a(theme::SURFACE, 0.8));
@@ -66,6 +66,9 @@ impl Editor for FilesEditor {
                         pt.text(pos2(r.min.x + 24.0, r.min.y + 31.0), Align2::LEFT_CENTER, info, FontId::proportional(10.0), theme::GRAY300);
                         if resp.hovered() {
                             p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, "Abrir", FontId::proportional(10.0), theme::ORANGE);
+                        }
+                        if resp.drag_started() {
+                            egui::DragAndDrop::set_payload(ui.ctx(), crate::api::MediaDrag { file: f.id, name: f.name.clone() });
                         }
                         let resp = resp.on_hover_text("Clic: activar · Doble clic: abrir en Edición de Onda · Clic derecho: más");
                         if resp.clicked() {

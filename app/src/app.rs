@@ -45,6 +45,10 @@ pub struct LeonWaveApp {
     last_timeline_area: Option<u32>,
     requests: Vec<Request>,
     toast: Option<(String, f64)>,
+    /// Cuándo apareció el aviso y cuándo cambió su texto por última vez (para animarlo).
+    toast_t: (f64, f64),
+    /// Varios archivos soltados: se pregunta si van en una pista o en pistas separadas.
+    drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
     mix_dirty: bool,
     last_mix_build: f64,
@@ -129,6 +133,8 @@ impl LeonWaveApp {
             last_timeline_area: None,
             requests: vec![],
             toast: None,
+            toast_t: (0.0, 0.0),
+            drop_ask: None,
             audio,
             mix_dirty: true,
             last_mix_build: 0.0,
@@ -165,6 +171,12 @@ impl LeonWaveApp {
     fn toast(&mut self, msg: impl Into<String>, now: f64) {
         let m = msg.into();
         if !m.is_empty() {
+            let visible = matches!(&self.toast, Some((_, until)) if *until > now);
+            if !visible {
+                self.toast_t = (now, now);
+            } else if self.toast.as_ref().map(|t| t.0 != m).unwrap_or(true) {
+                self.toast_t.1 = now;
+            }
             self.toast = Some((m, now + TOAST_SECS));
         }
     }
@@ -432,7 +444,14 @@ impl LeonWaveApp {
                     self.save_session(false, now);
                 }
                 Request::DropAudio { paths, track, time } => {
-                    let args = json!({"paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(), "track": track, "time": time});
+                    if paths.len() > 1 {
+                        self.drop_ask = Some((paths, track, time));
+                    } else {
+                        self.run_drop(&paths, track, time, "separate", now);
+                    }
+                }
+                Request::DropMedia { file, track, time } => {
+                    let args = json!({"files": [file], "track": track, "time": time});
                     self.run(Invocation { op: "core.mt.drop_audio".into(), args, coalesce: None }, now);
                 }
                 Request::SaveFile => {
@@ -492,6 +511,40 @@ impl LeonWaveApp {
         }
         if skipped > 0 {
             self.toast(format!("{skipped} archivo(s) no son audio compatible (WAV, MP3, FLAC, OGG, M4A/AAC, AIFF)"), now);
+        }
+    }
+
+    fn run_drop(&mut self, paths: &[PathBuf], track: Option<u32>, time: f64, layout: &str, now: f64) {
+        let args = json!({"paths": paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(), "track": track, "time": time, "layout": layout});
+        self.run(Invocation { op: "core.mt.drop_audio".into(), args, coalesce: None }, now);
+    }
+
+    /// Pregunta cómo colocar varios archivos soltados a la vez.
+    fn drop_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        let Some((paths, track, time)) = self.drop_ask.clone() else { return };
+        let mut ans: Option<&str> = None;
+        let mut cancel = false;
+        egui::Window::new("Soltar varios archivos").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("Soltaste {} archivos. ¿Cómo los coloco?", paths.len()));
+            ui.add_space(8.0);
+            if ui.button("En una sola pista, uno tras otro (horizontal)").clicked() {
+                ans = Some("sequence");
+            }
+            if ui.button("Cada uno en su propia pista").clicked() {
+                ans = Some("separate");
+            }
+            if ui.button("Cancelar").clicked() {
+                cancel = true;
+            }
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if let Some(l) = ans {
+            self.drop_ask = None;
+            self.run_drop(&paths, track, time, l, now);
+        } else if cancel {
+            self.drop_ask = None;
         }
     }
 
@@ -1583,10 +1636,28 @@ impl eframe::App for LeonWaveApp {
                 self.toast = None;
             } else {
                 let screen = ctx.screen_rect();
-                egui::Area::new(egui::Id::new("toast")).fixed_pos(pos2(screen.center().x, screen.max.y - 84.0)).pivot(Align2::CENTER_BOTTOM).interactable(false).order(egui::Order::Tooltip).show(ctx, |ui| {
-                    egui::Frame::new().fill(theme::CREAM).corner_radius(CornerRadius::same(255)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(theme::CARBON));
-                    });
+                let (t0, t_txt) = self.toast_t;
+                let ease = |x: f64| {
+                    let x = x.clamp(0.0, 1.0);
+                    1.0 - (1.0 - x).powi(3)
+                };
+                // Entra deslizando desde abajo, sale desvaneciéndose; al cambiar el texto se reacomoda el ancho.
+                let appear = ease((now - t0) / 0.22) as f32;
+                let leave = ease((until - now) / 0.25) as f32;
+                let alpha = appear.min(leave);
+                let text_a = ease((now - t_txt) / 0.18) as f32 * alpha;
+                let rise = (1.0 - appear) * 14.0;
+                egui::Area::new(egui::Id::new("toast")).fixed_pos(pos2(screen.center().x, screen.max.y - 84.0 + rise)).pivot(Align2::CENTER_BOTTOM).interactable(false).order(egui::Order::Tooltip).show(ctx, |ui| {
+                    let font = FontId::proportional(12.0);
+                    let galley = ui.painter().layout_no_wrap(msg.clone(), font, theme::CARBON.gamma_multiply(text_a));
+                    let max_w = (screen.width() - 64.0).max(120.0);
+                    let want = (galley.size().x + 32.0).min(max_w);
+                    let w = ctx.animate_value_with_time(egui::Id::new("toast-w"), want, 0.18);
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(255), theme::CREAM.gamma_multiply(alpha));
+                    let clip = r.shrink2(vec2(14.0, 0.0));
+                    let p = ui.painter().with_clip_rect(clip);
+                    p.galley(pos2(r.min.x + 16.0, r.center().y - galley.size().y / 2.0), galley, theme::CARBON);
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -1606,6 +1677,7 @@ impl eframe::App for LeonWaveApp {
         self.handle_leftover_drops(ctx, now);
         self.pending_dialog(ctx, now);
         self.overwrite_dialog(ctx, now);
+        self.drop_dialog(ctx, now);
         let (label, dirty) = if self.ctx.mode == EditMode::Destructive {
             match self.project.file(self.ctx.active_file) {
                 Some(f) => (f.name.clone(), self.ctx.file_dirty(f)),

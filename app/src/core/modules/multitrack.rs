@@ -72,45 +72,62 @@ impl Addon for MultitrackModule {
         }).category("Multipista").shortcut("Ctrl+Shift+N"))?;
 
         r.operator(op("drop_audio", "Soltar audio en la sesión", |cx, a| {
+            // Fuentes: rutas de disco (se leen) y/o medios que ya están en la sesión.
             let paths: Vec<String> = a.get("paths").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            if paths.is_empty() {
+            let files: Vec<u32> = a.get("files").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default();
+            if paths.is_empty() && files.is_empty() {
                 return Err("no hay archivos para añadir".into());
             }
-            if paths.len() > 32 {
+            if paths.len() + files.len() > 32 {
                 return Err("demasiados archivos a la vez (máximo 32)".into());
             }
+            // «sequence»: todos uno tras otro en una sola pista; si no, una pista por archivo.
+            let sequence = a.get("layout").and_then(|v| v.as_str()) == Some("sequence");
             let mut start = f(a, "time").unwrap_or(0.0).max(0.0);
             if cx.ctx.snap {
                 start = snap_time(cx.project.session_len(), start);
             }
             let mut target = u(a, "track").filter(|t| cx.project.track(*t).is_some());
+            let mut shared_track: Option<u32> = None;
             let (mut ok, mut fails) = (0, vec![]);
-            for p in &paths {
-                let path = std::path::Path::new(p);
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
-                let d = match audio_io::read(path) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        fails.push(format!("{name}: {e}"));
-                        continue;
+            let sources: Vec<Result<u32, String>> = files.into_iter().map(Ok).chain(paths.into_iter().map(Err)).collect();
+            for src in sources {
+                let (fid, stem, color, dur) = match src {
+                    Ok(fid) => match cx.project.file(fid) {
+                        Some(f) => (fid, f.name.rsplit_once('.').map(|x| x.0).unwrap_or(&f.name).chars().take(24).collect::<String>(), f.color, f.duration()),
+                        None => {
+                            fails.push("el medio ya no existe".to_string());
+                            continue;
+                        }
+                    },
+                    Err(p) => {
+                        let path = std::path::Path::new(&p);
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+                        let d = match audio_io::read(path) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                fails.push(format!("{name}: {e}"));
+                                continue;
+                            }
+                        };
+                        if cx.project.loaded_frames() + d.l.len() > audio_io::PROJECT_FRAMES_BUDGET {
+                            fails.push(format!("{name}: no hay memoria suficiente para más audio"));
+                            continue;
+                        }
+                        let fid = cx.project.alloc_id();
+                        let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+                        let (src_channels, src_note) = (d.channels, d.note.clone());
+                        let file = AudioFile::new(fid, &name, color, d.sample_rate, d.l, d.r);
+                        let dur = file.duration();
+                        cx.ctx.register_source(fid, path, file.version, src_channels, src_note);
+                        cx.project.files.push(file);
+                        (fid, path.file_stem().and_then(|n| n.to_str()).unwrap_or("Audio").chars().take(24).collect::<String>(), color, dur)
                     }
                 };
-                if cx.project.loaded_frames() + d.l.len() > audio_io::PROJECT_FRAMES_BUDGET {
-                    fails.push(format!("{name}: no hay memoria suficiente para más audio"));
-                    continue;
-                }
-                let fid = cx.project.alloc_id();
-                let color = PALETTE[cx.project.files.len() % PALETTE.len()];
-                let (src_channels, src_note) = (d.channels, d.note.clone());
-                let file = AudioFile::new(fid, &name, color, d.sample_rate, d.l, d.r);
-                let dur = file.duration();
-                cx.ctx.register_source(fid, path, file.version, src_channels, src_note);
-                cx.project.files.push(file);
                 // La sesión crece (hasta 1024 compases) para que el audio entre completo.
                 let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
                 cx.project.bars = cx.project.bars.max(need.min(1024));
-                let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Audio").chars().take(24).collect::<String>();
-                let tid = match target.take() {
+                let tid = match if sequence { shared_track.or(target.take()) } else { target.take() } {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
@@ -118,10 +135,14 @@ impl Addon for MultitrackModule {
                         tid
                     }
                 };
+                shared_track = Some(tid);
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
                     t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+                }
+                if sequence {
+                    start += len;
                 }
                 cx.ctx.selected_track = Some(tid);
                 cx.ctx.selected_clip = Some((tid, cid));

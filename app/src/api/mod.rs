@@ -328,6 +328,8 @@ pub enum Request {
     SaveFile,
     /// Audio soltado sobre el Multipista: archivos, pista de destino (None = pista nueva) y tiempo.
     DropAudio { paths: Vec<std::path::PathBuf>, track: Option<u32>, time: f64 },
+    /// Un medio de la sesión arrastrado desde «Archivos» al Multipista.
+    DropMedia { file: u32, track: Option<u32>, time: f64 },
     SaveFileAs,
     ClearLog,
 }
@@ -362,4 +364,11 @@ impl<'a> EditorCx<'a> {
     pub fn ext(&self, ns: &str) -> Option<&Value> {
         self.project.ext.get(ns)
     }
+}
+
+/// Medio de la sesión que se está arrastrando desde «Archivos» (payload de arrastrar y soltar interno).
+#[derive(Clone, Debug)]
+pub struct MediaDrag {
+    pub file: u32,
+    pub name: String,
 }

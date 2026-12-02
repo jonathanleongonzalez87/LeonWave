@@ -314,13 +314,16 @@ impl Editor for MultitrackEditor {
         // Arrastrar audio desde el explorador: sobre una pista la usa; debajo de las pistas crea una nueva.
         {
             let dctx = ui.ctx().clone();
-            let hovering = dctx.input(|i| !i.raw.hovered_files.is_empty());
-            let has_drop = dctx.input(|i| !i.raw.dropped_files.is_empty());
+            let media = egui::DragAndDrop::payload::<crate::api::MediaDrag>(&dctx).map(|m| (m.file, m.name.clone()));
+            let media_release = media.is_some() && dctx.input(|i| i.pointer.any_released());
+            let hovering = dctx.input(|i| !i.raw.hovered_files.is_empty()) || media.is_some();
+            let has_drop = dctx.input(|i| !i.raw.dropped_files.is_empty()) || media_release;
             if hovering || has_drop {
                 if hovering {
                     dctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
-                if let Some(pos) = crate::platform::cursor_in_window(&dctx) {
+                let cursor = if media.is_some() { dctx.input(|i| i.pointer.latest_pos()) } else { crate::platform::cursor_in_window(&dctx) };
+                if let Some(pos) = cursor {
                     if lanes.contains(pos) {
                         let target = row_rects.iter().find(|(_, r)| pos.y >= r.min.y && pos.y < r.max.y).map(|(id, _)| *id);
                         let time = tm.t(pos.x).max(0.0);
@@ -340,7 +343,12 @@ impl Editor for MultitrackEditor {
                         }
                         let x = tm.x(shown);
                         pl.line_segment([pos2(x, zone.min.y), pos2(x, zone.max.y)], Stroke::new(2.0, theme::CREAM));
-                        if has_drop {
+                        if media_release {
+                            if let Some((file, _)) = &media {
+                                cx.requests.push(Request::DropMedia { file: *file, track: target, time });
+                            }
+                            egui::DragAndDrop::clear_payload(&dctx);
+                        } else if has_drop {
                             let files = dctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
                             let paths: Vec<std::path::PathBuf> = files.into_iter().filter_map(|f| f.path).collect();
                             if !paths.is_empty() {

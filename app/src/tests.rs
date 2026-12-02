@@ -452,6 +452,21 @@ fn soltar_audio_en_pista_existente_y_crear_pistas_nuevas() {
     assert!(call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).is_err());
     assert_eq!(p.files.len(), before);
 
+    // En secuencia: todos en una sola pista, uno tras otro; y un medio ya cargado se coloca sin releerlo.
+    let (tracks_before, files_before) = (p.tracks.len(), p.files.len());
+    let args = json!({"paths": [wav.to_string_lossy(), mp3.to_string_lossy()], "track": null, "time": 0.0, "layout": "sequence"});
+    call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
+    assert_eq!(p.tracks.len(), tracks_before + 1);
+    let seq = p.tracks.last().unwrap();
+    assert_eq!(seq.clips.len(), 2);
+    assert!(seq.clips[1].start >= seq.clips[0].start + seq.clips[0].len - 1e-6);
+    assert_eq!(p.files.len(), files_before + 2);
+    let fid = p.files[0].id;
+    let args = json!({"files": [fid], "track": null, "time": 1.0});
+    call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
+    assert_eq!(p.tracks.len(), tracks_before + 2);
+    assert_eq!(p.files.len(), files_before + 2);
+
     // La sesión crece si el audio es más largo que los compases disponibles.
     let (ll, rr) = tono(8_000, 60.0);
     let largo = tmp_path("largo.wav");
