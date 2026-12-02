@@ -42,6 +42,23 @@ fn normalize_hits_target_and_undo_restores() {
 }
 
 #[test]
+fn loudness_medir_normalizar_e_informe() {
+    let (reg, _h, _l) = setup();
+    let mut p = Project::demo();
+    let mut c = AppContext::default();
+    c.selection = (0.0, 0.0);
+    call(&reg, &mut p, &mut c, "core.wave.loudness_measure", json!({})).unwrap();
+    assert!(c.loudness.as_ref().unwrap().1.integrated.is_some());
+    call(&reg, &mut p, &mut c, "core.wave.loudness_normalize", json!({"target_lufs": -23.0})).unwrap();
+    call(&reg, &mut p, &mut c, "core.wave.loudness_measure", json!({})).unwrap();
+    let i = c.loudness.as_ref().unwrap().1.integrated.unwrap();
+    assert!((i + 23.0).abs() < 0.2, "integrado {i}");
+    let path = tmp_path("informe.txt");
+    call(&reg, &mut p, &mut c, "core.wave.loudness_report", json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Integrado"));
+}
+
+#[test]
 fn amplify_3db_matches_original_preset() {
     // Amplify.xfm: "3dB Boost" = 141.254 %
     assert!((dsp::db_to_lin(3.0) * 100.0 - 141.254).abs() < 0.01);

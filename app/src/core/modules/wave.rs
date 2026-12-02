@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
+use crate::core::loudness;
 use crate::core::project::{AudioFile, Marker, PALETTE};
 
 pub struct WaveModule;
@@ -19,6 +20,18 @@ fn target<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(&'a mut AudioFile, usize, 
     let file = cx.project.file_mut(id).ok_or("no hay un archivo activo")?;
     let (s0, e0, has) = dsp::range_or_all(file, st, en);
     Ok((file, s0, e0, has))
+}
+
+/// Material a medir: el archivo activo (selección o todo) en Edición de Onda, la mezcla en Multipista.
+fn loudness_source(cx: &mut OpCx, a: &Value) -> Result<(String, u32, Vec<f32>, Vec<f32>), String> {
+    if cx.ctx.mode == crate::core::context::EditMode::Destructive {
+        let (file, s0, e0, has) = target(cx, a)?;
+        let name = if has { format!("{} (selección)", file.name) } else { file.name.clone() };
+        Ok((name, file.sample_rate, file.l[s0..e0].to_vec(), file.r[s0..e0].to_vec()))
+    } else {
+        let (l, r) = dsp::mixdown(cx.project);
+        Ok((cx.project.session_name.clone(), crate::core::project::SESSION_RATE, l, r))
+    }
 }
 
 fn where_(has: bool) -> &'static str {
@@ -40,6 +53,46 @@ impl Addon for WaveModule {
             let g = dsp::normalize(file, s0, e0, target_db)?;
             Ok(format!("Normalizado {} a {:.1} dBFS (ganancia {:+.2} dB)", where_(has), target_db, dsp::lin_to_db(g)))
         }).category("Efectos").desc("Lleva el pico a un nivel objetivo (por defecto -1.0 dBFS). L/R por igual."))?;
+
+        r.operator(op("loudness_measure", "Medir loudness", |cx, a| {
+            let (name, sr, l, r) = loudness_source(cx, a)?;
+            let m = loudness::analyze(&l, &r, sr);
+            let msg = match m.integrated {
+                Some(i) => format!("Loudness de {name}: {i:.1} LUFS integrado, {:.1} dBTP de true peak", m.true_peak_db),
+                None => format!("{name}: sin señal por encima de −70 LUFS"),
+            };
+            cx.ctx.loudness = Some((name, m));
+            Ok(msg)
+        }).category("Medición").desc("LUFS integrado, momentáneo, corto plazo, LRA y true peak (BS.1770-4). No modifica el audio."))?;
+
+        r.operator(op("loudness_normalize", "Normalizar a LUFS", |cx, a| {
+            let preset = loudness::PRESETS.get(cx.ctx.loudness_preset).copied().unwrap_or(loudness::PRESETS[0]);
+            let objetivo = f(a, "target_lufs").unwrap_or(preset.lufs);
+            let (name, sr, l, r) = loudness_source(cx, a)?;
+            let m = loudness::analyze(&l, &r, sr);
+            let gain = loudness::gain_to_target(&m, objetivo).ok_or("no hay señal que medir")?;
+            if cx.ctx.mode == crate::core::context::EditMode::Destructive {
+                let (file, s0, e0, _) = target(cx, a)?;
+                dsp::apply_gain(file, s0, e0, dsp::db_to_lin(gain) as f32);
+            } else {
+                let g = (cx.project.out_gain_db as f64 + gain).clamp(-24.0, 12.0);
+                cx.project.out_gain_db = g as f32;
+            }
+            cx.ctx.loudness = None;
+            let tp = m.true_peak_db + gain;
+            let aviso = if tp > preset.tp_max { format!(" · atención: el true peak queda en {tp:.1} dBTP (techo {:.0})", preset.tp_max) } else { String::new() };
+            Ok(format!("{name} llevado a {objetivo:.1} LUFS (ganancia {gain:+.2} dB){aviso}"))
+        }).category("Medición").desc("Aplica la ganancia necesaria para que el integrado llegue al objetivo; en Multipista ajusta la ganancia de salida."))?;
+
+        r.operator(op("loudness_report", "Exportar informe de loudness", |cx, a| {
+            let path = s(a, "path").ok_or("falta la ruta del informe")?;
+            let (name, m) = cx.ctx.loudness.clone().ok_or("primero mide el loudness")?;
+            let preset = loudness::PRESETS.get(cx.ctx.loudness_preset).copied().unwrap_or(loudness::PRESETS[0]);
+            let mut p = std::path::PathBuf::from(path);
+            p.set_extension("txt");
+            std::fs::write(&p, loudness::report(&name, &m, &preset)).map_err(|e| format!("no se pudo escribir el informe: {e}"))?;
+            Ok(format!("Informe guardado en {}", p.display()))
+        }).category("Medición"))?;
 
         r.operator(op("amplify", "Amplificar", |cx, a| {
             let db = f(a, "gain_db").unwrap_or(3.0);
