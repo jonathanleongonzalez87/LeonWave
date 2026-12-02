@@ -35,7 +35,7 @@ impl Editor for InspectorEditor {
                                 row(ui, "Duración", fmt_time(f.duration()));
                                 row(ui, "Muestras", format!("{}", f.len()));
                                 row(ui, "Pico", format!("{:.2} dBFS", lin_to_db(pk as f64)));
-                                row(ui, "Estado", if f.dirty { RichText::new("Modificado").color(theme::AMBER) } else { RichText::new("Sin cambios") });
+                                row(ui, "Estado", if cx.ctx.file_dirty(f) { RichText::new("Modificado").color(theme::AMBER) } else { RichText::new("Sin cambios") });
                             });
                             ui.add_space(8.0);
                             theme::section(ui, "Selección");

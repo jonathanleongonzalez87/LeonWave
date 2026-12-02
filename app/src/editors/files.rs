@@ -44,7 +44,7 @@ impl Editor for FilesEditor {
                     ui.horizontal(|ui| {
                         theme::section(ui, "Medios de sesión");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Label::new(RichText::new("+ Importar").size(11.0).color(theme::ORANGE)).sense(Sense::click())).on_hover_text("Importar WAV (PCM 8/16/24/32 o float)").clicked() {
+                            if ui.add(egui::Label::new(RichText::new("+ Importar").size(11.0).color(theme::ORANGE)).sense(Sense::click())).on_hover_text("Importar audio: WAV, MP3, FLAC, OGG, M4A/AAC, AIFF").clicked() {
                                 cx.requests.push(Request::Import);
                             }
                         });
@@ -62,7 +62,7 @@ impl Editor for FilesEditor {
                         p.rect_filled(egui::Rect::from_min_size(pos2(r.min.x + 8.0, r.center().y - 12.0), vec2(8.0, 24.0)), CornerRadius::same(2), f.color32());
                         let pt = p.with_clip_rect(egui::Rect::from_min_max(r.min, pos2(r.max.x - 40.0, r.max.y)).intersect(p.clip_rect()));
                         pt.text(pos2(r.min.x + 24.0, r.min.y + 15.0), Align2::LEFT_CENTER, &f.name, FontId::proportional(12.0), theme::CREAM);
-                        let info = format!("{:.0}kHz · {} · {}{}", f.sample_rate as f32 / 1000.0, if f.stereo { "Estéreo" } else { "Mono" }, fmt_time(f.duration()), if f.dirty { " · modificado" } else { "" });
+                        let info = format!("{:.0}kHz · {} · {}{}", f.sample_rate as f32 / 1000.0, if f.stereo { "Estéreo" } else { "Mono" }, fmt_time(f.duration()), if cx.ctx.file_dirty(f) { " · modificado" } else { "" });
                         pt.text(pos2(r.min.x + 24.0, r.min.y + 31.0), Align2::LEFT_CENTER, info, FontId::proportional(10.0), theme::GRAY300);
                         if resp.hovered() {
                             p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, "Abrir", FontId::proportional(10.0), theme::ORANGE);

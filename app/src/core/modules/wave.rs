@@ -125,13 +125,14 @@ impl Addon for WaveModule {
 
         r.operator(op("import", "Importar audio", |cx, a| {
             let path = s(a, "path").ok_or("falta la ruta")?;
-            let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer: {e}"))?;
-            let w = wav::read(&bytes)?;
-            let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio.wav").to_string();
+            let w = crate::core::audio_io::read(std::path::Path::new(path))?;
+            let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
             let id = cx.project.alloc_id();
             let color = PALETTE[cx.project.files.len() % PALETTE.len()];
             let file = AudioFile::new(id, &name, color, w.sample_rate, w.l, w.r);
             let d = file.duration();
+            cx.ctx.paths.insert(id, std::path::PathBuf::from(path));
+            cx.ctx.saved.insert(id, file.version);
             cx.project.files.push(file);
             cx.ctx.active_file = id;
             cx.ctx.selection = (0.0, 0.0);

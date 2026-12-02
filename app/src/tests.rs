@@ -295,3 +295,120 @@ fn sesion_limita_ganancias_absurdas() {
     assert_eq!(q.out_gain_db, 12.0);
     assert_eq!(q.tracks[0].clips[0].gain, 16.0);
 }
+
+// ---------------------------------------------------------------------------
+// Formatos de audio
+// ---------------------------------------------------------------------------
+
+fn tono(sr: u32, secs: f32) -> (Vec<f32>, Vec<f32>) {
+    let n = (sr as f32 * secs) as usize;
+    let l: Vec<f32> = (0..n).map(|i| 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin()).collect();
+    let r: Vec<f32> = (0..n).map(|i| 0.25 * (i as f32 * 660.0 * std::f32::consts::TAU / sr as f32).sin()).collect();
+    (l, r)
+}
+
+fn rms(v: &[f32]) -> f32 {
+    (v.iter().map(|x| x * x).sum::<f32>() / v.len().max(1) as f32).sqrt()
+}
+
+#[test]
+fn audio_wav_y_flac_ida_y_vuelta_exactos() {
+    use crate::core::audio_io;
+    let (l, r) = tono(44_100, 1.0);
+    for ext in ["wav", "flac"] {
+        let path = tmp_path(&format!("tono.{ext}"));
+        audio_io::write(&path, 44_100, &l, &r, true).unwrap();
+        let d = audio_io::read(&path).unwrap();
+        assert_eq!(d.sample_rate, 44_100, "{ext}");
+        assert_eq!(d.l.len(), l.len(), "{ext}");
+        let rr = d.r.expect("estéreo");
+        let err = l.iter().zip(&d.l).chain(r.iter().zip(&rr)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err < 2e-6, "{ext}: error máximo {err}");
+    }
+}
+
+#[test]
+fn audio_mp3_ida_y_vuelta_conserva_el_sonido() {
+    use crate::core::audio_io;
+    let (l, r) = tono(48_000, 2.0);
+    let path = tmp_path("tono.mp3");
+    let f = audio_io::write(&path, 48_000, &l, &r, true).unwrap();
+    assert_eq!(f, audio_io::Format::Mp3);
+    let d = audio_io::read(&path).unwrap();
+    assert_eq!(d.sample_rate, 48_000);
+    // El MP3 agrega relleno al inicio y al final: la duración coincide con margen.
+    assert!((d.l.len() as i64 - l.len() as i64).abs() < 6000, "largo {} vs {}", d.l.len(), l.len());
+    // La energía se conserva (el MP3 pierde detalle, no volumen).
+    let (a, b) = (rms(&l), rms(&d.l));
+    assert!((a - b).abs() / a < 0.1, "rms {a} vs {b}");
+    assert!(d.r.is_some());
+}
+
+#[test]
+fn audio_mono_se_conserva_en_flac_y_mp3() {
+    use crate::core::audio_io;
+    let (l, _) = tono(44_100, 0.5);
+    for ext in ["flac", "mp3"] {
+        let path = tmp_path(&format!("mono.{ext}"));
+        audio_io::write(&path, 44_100, &l, &l, false).unwrap();
+        let d = audio_io::read(&path).unwrap();
+        assert!(d.r.is_none(), "{ext} debería ser mono");
+    }
+}
+
+#[test]
+fn audio_rechaza_formatos_y_archivos_malos() {
+    use crate::core::audio_io;
+    let (l, r) = tono(96_000, 0.2);
+    // MP3 no admite 96 kHz; y una extensión desconocida no se guarda.
+    assert!(audio_io::write(&tmp_path("x96.mp3"), 96_000, &l, &r, true).is_err());
+    assert!(audio_io::write(&tmp_path("x.xyz"), 48_000, &l, &r, true).is_err());
+    // Abrir: extensión no soportada, basura con extensión de audio y archivo cortado.
+    let txt = tmp_path("nota.txt");
+    std::fs::write(&txt, b"hola").unwrap();
+    assert!(audio_io::read(&txt).is_err());
+    for ext in ["mp3", "flac", "ogg", "m4a", "wav", "aiff"] {
+        let p = tmp_path(&format!("basura.{ext}"));
+        std::fs::write(&p, (0..4000u32).map(|i| (i * 31 % 251) as u8).collect::<Vec<u8>>()).unwrap();
+        assert!(audio_io::read(&p).is_err(), "basura.{ext} debería fallar sin caerse");
+    }
+    let (l2, r2) = tono(44_100, 1.0);
+    let flac = tmp_path("cortado.flac");
+    audio_io::write(&flac, 44_100, &l2, &r2, true).unwrap();
+    let bytes = std::fs::read(&flac).unwrap();
+    std::fs::write(&flac, &bytes[..bytes.len() / 2]).unwrap();
+    // Cortado: conserva lo que se pudo leer o falla con un mensaje, pero nunca se cae.
+    let _ = audio_io::read(&flac);
+}
+
+#[test]
+fn audio_aiff_se_abre() {
+    use crate::core::audio_io;
+    // AIFF mínimo: 16 bits, mono, 44100 Hz, 4 muestras (big-endian, frecuencia en 80 bits).
+    let samples: [i16; 4] = [0, 16384, -16384, 8192];
+    let mut comm = vec![];
+    comm.extend_from_slice(&1u16.to_be_bytes());
+    comm.extend_from_slice(&4u32.to_be_bytes());
+    comm.extend_from_slice(&16u16.to_be_bytes());
+    comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+    let mut ssnd = vec![0u8; 8];
+    for s in samples {
+        ssnd.extend_from_slice(&s.to_be_bytes());
+    }
+    let mut body = b"AIFF".to_vec();
+    for (id, data) in [(b"COMM", &comm), (b"SSND", &ssnd)] {
+        body.extend_from_slice(id);
+        body.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+    }
+    let mut file = b"FORM".to_vec();
+    file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    file.extend_from_slice(&body);
+    let path = tmp_path("mini.aiff");
+    std::fs::write(&path, &file).unwrap();
+    let d = audio_io::read(&path).unwrap();
+    assert_eq!(d.sample_rate, 44_100);
+    assert_eq!(d.l.len(), 4);
+    assert!((d.l[1] - 0.5).abs() < 1e-3 && (d.l[2] + 0.5).abs() < 1e-3);
+    assert!(d.r.is_none());
+}

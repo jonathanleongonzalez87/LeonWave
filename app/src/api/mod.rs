@@ -325,6 +325,8 @@ pub enum Request {
     OpenSession,
     SaveSession,
     SaveSessionAs,
+    SaveFile,
+    SaveFileAs,
     ClearLog,
 }
 

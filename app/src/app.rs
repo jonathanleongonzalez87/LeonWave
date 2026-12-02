@@ -64,6 +64,12 @@ pub struct LeonWaveApp {
     edits: u64,
     saved_edits: u64,
     pending: Option<Pending>,
+    /// Archivo cuyo reemplazo espera confirmación (primer guardado sobre el original).
+    overwrite_ask: Option<u32>,
+    /// El usuario ya respondió al aviso de cierre: la próxima petición de cerrar es definitiva.
+    force_close: bool,
+    /// Archivos originales que el usuario ya aceptó reemplazar en esta ejecución.
+    overwrite_ok: std::collections::HashSet<u32>,
     title: String,
 }
 
@@ -140,6 +146,9 @@ impl LeonWaveApp {
             edits: 0,
             saved_edits: 0,
             pending: None,
+            overwrite_ask: None,
+            force_close: false,
+            overwrite_ok: Default::default(),
             title: String::new(),
         };
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
@@ -399,8 +408,10 @@ impl LeonWaveApp {
                     }
                 }
                 Request::Import => {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Audio WAV", &["wav"]).pick_file() {
-                        self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": path.to_string_lossy()}), coalesce: None }, now);
+                    if let Some(paths) = rfd::FileDialog::new().add_filter("Audio (WAV, MP3, FLAC, OGG, M4A, AAC, AIFF)", crate::core::audio_io::OPEN_EXTS).pick_files() {
+                        for path in paths {
+                            self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": path.to_string_lossy()}), coalesce: None }, now);
+                        }
                     }
                 }
                 Request::Export => self.export(now),
@@ -413,6 +424,12 @@ impl LeonWaveApp {
                 }
                 Request::SaveSession => {
                     self.save_session(false, now);
+                }
+                Request::SaveFile => {
+                    self.save_file(false, now);
+                }
+                Request::SaveFileAs => {
+                    self.save_file(true, now);
                 }
                 Request::SaveSessionAs => {
                     self.save_session(true, now);
@@ -526,8 +543,18 @@ impl LeonWaveApp {
             Cancel,
         }
         let mut ans = Ans::None;
+        let files_mode = self.ctx.mode == EditMode::Destructive && matches!(self.pending, Some(Pending::Close));
+        let dirty_names: Vec<String> = self.dirty_files().into_iter().map(|(_, n)| n).collect();
         egui::Window::new("Cambios sin guardar").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            ui.label(format!("«{}» tiene cambios sin guardar.", self.project.session_name));
+            if files_mode {
+                ui.label("Estos archivos tienen cambios sin guardar:");
+                for n in &dirty_names {
+                    ui.label(RichText::new(format!("• {n}")).color(theme::CREAM));
+                }
+                ui.label(RichText::new("«Guardar» reemplaza los archivos originales.").size(10.5).color(theme::GRAY300));
+            } else {
+                ui.label(format!("«{}» tiene cambios sin guardar.", self.project.session_name));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Guardar").clicked() {
@@ -545,12 +572,13 @@ impl LeonWaveApp {
             return;
         }
         let Some(action) = self.pending.take() else { return };
-        if ans == Ans::Cancel || (ans == Ans::Save && !self.save_session(false, now)) {
+        let saved = ans != Ans::Save || if files_mode { self.save_all_files(now) } else { self.save_session(false, now) };
+        if ans == Ans::Cancel || !saved {
             return;
         }
         match action {
             Pending::Close => {
-                self.saved_edits = self.edits;
+                self.force_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Pending::New => self.new_session(now),
@@ -569,14 +597,169 @@ impl LeonWaveApp {
             let (l, r) = dsp::mixdown(&self.project);
             (self.project.session_name.replace(".lwx", "_mezcla.wav"), SESSION_RATE, l, r)
         };
-        if let Some(path) = rfd::FileDialog::new().add_filter("WAV 24-bit", &["wav"]).set_file_name(&name).save_file() {
-            match crate::core::wav::write(&path, sr, &l, &r) {
-                Ok(()) => {
-                    self.log.push(LogKind::Info, format!("Exportado {}", path.display()));
-                    self.toast(format!("Exportado: {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("")), now);
+        let stem = std::path::Path::new(&name).file_stem().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+        let stereo = self.ctx.mode != EditMode::Destructive || self.project.file(self.ctx.active_file).map(|f| f.stereo).unwrap_or(true);
+        if let Some(mut path) = save_dialog(&format!("{stem}.wav")) {
+            if crate::core::audio_io::Format::from_path(&path).is_none() {
+                path.set_extension("wav");
+            }
+            match crate::core::audio_io::write(&path, sr, &l, &r, stereo) {
+                Ok(fmt) => {
+                    self.log.push(LogKind::Info, format!("Exportado {} ({})", path.display(), fmt.label()));
+                    self.toast(format!("Exportado: {} ({})", path.file_name().and_then(|n| n.to_str()).unwrap_or(""), fmt.label()), now);
                 }
                 Err(e) => self.toast(format!("No se pudo exportar: {e}"), now),
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Edición de Onda: los cambios se guardan directo en los archivos
+    // ------------------------------------------------------------------
+    fn dirty_files(&self) -> Vec<(u32, String)> {
+        self.project.files.iter().filter(|f| self.ctx.file_dirty(f)).map(|f| (f.id, f.name.clone())).collect()
+    }
+
+    /// Hay cambios sin guardar según la sala: archivos en Edición de Onda, sesión en Multipista.
+    fn unsaved(&self) -> bool {
+        if self.ctx.mode == EditMode::Destructive {
+            !self.dirty_files().is_empty()
+        } else {
+            self.is_dirty()
+        }
+    }
+
+    /// Guarda el archivo activo. Sin `as_new`, reemplaza el original (con confirmación la primera vez).
+    fn save_file(&mut self, as_new: bool, now: f64) -> bool {
+        let id = self.ctx.active_file;
+        let Some(f) = self.project.file(id) else {
+            self.toast("No hay un archivo abierto para guardar", now);
+            return false;
+        };
+        let name = f.name.clone();
+        let existing = self.ctx.paths.get(&id).cloned().filter(|p| crate::core::audio_io::Format::from_path(p).is_some());
+        let path = match (existing, as_new) {
+            (Some(p), false) => {
+                if !self.overwrite_ok.contains(&id) {
+                    self.overwrite_ask = Some(id);
+                    return false;
+                }
+                p
+            }
+            _ => {
+                let stem = std::path::Path::new(&name).file_stem().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+                let Some(mut p) = save_dialog(&format!("{stem}.wav")) else { return false };
+                if crate::core::audio_io::Format::from_path(&p).is_none() {
+                    p.set_extension("wav");
+                }
+                p
+            }
+        };
+        self.write_file(id, path, now)
+    }
+
+    fn write_file(&mut self, id: u32, path: PathBuf, now: f64) -> bool {
+        let Some(f) = self.project.file(id) else { return false };
+        let (sr, stereo, version, l, r) = (f.sample_rate, f.stereo, f.version, f.l.clone(), f.r.clone());
+        match crate::core::audio_io::write(&path, sr, &l, &r, stereo) {
+            Ok(fmt) => {
+                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+                // El archivo pasa a llamarse como el que se guardó, también en los pasos de deshacer.
+                if let Some(f) = self.project.file_mut(id) {
+                    f.name = file_name.clone();
+                }
+                for e in self.history.undo.iter_mut().chain(self.history.redo.iter_mut()) {
+                    if let Some(f) = e.before.file_mut(id) {
+                        f.name = file_name.clone();
+                    }
+                }
+                self.ctx.saved.insert(id, version);
+                self.ctx.paths.insert(id, path.clone());
+                self.overwrite_ok.insert(id);
+                self.log.push(LogKind::Info, format!("Guardado {} ({})", path.display(), fmt.label()));
+                self.toast(format!("Guardado: {file_name} ({})", fmt.label()), now);
+                true
+            }
+            Err(e) => {
+                self.log.push(LogKind::Error, format!("No se pudo guardar {}: {e}", path.display()));
+                self.toast(format!("No se pudo guardar: {e}"), now);
+                false
+            }
+        }
+    }
+
+    /// Guarda todos los archivos con cambios (al cerrar). Los que no tienen archivo propio piden dónde.
+    fn save_all_files(&mut self, now: f64) -> bool {
+        for (id, _) in self.dirty_files() {
+            let path = self.ctx.paths.get(&id).cloned().filter(|p| crate::core::audio_io::Format::from_path(p).is_some());
+            let path = match path {
+                Some(p) => p,
+                None => {
+                    let name = self.project.file(id).map(|f| f.name.clone()).unwrap_or_default();
+                    let stem = std::path::Path::new(&name).file_stem().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
+                    let Some(mut p) = save_dialog(&format!("{stem}.wav")) else { return false };
+                    if crate::core::audio_io::Format::from_path(&p).is_none() {
+                        p.set_extension("wav");
+                    }
+                    p
+                }
+            };
+            if !self.write_file(id, path, now) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn overwrite_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(id) = self.overwrite_ask else { return };
+        let Some(f) = self.project.file(id) else {
+            self.overwrite_ask = None;
+            return;
+        };
+        let path = self.ctx.paths.get(&id).cloned().unwrap_or_default();
+        let lossy = path.extension().map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false);
+        let name = f.name.clone();
+        #[derive(PartialEq)]
+        enum Ans {
+            None,
+            Replace,
+            SaveAs,
+            Cancel,
+        }
+        let mut ans = Ans::None;
+        egui::Window::new("Reemplazar el archivo original").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("Edición de Onda guarda los cambios directo en «{name}»."));
+            ui.label(RichText::new(path.display().to_string()).size(10.5).color(theme::GRAY300));
+            ui.label("El original se reemplaza y no se puede recuperar (Deshacer solo funciona mientras el programa está abierto).");
+            if lossy {
+                ui.label(RichText::new("Es un MP3: se vuelve a codificar y pierde algo de calidad.").color(theme::AMBER));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Reemplazar").clicked() {
+                    ans = Ans::Replace;
+                }
+                if ui.button("Guardar como...").clicked() {
+                    ans = Ans::SaveAs;
+                }
+                if ui.button("Cancelar").clicked() {
+                    ans = Ans::Cancel;
+                }
+            });
+        });
+        match ans {
+            Ans::None => {}
+            Ans::Replace => {
+                self.overwrite_ask = None;
+                self.overwrite_ok.insert(id);
+                self.save_file(false, now);
+            }
+            Ans::SaveAs => {
+                self.overwrite_ask = None;
+                self.save_file(true, now);
+            }
+            Ans::Cancel => self.overwrite_ask = None,
         }
     }
 
@@ -716,17 +899,18 @@ impl LeonWaveApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+        let files = self.ctx.mode == EditMode::Destructive;
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::S))) {
-            self.requests.push(Request::SaveSessionAs);
+            self.requests.push(if files { Request::SaveFileAs } else { Request::SaveSessionAs });
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::S))) {
-            self.requests.push(Request::SaveSession);
+            self.requests.push(if files { Request::SaveFile } else { Request::SaveSession });
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::N))) {
+        if !files && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::N))) {
             self.requests.push(Request::NewSession);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::O))) {
-            self.requests.push(Request::OpenSession);
+            self.requests.push(if files { Request::Import } else { Request::OpenSession });
         }
         let z = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::Z)));
         let y = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Y)));
@@ -797,28 +981,39 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
-                if ui.add(egui::Button::new("Nueva sesión").shortcut_text("Ctrl+N")).clicked() {
-                    self.requests.push(Request::NewSession);
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
-                    self.requests.push(Request::OpenSession);
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::new("Guardar sesión").shortcut_text("Ctrl+S")).clicked() {
-                    self.requests.push(Request::SaveSession);
-                    ui.close_menu();
-                }
-                if ui.add(egui::Button::new("Guardar sesión como...").shortcut_text("Ctrl+Shift+S")).clicked() {
-                    self.requests.push(Request::SaveSessionAs);
-                    ui.close_menu();
+                if self.ctx.mode == EditMode::Destructive {
+                    if ui.add(egui::Button::new("Guardar archivo").shortcut_text("Ctrl+S")).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
+                        self.requests.push(Request::SaveFile);
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::new("Guardar archivo como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                        self.requests.push(Request::SaveFileAs);
+                        ui.close_menu();
+                    }
+                } else {
+                    if ui.add(egui::Button::new("Nueva sesión").shortcut_text("Ctrl+N")).clicked() {
+                        self.requests.push(Request::NewSession);
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
+                        self.requests.push(Request::OpenSession);
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::new("Guardar sesión").shortcut_text("Ctrl+S")).clicked() {
+                        self.requests.push(Request::SaveSession);
+                        ui.close_menu();
+                    }
+                    if ui.add(egui::Button::new("Guardar sesión como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                        self.requests.push(Request::SaveSessionAs);
+                        ui.close_menu();
+                    }
                 }
                 ui.separator();
-                if ui.button("Importar audio (WAV)...").clicked() {
+                if ui.add(egui::Button::new("Importar audio...").shortcut_text(if self.ctx.mode == EditMode::Destructive { "Ctrl+O" } else { "" })).clicked() {
                     self.requests.push(Request::Import);
                     ui.close_menu();
                 }
-                if ui.button(if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV 24-bit)..." } else { "Exportar mezcla de la sesión (WAV 24-bit)..." }).clicked() {
+                if ui.button(if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV, FLAC, MP3)..." } else { "Exportar mezcla de la sesión (WAV, FLAC, MP3)..." }).clicked() {
                     self.requests.push(Request::Export);
                     ui.close_menu();
                 }
@@ -921,7 +1116,7 @@ impl LeonWaveApp {
             });
             ui.menu_button(RichText::new("Ayuda").size(11.5).color(theme::GRAY300), |ui| {
                 ui.label(RichText::new("ATAJOS").size(9.5).color(theme::GRAY300));
-                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S", "Nueva / Abrir / Guardar / Guardar como sesión"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
+                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+S / Ctrl+Shift+S", "Guardar / Guardar como (archivo en Edición de Onda, sesión en Multipista)"), ("Ctrl+N / Ctrl+O", "Nueva sesión / Abrir (Multipista) o Importar audio (Edición de Onda)"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
                     ui.label(format!("{k}  —  {v}"));
                 }
                 for b in self.registry.keymap.iter() {
@@ -1327,14 +1522,23 @@ impl eframe::App for LeonWaveApp {
         }
 
         // Con cambios sin guardar, cerrar la ventana nunca cierra directo: solo la respuesta del aviso.
-        if ctx.input(|i| i.viewport().close_requested()) && self.is_dirty() {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_close && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !matches!(self.pending, Some(Pending::Close)) {
                 self.pending = Some(Pending::Close);
             }
         }
         self.pending_dialog(ctx, now);
-        let title = format!("{}{} — LeonWave", self.project.session_name, if self.is_dirty() { " •" } else { "" });
+        self.overwrite_dialog(ctx, now);
+        let (label, dirty) = if self.ctx.mode == EditMode::Destructive {
+            match self.project.file(self.ctx.active_file) {
+                Some(f) => (f.name.clone(), self.ctx.file_dirty(f)),
+                None => ("LeonWave".to_string(), false),
+            }
+        } else {
+            (self.project.session_name.clone(), self.is_dirty())
+        };
+        let title = format!("{}{} — LeonWave", label, if dirty { " •" } else { "" });
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1419,4 +1623,9 @@ impl LeonWaveApp {
             }
         }
     }
+}
+
+/// Diálogo de guardado de audio: WAV, FLAC o MP3 según la extensión elegida.
+fn save_dialog(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter("WAV 24 bits", &["wav"]).add_filter("FLAC 24 bits", &["flac"]).add_filter("MP3 256 kbps", &["mp3"]).set_file_name(name).save_file()
 }

@@ -1,7 +1,5 @@
 //! Lectura y escritura de WAV (PCM 8/16/24/32 bits y float 32), sin dependencias.
 
-use std::io::Write;
-
 pub struct Wav {
     pub sample_rate: u32,
     pub l: Vec<f32>,
@@ -68,8 +66,8 @@ pub fn read(bytes: &[u8]) -> Result<Wav, String> {
     Ok(Wav { sample_rate: sr, l, r: it.next() })
 }
 
-/// Escribe PCM de 24 bits (resolución del diseño: "48.0 kHz · 24-bit").
-pub fn write(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) -> Result<(), String> {
+/// Codifica PCM de 24 bits estéreo (resolución del diseño: "48.0 kHz · 24-bit").
+pub fn encode(sr: u32, l: &[f32], r: &[f32]) -> Vec<u8> {
     let n = l.len().min(r.len());
     let data_len = (n * 6) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
@@ -91,6 +89,10 @@ pub fn write(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) -> Result<()
             out.extend_from_slice(&s.to_le_bytes()[0..3]);
         }
     }
-    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    f.write_all(&out).map_err(|e| e.to_string())
+    out
+}
+
+/// Escribe PCM de 24 bits (de forma atómica).
+pub fn write(path: &std::path::Path, sr: u32, l: &[f32], r: &[f32]) -> Result<(), String> {
+    super::audio_io::atomic_write(path, &encode(sr, l, r))
 }
