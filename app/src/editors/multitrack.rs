@@ -160,6 +160,14 @@ impl Editor for MultitrackEditor {
                 continue;
             }
             p.line_segment([pos2(bx, ruler.max.y - 7.0), pos2(bx, ruler.max.y)], Stroke::new(1.0, theme::cream_a(0.2)));
+            if b < project.bars && (bar / 4.0 / tm.visible) as f32 * ruler.width() >= 12.0 {
+                for k in 1..4 {
+                    let x = tm.x(b as f64 * bar + k as f64 * bar / 4.0);
+                    if x >= ruler.min.x && x <= ruler.max.x {
+                        p.line_segment([pos2(x, ruler.max.y - 4.0), pos2(x, ruler.max.y)], Stroke::new(1.0, theme::cream_a(0.12)));
+                    }
+                }
+            }
             if b % every == 0 && b < project.bars {
                 p.text(pos2(bx + 4.0, ruler.max.y - 9.0), Align2::LEFT_BOTTOM, format!("Compás {}", b + 1), FontId::proportional(10.0), theme::GRAY300);
             }
@@ -179,7 +187,7 @@ impl Editor for MultitrackEditor {
         let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
 
         p.rect_filled(lanes, CornerRadius::ZERO, theme::GRAPHITE900);
-        theme::brand_grid(&ui.painter_at(lanes), lanes);
+        timeline::tempo_grid(&ui.painter_at(lanes), lanes, &tm, project.tempo, project.bars);
         let pl = ui.painter_at(lanes);
         let ph = ui.painter_at(left);
         p.rect_filled(left, CornerRadius::ZERO, theme::CARBON);

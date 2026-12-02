@@ -31,7 +31,53 @@ pub fn with_a(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a * 255.0) as u8)
 }
 
+/// Tamaño lógico de la pantalla de inicio (la imagen es 1536×1024, relación 3:2).
+pub const SPLASH_SIZE: (f32, f32) = (768.0, 512.0);
+
+/// Familia del logotipo: Space Grotesk Bold (manual de marca Jonathan León).
+pub fn brand(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("brand".into()))
+}
+
+/// Space Grotesk para el logotipo e Inter para el texto de la interfaz (ambas licencia OFL).
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).tweak(egui::FontTweak { scale: 0.92, ..Default::default() })));
+    fonts.font_data.insert("space-grotesk".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf"))));
+    let prop = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    prop.insert(0, "inter".into());
+    let mut brand = vec!["space-grotesk".to_string()];
+    brand.extend(prop.iter().cloned());
+    fonts.families.insert(egui::FontFamily::Name("brand".into()), brand);
+    ctx.set_fonts(fonts);
+}
+
+pub fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let img = image::load_from_memory(bytes).expect("imagen incluida válida").to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
+}
+
+pub const ISOTIPO_PNG: &[u8] = include_bytes!("../assets/isotipo_96.png");
+pub const SPLASH_PNG: &[u8] = include_bytes!("../assets/splash.png");
+/// Relación ancho/alto del isotipo (hexágono regular: √3/2).
+pub const ISOTIPO_ASPECT: f32 = 450.0 / 512.0;
+
+pub fn window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/isotipo_256.png")).ok()?.to_rgba8();
+    Some(egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
+}
+
+/// Logotipo "LeonWave": «Leon» en crema y «Wave» en naranja, como «LeonRadio».
+pub fn wordmark(ui: &mut Ui, size: f32, leon: Color32, wave: Color32) {
+    let mut job = egui::text::LayoutJob::default();
+    job.append("Leon", 0.0, egui::TextFormat { font_id: brand(size), color: leon, ..Default::default() });
+    job.append("Wave", 0.0, egui::TextFormat { font_id: brand(size), color: wave, ..Default::default() });
+    ui.add(egui::Label::new(job).selectable(false));
+}
+
 pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut v = egui::Visuals::dark();
     v.panel_fill = GRAPHITE900;
     v.window_fill = CARBON;
@@ -318,23 +364,46 @@ pub fn mini_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) ->
     resp.on_hover_text(tooltip)
 }
 
-/// Retícula sutil del manual de marca: líneas cada 28 px y 140 px.
-pub fn brand_grid(p: &Painter, r: Rect) {
-    let fine = Stroke::new(1.0, orange_a(0.05));
-    let strong = Stroke::new(1.0, orange_a(0.11));
-    let mut x = r.min.x;
-    let mut i = 0;
-    while x <= r.max.x {
-        p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], if i % 5 == 0 { strong } else { fine });
-        x += 28.0;
-        i += 1;
+/// Niveles de la regla de decibelios (dBFS) de la sala de edición.
+pub const DB_LEVELS: [f32; 6] = [0.0, -3.0, -6.0, -12.0, -18.0, -24.0];
+
+/// Líneas de nivel en dBFS de un canal: simétricas respecto al centro, con la amplitud lineal
+/// real (la onda se dibuja con `amp` píxeles para 0 dBFS). `cy` es la línea cero.
+pub fn db_lines(p: &Painter, lane: Rect, cy: f32, amp: f32) {
+    let mut last = f32::MAX;
+    for db in DB_LEVELS {
+        let off = 10f32.powf(db / 20.0) * amp;
+        if (last - off).abs() < 12.0 {
+            continue;
+        }
+        last = off;
+        let (a, w) = if db == 0.0 { (0.20, 1.0) } else if db == -6.0 { (0.10, 1.0) } else { (0.06, 1.0) };
+        for y in [cy - off, cy + off] {
+            if y > lane.min.y && y < lane.max.y {
+                p.line_segment([pos2(lane.min.x, y), pos2(lane.max.x, y)], Stroke::new(w, orange_a(a)));
+            }
+        }
     }
-    let mut y = r.min.y;
-    i = 0;
-    while y <= r.max.y {
-        p.line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], if i % 5 == 0 { strong } else { fine });
-        y += 28.0;
-        i += 1;
+}
+
+/// Rótulos de la regla de dB, pegados al borde izquierdo del canal.
+pub fn db_labels(p: &Painter, lane: Rect, cy: f32, amp: f32) {
+    let mut last = f32::MAX;
+    for db in DB_LEVELS {
+        let off = 10f32.powf(db / 20.0) * amp;
+        if (last - off).abs() < 12.0 {
+            continue;
+        }
+        last = off;
+        let txt = if db == 0.0 { "0 dB".to_string() } else { format!("{}", db as i32) };
+        for y in [cy - off, cy + off] {
+            if y > lane.min.y + 6.0 && y < lane.max.y - 6.0 {
+                let g = p.layout_no_wrap(txt.clone(), FontId::proportional(9.0), GRAY300);
+                let r = Rect::from_min_size(pos2(lane.min.x + 2.0, y - g.size().y / 2.0), g.size()).expand2(vec2(3.0, 0.0));
+                p.rect_filled(r, CornerRadius::same(2), with_a(GRAPHITE900, 0.8));
+                p.galley(r.min + vec2(3.0, 0.0), g, GRAY300);
+            }
+        }
     }
 }
 

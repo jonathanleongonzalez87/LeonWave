@@ -33,7 +33,7 @@ impl TimeMap {
     }
 }
 
-fn nice_step(visible: f64, width: f32) -> f64 {
+pub fn nice_step(visible: f64, width: f32) -> f64 {
     let target = visible * 90.0 / width.max(1.0) as f64;
     for s in [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0] {
         if s >= target {
@@ -63,6 +63,53 @@ pub fn ruler_time(p: &egui::Painter, r: Rect, tm: &TimeMap) {
             }
         }
         t += step;
+    }
+}
+
+/// Cuadrícula vertical de tiempo: coincide con las marcas de la regla (mayor cada paso, fina cada quinto).
+pub fn time_grid(p: &egui::Painter, r: Rect, tm: &TimeMap) {
+    let step = nice_step(tm.visible, r.width());
+    let fine = Stroke::new(1.0, theme::orange_a(0.05));
+    let strong = Stroke::new(1.0, theme::orange_a(0.13));
+    let mut t = (tm.start / step).floor() * step;
+    let end = tm.start + tm.visible;
+    while t <= end + step {
+        for k in 0..5 {
+            let x = tm.x(t + step * k as f64 / 5.0);
+            if x >= r.min.x && x <= r.max.x {
+                p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], if k == 0 { strong } else { fine });
+            }
+        }
+        t += step;
+    }
+}
+
+/// Cuadrícula de tempo (compás 4/4): compás, pulso y, al acercar, subdivisiones de 1/8 y 1/16.
+/// Sigue el BPM de la sesión: si cambia, las líneas se mueven con él.
+pub fn tempo_grid(p: &egui::Painter, r: Rect, tm: &TimeMap, tempo: f32, bars: u32) {
+    let beat = 60.0 / tempo.max(1.0) as f64;
+    let beat_px = (beat / tm.visible) as f32 * r.width();
+    let sub: i64 = if beat_px >= 96.0 { 4 } else if beat_px >= 48.0 { 2 } else { 1 };
+    let cell = beat / sub as f64;
+    let total = bars as i64 * 4 * sub;
+    let first = ((tm.start / cell).floor() as i64).max(0);
+    let last = (((tm.start + tm.visible) / cell).ceil() as i64).min(total);
+    for i in first..=last {
+        let x = tm.x(i as f64 * cell);
+        if x < r.min.x || x > r.max.x {
+            continue;
+        }
+        let stroke = if i % (4 * sub) == 0 {
+            Stroke::new(1.2, theme::orange_a(0.22))
+        } else if i % sub == 0 {
+            if beat_px < 9.0 {
+                continue;
+            }
+            Stroke::new(1.0, theme::orange_a(0.10))
+        } else {
+            Stroke::new(1.0, theme::orange_a(0.045))
+        };
+        p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], stroke);
     }
 }
 

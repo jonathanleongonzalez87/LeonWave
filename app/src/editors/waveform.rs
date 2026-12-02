@@ -68,7 +68,7 @@ impl Editor for WaveformEditor {
 
         // ---- Lienzo ----
         p.rect_filled(canvas, CornerRadius::ZERO, theme::GRAPHITE900);
-        theme::brand_grid(&ui.painter_at(canvas), canvas);
+        timeline::time_grid(&ui.painter_at(canvas), canvas, &tm);
         let lanes: Vec<(Rect, bool, &str)> = if file.stereo {
             let mid = canvas.center().y;
             vec![
@@ -95,6 +95,7 @@ impl Editor for WaveformEditor {
         for (lane, right, label) in &lanes {
             let cy = lane.center().y;
             let amp = lane.height() * 0.5 * 0.9;
+            theme::db_lines(&p, *lane, cy, amp);
             p.line_segment([pos2(lane.min.x, lane.max.y), pos2(lane.max.x, lane.max.y)], Stroke::new(1.0, theme::cream_a(0.14)));
             shapes.extend(Shape::dashed_line(&[pos2(lane.min.x, cy), pos2(lane.max.x, cy)], Stroke::new(1.0, theme::bronze_a(0.25)), 4.0, 4.0));
             if spp >= 1.0 {
@@ -130,13 +131,16 @@ impl Editor for WaveformEditor {
             }
             // Etiqueta de canal
             let g = p.layout_no_wrap(label.to_string(), FontId::proportional(10.0), theme::GRAY300);
-            let lr = Rect::from_min_size(lane.min + vec2(8.0, 6.0), g.size() + vec2(10.0, 4.0));
+            let lr = Rect::from_min_size(lane.min + vec2(40.0, 6.0), g.size() + vec2(10.0, 4.0));
             shapes.push(Shape::rect_filled(lr, CornerRadius::same(3), theme::with_a(theme::GRAPHITE900, 0.85)));
             shapes.push(Shape::rect_stroke(lr, CornerRadius::same(3), Stroke::new(1.0, theme::cream_a(0.1)), StrokeKind::Inside));
             shapes.push(Shape::galley(lr.min + vec2(5.0, 2.0), g, theme::GRAY300));
         }
         let pc = ui.painter_at(canvas);
         pc.extend(shapes);
+        for (lane, _, _) in &lanes {
+            theme::db_labels(&pc, *lane, lane.center().y, lane.height() * 0.5 * 0.9);
+        }
 
         // Marcadores
         for m in &file.markers {

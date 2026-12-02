@@ -19,11 +19,15 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
     let mut workspace: Option<usize> = None;
+    let mut hold_splash = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" {
             screenshot = args.get(i + 1).map(PathBuf::from);
             i += 1;
+        } else if args[i] == "--splash" {
+            // Con --screenshot: muestra y captura la pantalla de inicio en vez de la app.
+            hold_splash = true;
         } else if args[i] == "--workspace" {
             // Abre directamente en la sala N (1 = Edición de Onda, 2 = Multipista...).
             workspace = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).map(|n| n.saturating_sub(1));
@@ -31,12 +35,17 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("LeonWave — Estación de Trabajo de Audio Digital")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0]),
-        ..Default::default()
+    // La app arranca como pantalla de inicio sin bordes; al terminar pasa a la ventana normal.
+    let splash = screenshot.is_none() || hold_splash;
+    let mut viewport = eframe::egui::ViewportBuilder::default().with_title("LeonWave — Estación de Trabajo de Audio Digital");
+    viewport = if splash {
+        viewport.with_decorations(false).with_inner_size([theme::SPLASH_SIZE.0, theme::SPLASH_SIZE.1])
+    } else {
+        viewport.with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 600.0])
     };
-    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace)))))
+    if let Some(icon) = theme::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace, splash, hold_splash)))))
 }
