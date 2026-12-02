@@ -43,4 +43,8 @@ jobs:
         with:
           tool: cargo-audit
       - name: Auditoría de dependencias
-        run: cargo audit --file app/Cargo.lock
+        # RUSTSEC-2026-0194/0195 (quick-xml 0.30.0): llega solo por accesskit_unix
+        # (zbus_xml), que se compila únicamente en Linux/BSD; LeonWave se distribuye
+        # para Windows. Lo fija eframe 0.31; se resuelve al subir eframe (quick-xml >= 0.41.0).
+        # Anotado 2026-12-02.
+        run: cargo audit --file app/Cargo.lock --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
