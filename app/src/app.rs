@@ -70,6 +70,7 @@ pub struct LeonWaveApp {
 /// Acción que espera la respuesta del aviso "cambios sin guardar".
 enum Pending {
     Close,
+    New,
     Open(PathBuf),
 }
 
@@ -82,7 +83,7 @@ struct Splash {
 
 
 impl LeonWaveApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool) -> Self {
         theme::apply(&cc.egui_ctx);
         let logo = theme::load_png(&cc.egui_ctx, "isotipo", theme::ISOTIPO_PNG);
         let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), hold: hold_splash });
@@ -142,6 +143,9 @@ impl LeonWaveApp {
             title: String::new(),
         };
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
+        if empty {
+            app.replace_session(Project::empty(), None);
+        }
         app
     }
 
@@ -400,6 +404,13 @@ impl LeonWaveApp {
                     }
                 }
                 Request::Export => self.export(now),
+                Request::NewSession => {
+                    if self.is_dirty() {
+                        self.pending = Some(Pending::New);
+                    } else {
+                        self.new_session(now);
+                    }
+                }
                 Request::SaveSession => {
                     self.save_session(false, now);
                 }
@@ -463,26 +474,37 @@ impl LeonWaveApp {
         }
     }
 
+    /// Reemplaza la sesión actual: contexto, historial y cachés vuelven a empezar.
+    fn replace_session(&mut self, project: Project, path: Option<PathBuf>) {
+        self.ctx.playing = false;
+        self.ctx.recording = false;
+        self.ctx.active_file = project.files.first().map(|f| f.id).unwrap_or(0);
+        self.ctx.selection = (0.0, 0.0);
+        self.ctx.playhead = 0.0;
+        self.ctx.selected_track = project.tracks.first().map(|t| t.id);
+        self.ctx.selected_clip = None;
+        self.project = project;
+        self.history = History::default();
+        self.caches = Caches::default();
+        self.mix_dirty = true;
+        self.edits = 0;
+        self.saved_edits = 0;
+        self.session_path = path;
+    }
+
+    fn new_session(&mut self, now: f64) {
+        self.replace_session(Project::empty(), None);
+        self.log.push(LogKind::Info, "Sesión nueva");
+        self.toast("Sesión nueva", now);
+    }
+
     fn open_session(&mut self, path: PathBuf, now: f64) {
         match crate::core::session::load(&path) {
             Ok(mut project) => {
                 project.session_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&project.session_name).to_string();
-                self.ctx.playing = false;
-                self.ctx.recording = false;
-                self.ctx.active_file = project.files.first().map(|f| f.id).unwrap_or(0);
-                self.ctx.selection = (0.0, 0.0);
-                self.ctx.playhead = 0.0;
-                self.ctx.selected_track = project.tracks.first().map(|t| t.id);
-                self.ctx.selected_clip = None;
-                self.project = project;
-                self.history = History::default();
-                self.caches = Caches::default();
-                self.mix_dirty = true;
-                self.edits = 0;
-                self.saved_edits = 0;
                 self.log.push(LogKind::Info, format!("Sesión abierta: {}", path.display()));
-                self.toast(format!("Sesión abierta: {}", self.project.session_name), now);
-                self.session_path = Some(path);
+                self.toast(format!("Sesión abierta: {}", project.session_name), now);
+                self.replace_session(project, Some(path));
             }
             Err(e) => {
                 self.log.push(LogKind::Error, format!("No se pudo abrir la sesión: {e}"));
@@ -531,6 +553,7 @@ impl LeonWaveApp {
                 self.saved_edits = self.edits;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Pending::New => self.new_session(now),
             Pending::Open(p) => self.open_session(p, now),
         }
     }
@@ -699,6 +722,9 @@ impl LeonWaveApp {
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::S))) {
             self.requests.push(Request::SaveSession);
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::N))) {
+            self.requests.push(Request::NewSession);
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::O))) {
             self.requests.push(Request::OpenSession);
         }
@@ -771,6 +797,10 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
+                if ui.add(egui::Button::new("Nueva sesión").shortcut_text("Ctrl+N")).clicked() {
+                    self.requests.push(Request::NewSession);
+                    ui.close_menu();
+                }
                 if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
                     self.requests.push(Request::OpenSession);
                     ui.close_menu();
@@ -891,7 +921,7 @@ impl LeonWaveApp {
             });
             ui.menu_button(RichText::new("Ayuda").size(11.5).color(theme::GRAY300), |ui| {
                 ui.label(RichText::new("ATAJOS").size(9.5).color(theme::GRAY300));
-                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+S / Ctrl+Shift+S / Ctrl+O", "Guardar / Guardar como / Abrir sesión"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
+                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S", "Nueva / Abrir / Guardar / Guardar como sesión"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
                     ui.label(format!("{k}  —  {v}"));
                 }
                 for b in self.registry.keymap.iter() {

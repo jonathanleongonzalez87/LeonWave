@@ -191,6 +191,26 @@ impl Project {
         self.tracks.iter().any(|t| t.solo)
     }
 
+    /// Sesión en blanco: sin archivos ni pistas, a 120 BPM.
+    pub fn empty() -> Project {
+        Project {
+            session_name: "Sin_título.lwx".into(),
+            files: vec![],
+            tracks: vec![],
+            master_vol: 0.8,
+            out_gain_db: 0.0,
+            fx_slots: vec![
+                FxSlot { name: "EQ Paramétrico 5-Bandas".into(), detail: "Realce Vocal +2.5 dB @ 3.2 kHz".into(), enabled: false },
+                FxSlot { name: "Compresor Dinámico Studio".into(), detail: "Ratio 4:1 · Umbral -16 dB".into(), enabled: false },
+                FxSlot { name: "Reducción de Ruido Adaptativa".into(), detail: "Atenuación -18 dB · FFT 2048".into(), enabled: false },
+            ],
+            tempo: 120.0,
+            bars: 16,
+            ext: BTreeMap::new(),
+            next_id: 100,
+        }
+    }
+
     /// Proyecto de demostración con los medios y la sesión del diseño de LeonWave.
     pub fn demo() -> Project {
         let sr = SESSION_RATE;
