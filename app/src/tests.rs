@@ -151,3 +151,135 @@ fn wav_roundtrip_24bit() {
     assert_eq!(w.sample_rate, 48000);
     assert!((w.l[1] - 0.5).abs() < 1e-5);
 }
+
+// ---------------------------------------------------------------------------
+// Sesiones .lwx
+// ---------------------------------------------------------------------------
+
+fn tmp_path(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("leonwave-test-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d.join(name)
+}
+
+fn small_project() -> Project {
+    let mut p = Project::demo();
+    // Audio corto para que las pruebas sean rápidas.
+    p.files.truncate(2);
+    for f in p.files.iter_mut() {
+        let (l, r) = (f.l[..4800].to_vec(), f.r[..4800].to_vec());
+        *f = crate::core::project::AudioFile::new(f.id, &f.name.clone(), f.color, f.sample_rate, l, Some(r));
+    }
+    let keep: Vec<u32> = p.files.iter().map(|f| f.id).collect();
+    for t in p.tracks.iter_mut() {
+        t.clips.retain(|c| keep.contains(&c.file));
+    }
+    p.ext.insert("addon.demo".into(), json!({"valor": 7}));
+    p
+}
+
+#[test]
+fn sesion_ida_y_vuelta_conserva_todo() {
+    let mut p = small_project();
+    p.tempo = 120.0;
+    p.tracks[0].pan = -35.0;
+    p.files[0].markers.push(crate::core::project::Marker { name: "M".into(), time: 0.5 });
+    let path = tmp_path("ida_vuelta.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.tempo, 120.0);
+    assert_eq!(q.bars, p.bars);
+    assert_eq!(q.tracks.len(), p.tracks.len());
+    assert_eq!(q.tracks[0].pan, -35.0);
+    assert_eq!(q.tracks[0].clips.len(), p.tracks[0].clips.len());
+    assert_eq!(q.files.len(), p.files.len());
+    assert_eq!(*q.files[0].l, *p.files[0].l);
+    assert_eq!(*q.files[1].r, *p.files[1].r);
+    assert_eq!(q.files[0].markers[0].name, "M");
+    assert_eq!(q.ext["addon.demo"]["valor"], 7);
+    assert!(q.next_id >= p.next_id);
+    // Al guardar de nuevo no queda archivo temporal.
+    crate::core::session::save(&path, &q).unwrap();
+    assert!(!path.with_extension("lwx.tmp").exists());
+}
+
+#[test]
+fn sesion_mono_se_guarda_una_vez() {
+    let p = Project::demo();
+    let mono = p.files.iter().find(|f| !f.stereo).unwrap().id;
+    let path = tmp_path("mono.lwx");
+    let mut small = small_project();
+    small.files.push(crate::core::project::AudioFile::new(mono, "mono", [1, 2, 3], 48_000, vec![0.25; 100], None));
+    crate::core::session::save(&path, &small).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    let m = q.files.last().unwrap();
+    assert!(!m.stereo);
+    assert_eq!(m.len(), 100);
+    assert!(std::sync::Arc::ptr_eq(&m.l, &m.r));
+}
+
+#[test]
+fn sesion_rechaza_archivos_malos() {
+    let p = small_project();
+    let path = tmp_path("malo.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    // No es una sesión.
+    assert!(crate::core::session::parse(b"hola").is_err());
+    assert!(crate::core::session::parse(b"XXXX\0\0\0\0").is_err());
+    // Truncado: falta audio.
+    assert!(crate::core::session::parse(&good[..good.len() - 10]).is_err());
+    // Sobran bytes.
+    let mut extra = good.clone();
+    extra.extend_from_slice(&[0, 0, 0, 0]);
+    assert!(crate::core::session::parse(&extra).is_err());
+    // Cabecera que dice ser enorme.
+    let mut big = good.clone();
+    big[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(crate::core::session::parse(&big).is_err());
+    // Cabecera que no es JSON.
+    let mut junk = b"LWX1".to_vec();
+    junk.extend_from_slice(&3u32.to_le_bytes());
+    junk.extend_from_slice(b"{{{");
+    assert!(crate::core::session::parse(&junk).is_err());
+}
+
+#[test]
+fn sesion_valida_los_valores_de_la_cabecera() {
+    let p = small_project();
+    let path = tmp_path("valores.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let hlen = u32::from_le_bytes([good[4], good[5], good[6], good[7]]) as usize;
+    let header = String::from_utf8(good[8..8 + hlen].to_vec()).unwrap();
+    let rebuild = |h: &str| {
+        let mut v = b"LWX1".to_vec();
+        v.extend_from_slice(&(h.len() as u32).to_le_bytes());
+        v.extend_from_slice(h.as_bytes());
+        v.extend_from_slice(&good[8 + hlen..]);
+        v
+    };
+    // Tempo fuera de rango.
+    assert!(crate::core::session::parse(&rebuild(&header.replace("\"tempo\":92.0", "\"tempo\":0.0"))).is_err());
+    // Frecuencia de muestreo imposible.
+    assert!(crate::core::session::parse(&rebuild(&header.replace("\"sample_rate\":48000", "\"sample_rate\":5"))).is_err());
+    // Más audio del que hay.
+    assert!(crate::core::session::parse(&rebuild(&header.replace("\"frames\":4800", "\"frames\":18446744073709551615"))).is_err());
+    // Clip que apunta a un archivo inexistente.
+    assert!(crate::core::session::parse(&rebuild(&header.replace("\"file\":1,", "\"file\":999,"))).is_err());
+    // Con la cabecera sin tocar todo sigue funcionando.
+    assert!(crate::core::session::parse(&rebuild(&header)).is_ok());
+}
+
+#[test]
+fn sesion_muestras_no_finitas_se_vuelven_silencio() {
+    let p = small_project();
+    let path = tmp_path("nan.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let mut b = std::fs::read(&path).unwrap();
+    let hlen = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+    let at = 8 + hlen;
+    b[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let q = crate::core::session::parse(&b).unwrap();
+    assert_eq!(q.files[0].l[0], 0.0);
+}

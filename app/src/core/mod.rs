@@ -8,5 +8,6 @@ pub mod meters;
 pub mod modules;
 pub mod project;
 pub mod registry;
+pub mod session;
 pub mod synth;
 pub mod wav;

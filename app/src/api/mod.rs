@@ -321,6 +321,9 @@ pub enum Request {
     OpenWorkspaceMode(crate::core::context::EditMode),
     Import,
     Export,
+    OpenSession,
+    SaveSession,
+    SaveSessionAs,
     ClearLog,
 }
 

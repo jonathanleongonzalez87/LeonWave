@@ -58,6 +58,19 @@ pub struct LeonWaveApp {
     rename: Option<(usize, String)>,
     logo: egui::TextureHandle,
     splash: Option<Splash>,
+    /// Archivo .lwx de la sesión actual (None = sesión sin guardar todavía).
+    session_path: Option<PathBuf>,
+    /// Cambios hechos / cambios al momento de guardar: distintos = hay cambios sin guardar.
+    edits: u64,
+    saved_edits: u64,
+    pending: Option<Pending>,
+    title: String,
+}
+
+/// Acción que espera la respuesta del aviso "cambios sin guardar".
+enum Pending {
+    Close,
+    Open(PathBuf),
 }
 
 /// Pantalla de inicio: imagen de marca, sin bordes, antes de pasar a la ventana normal.
@@ -122,6 +135,11 @@ impl LeonWaveApp {
             rename: None,
             logo,
             splash,
+            session_path: None,
+            edits: 0,
+            saved_edits: 0,
+            pending: None,
+            title: String::new(),
         };
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
         app
@@ -178,6 +196,7 @@ impl LeonWaveApp {
                 if op.undoable {
                     let coalesced = inv.coalesce.is_some() && self.history.undo.last().and_then(|e| e.coalesce.clone()) == inv.coalesce;
                     self.history.push(op.label.clone(), before, inv.coalesce.clone());
+                    self.edits += 1;
                     self.mix_dirty = true;
                     if !coalesced {
                         self.log.push(LogKind::Op, format!("{} -> {}", op.id, if msg.is_empty() { &op.label } else { &msg }));
@@ -231,6 +250,7 @@ impl LeonWaveApp {
     fn undo(&mut self, now: f64) {
         match self.history.undo(&mut self.project) {
             Some(l) => {
+                self.edits += 1;
                 self.mix_dirty = true;
                 self.log.push(LogKind::Op, format!("Deshacer: {l}"));
                 self.toast(format!("Deshacer: {l}"), now);
@@ -244,6 +264,7 @@ impl LeonWaveApp {
     fn redo(&mut self, now: f64) {
         match self.history.redo(&mut self.project) {
             Some(l) => {
+                self.edits += 1;
                 self.mix_dirty = true;
                 self.log.push(LogKind::Op, format!("Rehacer: {l}"));
                 self.toast(format!("Rehacer: {l}"), now);
@@ -379,11 +400,138 @@ impl LeonWaveApp {
                     }
                 }
                 Request::Export => self.export(now),
+                Request::SaveSession => {
+                    self.save_session(false, now);
+                }
+                Request::SaveSessionAs => {
+                    self.save_session(true, now);
+                }
+                Request::OpenSession => {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Sesión de LeonWave", &["lwx"]).pick_file() {
+                        if self.is_dirty() {
+                            self.pending = Some(Pending::Open(path));
+                        } else {
+                            self.open_session(path, now);
+                        }
+                    }
+                }
                 Request::ClearLog => self.log.entries.clear(),
             }
         }
         if !self.requests.is_empty() {
             ctx.request_repaint();
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.edits != self.saved_edits
+    }
+
+    /// Guarda la sesión; con `as_new` (o si aún no tiene archivo) pregunta dónde. Devuelve true si quedó guardada.
+    fn save_session(&mut self, as_new: bool, now: f64) -> bool {
+        let path = match (&self.session_path, as_new) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let name = if self.project.session_name.ends_with(".lwx") { self.project.session_name.clone() } else { format!("{}.lwx", self.project.session_name) };
+                let Some(mut p) = rfd::FileDialog::new().add_filter("Sesión de LeonWave", &["lwx"]).set_file_name(&name).save_file() else { return false };
+                if p.extension().map(|e| !e.eq_ignore_ascii_case("lwx")).unwrap_or(true) {
+                    p.set_extension("lwx");
+                }
+                p
+            }
+        };
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sesion.lwx").to_string();
+        let old = std::mem::replace(&mut self.project.session_name, file_name.clone());
+        match crate::core::session::save(&path, &self.project) {
+            Ok(()) => {
+                // El nombre sigue al archivo también en los pasos de deshacer, para que no vuelva atrás.
+                for e in self.history.undo.iter_mut().chain(self.history.redo.iter_mut()) {
+                    e.before.session_name = file_name.clone();
+                }
+                self.saved_edits = self.edits;
+                self.log.push(LogKind::Info, format!("Sesión guardada: {}", path.display()));
+                self.toast(format!("Sesión guardada: {file_name}"), now);
+                self.session_path = Some(path);
+                true
+            }
+            Err(e) => {
+                self.project.session_name = old;
+                self.log.push(LogKind::Error, format!("No se pudo guardar la sesión: {e}"));
+                self.toast(format!("No se pudo guardar: {e}"), now);
+                false
+            }
+        }
+    }
+
+    fn open_session(&mut self, path: PathBuf, now: f64) {
+        match crate::core::session::load(&path) {
+            Ok(mut project) => {
+                project.session_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&project.session_name).to_string();
+                self.ctx.playing = false;
+                self.ctx.recording = false;
+                self.ctx.active_file = project.files.first().map(|f| f.id).unwrap_or(0);
+                self.ctx.selection = (0.0, 0.0);
+                self.ctx.playhead = 0.0;
+                self.ctx.selected_track = project.tracks.first().map(|t| t.id);
+                self.ctx.selected_clip = None;
+                self.project = project;
+                self.history = History::default();
+                self.caches = Caches::default();
+                self.mix_dirty = true;
+                self.edits = 0;
+                self.saved_edits = 0;
+                self.log.push(LogKind::Info, format!("Sesión abierta: {}", path.display()));
+                self.toast(format!("Sesión abierta: {}", self.project.session_name), now);
+                self.session_path = Some(path);
+            }
+            Err(e) => {
+                self.log.push(LogKind::Error, format!("No se pudo abrir la sesión: {e}"));
+                self.toast(format!("No se pudo abrir: {e}"), now);
+            }
+        }
+    }
+
+    /// Aviso de cambios sin guardar (al cerrar o al abrir otra sesión).
+    fn pending_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        if self.pending.is_none() {
+            return;
+        }
+        #[derive(PartialEq)]
+        enum Ans {
+            None,
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut ans = Ans::None;
+        egui::Window::new("Cambios sin guardar").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(format!("«{}» tiene cambios sin guardar.", self.project.session_name));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Guardar").clicked() {
+                    ans = Ans::Save;
+                }
+                if ui.button("No guardar").clicked() {
+                    ans = Ans::Discard;
+                }
+                if ui.button("Cancelar").clicked() {
+                    ans = Ans::Cancel;
+                }
+            });
+        });
+        if ans == Ans::None {
+            return;
+        }
+        let Some(action) = self.pending.take() else { return };
+        if ans == Ans::Cancel || (ans == Ans::Save && !self.save_session(false, now)) {
+            return;
+        }
+        match action {
+            Pending::Close => {
+                self.saved_edits = self.edits;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Pending::Open(p) => self.open_session(p, now),
         }
     }
 
@@ -545,6 +693,15 @@ impl LeonWaveApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::S))) {
+            self.requests.push(Request::SaveSessionAs);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::S))) {
+            self.requests.push(Request::SaveSession);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::O))) {
+            self.requests.push(Request::OpenSession);
+        }
         let z = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::Z)));
         let y = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Y)));
         if z || y {
@@ -614,6 +771,19 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
+                if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
+                    self.requests.push(Request::OpenSession);
+                    ui.close_menu();
+                }
+                if ui.add(egui::Button::new("Guardar sesión").shortcut_text("Ctrl+S")).clicked() {
+                    self.requests.push(Request::SaveSession);
+                    ui.close_menu();
+                }
+                if ui.add(egui::Button::new("Guardar sesión como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    self.requests.push(Request::SaveSessionAs);
+                    ui.close_menu();
+                }
+                ui.separator();
                 if ui.button("Importar audio (WAV)...").clicked() {
                     self.requests.push(Request::Import);
                     ui.close_menu();
@@ -721,7 +891,7 @@ impl LeonWaveApp {
             });
             ui.menu_button(RichText::new("Ayuda").size(11.5).color(theme::GRAY300), |ui| {
                 ui.label(RichText::new("ATAJOS").size(9.5).color(theme::GRAY300));
-                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
+                for (k, v) in [("Ctrl+Z / Ctrl+Shift+Z", "Deshacer / Rehacer"), ("Ctrl+S / Ctrl+Shift+S / Ctrl+O", "Guardar / Guardar como / Abrir sesión"), ("Ctrl+Espacio", "Maximizar el área bajo el mouse"), ("Ctrl+1…6", "Cambiar de sala"), ("Ctrl+rueda", "Zoom en onda y multipista"), ("Esc", "Cancelar intercambio de áreas")] {
                     ui.label(format!("{k}  —  {v}"));
                 }
                 for b in self.registry.keymap.iter() {
@@ -1126,6 +1296,16 @@ impl eframe::App for LeonWaveApp {
             ctx.request_repaint();
         }
 
+        if ctx.input(|i| i.viewport().close_requested()) && self.is_dirty() && self.pending.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending = Some(Pending::Close);
+        }
+        self.pending_dialog(ctx, now);
+        let title = format!("{}{} — LeonWave", self.project.session_name, if self.is_dirty() { " •" } else { "" });
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.draw_splash(ctx);
         self.screenshot_step(ctx);
     }

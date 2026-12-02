@@ -1,0 +1,327 @@
+//! Sesiones `.lwx`: un solo archivo con el proyecto completo (pistas, clips, mezcla, marcadores,
+//! datos de addons) y el audio dentro. Los WAV originales del usuario nunca se tocan.
+//!
+//! Formato: `LWX1` · u32 LE = tamaño de la cabecera · cabecera JSON · audio en f32 LE
+//! (por cada archivo, en el orden de la cabecera: canal L y, si es estéreo, canal R).
+//! Al abrir, todo valor que venga del archivo se valida: es un dato externo, no confiable.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Track};
+
+const MAGIC: &[u8; 4] = b"LWX1";
+const VERSION: u32 = 1;
+/// Límites al abrir (un archivo corrupto o malicioso no puede pedir memoria sin tope).
+const MAX_HEADER: usize = 8 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FILES: usize = 4096;
+const MAX_TRACKS: usize = 1024;
+const MAX_CLIPS: usize = 100_000;
+const MAX_NAME: usize = 256;
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    version: u32,
+    session_name: String,
+    tempo: f32,
+    bars: u32,
+    master_vol: f32,
+    out_gain_db: f32,
+    next_id: u32,
+    fx_slots: Vec<FxDto>,
+    files: Vec<FileDto>,
+    tracks: Vec<TrackDto>,
+    ext: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FxDto {
+    name: String,
+    detail: String,
+    enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileDto {
+    id: u32,
+    name: String,
+    color: [u8; 3],
+    sample_rate: u32,
+    stereo: bool,
+    frames: u64,
+    dirty: bool,
+    markers: Vec<MarkerDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MarkerDto {
+    name: String,
+    time: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TrackDto {
+    id: u32,
+    name: String,
+    color: [u8; 3],
+    mute: bool,
+    solo: bool,
+    arm: bool,
+    fx: bool,
+    phase: bool,
+    pan: f32,
+    vol: f32,
+    clips: Vec<ClipDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClipDto {
+    id: u32,
+    title: String,
+    file: u32,
+    start: f64,
+    offset: f64,
+    len: f64,
+    gain: f32,
+    fade_in: f64,
+    fade_out: f64,
+}
+
+/// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
+/// si algo falla a medias, la sesión anterior queda intacta.
+pub fn save(path: &Path, p: &Project) -> Result<(), String> {
+    let header = Header {
+        version: VERSION,
+        session_name: p.session_name.clone(),
+        tempo: p.tempo,
+        bars: p.bars,
+        master_vol: p.master_vol,
+        out_gain_db: p.out_gain_db,
+        next_id: p.next_id,
+        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail.clone(), enabled: f.enabled }).collect(),
+        files: p
+            .files
+            .iter()
+            .map(|f| FileDto {
+                id: f.id,
+                name: f.name.clone(),
+                color: f.color,
+                sample_rate: f.sample_rate,
+                stereo: f.stereo,
+                frames: f.len() as u64,
+                dirty: f.dirty,
+                markers: f.markers.iter().map(|m| MarkerDto { name: m.name.clone(), time: m.time }).collect(),
+            })
+            .collect(),
+        tracks: p
+            .tracks
+            .iter()
+            .map(|t| TrackDto {
+                id: t.id,
+                name: t.name.clone(),
+                color: t.color,
+                mute: t.mute,
+                solo: t.solo,
+                arm: t.arm,
+                fx: t.fx,
+                phase: t.phase,
+                pan: t.pan,
+                vol: t.vol,
+                clips: t
+                    .clips
+                    .iter()
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out })
+                    .collect(),
+            })
+            .collect(),
+        ext: p.ext.clone(),
+    };
+    let json = serde_json::to_vec(&header).map_err(|e| format!("no se pudo preparar la sesión: {e}"))?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let res = (|| -> std::io::Result<()> {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        w.write_all(MAGIC)?;
+        w.write_all(&(json.len() as u32).to_le_bytes())?;
+        w.write_all(&json)?;
+        for f in &p.files {
+            write_samples(&mut w, &f.l)?;
+            if f.stereo {
+                write_samples(&mut w, &f.r)?;
+            }
+        }
+        w.flush()?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("no se pudo guardar: {e}"));
+    }
+    Ok(())
+}
+
+fn write_samples(w: &mut impl Write, data: &[f32]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    for chunk in data.chunks(16 * 1024) {
+        buf.clear();
+        for v in chunk {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&buf)?;
+    }
+    Ok(())
+}
+
+fn text(s: &str, what: &str) -> Result<String, String> {
+    if s.chars().count() > MAX_NAME {
+        return Err(format!("{what} demasiado largo"));
+    }
+    Ok(s.to_string())
+}
+
+fn fin(v: f64, what: &str) -> Result<f64, String> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("{what} no es un número válido"))
+    }
+}
+
+/// Abre una sesión. Cualquier problema devuelve un mensaje claro y no toca nada.
+pub fn load(path: &Path) -> Result<Project, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("no se pudo abrir: {e}"))?;
+    if !meta.is_file() {
+        return Err("no es un archivo".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("el archivo es demasiado grande para una sesión".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer: {e}"))?;
+    parse(&bytes)
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Project, String> {
+    if bytes.len() < 8 || &bytes[..4] != MAGIC {
+        return Err("no es una sesión de LeonWave (.lwx)".into());
+    }
+    let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if hlen > MAX_HEADER || hlen > bytes.len() - 8 {
+        return Err("sesión dañada: cabecera inválida".into());
+    }
+    let h: Header = serde_json::from_slice(&bytes[8..8 + hlen]).map_err(|e| format!("sesión dañada: {e}"))?;
+    if h.version != VERSION {
+        return Err(format!("versión de sesión {} no compatible con esta versión de LeonWave", h.version));
+    }
+    if h.files.len() > MAX_FILES || h.tracks.len() > MAX_TRACKS || h.tracks.iter().map(|t| t.clips.len()).sum::<usize>() > MAX_CLIPS {
+        return Err("sesión dañada: demasiados elementos".into());
+    }
+    if !(20.0..=400.0).contains(&h.tempo) || !(1..=1024).contains(&h.bars) {
+        return Err("sesión dañada: tempo o compases fuera de rango".into());
+    }
+    for (v, w) in [(h.master_vol, "volumen master"), (h.out_gain_db, "ganancia de salida")] {
+        fin(v as f64, w)?;
+    }
+
+    // El audio debe ocupar exactamente lo que dice la cabecera: ni más ni menos.
+    let audio = &bytes[8 + hlen..];
+    let mut need: u64 = 0;
+    for f in &h.files {
+        if !(8_000..=384_000).contains(&f.sample_rate) {
+            return Err("sesión dañada: frecuencia de muestreo inválida".into());
+        }
+        let ch = if f.stereo { 2 } else { 1 };
+        need = f.frames.checked_mul(ch * 4).and_then(|n| need.checked_add(n)).ok_or("sesión dañada: tamaño de audio inválido")?;
+    }
+    if need != audio.len() as u64 {
+        return Err("sesión dañada: el audio está incompleto o sobra".into());
+    }
+
+    let mut files: Vec<AudioFile> = vec![];
+    let mut ids = HashSet::new();
+    let mut pos = 0usize;
+    for f in &h.files {
+        if !ids.insert(f.id) {
+            return Err("sesión dañada: archivos con el mismo id".into());
+        }
+        let n = f.frames as usize;
+        let l = read_samples(&audio[pos..pos + n * 4]);
+        pos += n * 4;
+        let r = if f.stereo {
+            let r = read_samples(&audio[pos..pos + n * 4]);
+            pos += n * 4;
+            Some(r)
+        } else {
+            None
+        };
+        let mut af = AudioFile::new(f.id, &text(&f.name, "nombre de archivo")?, f.color, f.sample_rate, l, r);
+        af.dirty = f.dirty;
+        for m in &f.markers {
+            af.markers.push(Marker { name: text(&m.name, "nombre de marcador")?, time: fin(m.time, "tiempo de marcador")?.max(0.0) });
+        }
+        files.push(af);
+    }
+
+    let mut tracks = vec![];
+    let mut tids = HashSet::new();
+    let mut max_id = files.iter().map(|f| f.id).max().unwrap_or(0);
+    for t in &h.tracks {
+        if !tids.insert(t.id) {
+            return Err("sesión dañada: pistas con el mismo id".into());
+        }
+        max_id = max_id.max(t.id);
+        let mut clips = vec![];
+        let mut cids = HashSet::new();
+        for c in &t.clips {
+            if !cids.insert(c.id) {
+                return Err("sesión dañada: clips con el mismo id".into());
+            }
+            if !ids.contains(&c.file) {
+                return Err(format!("sesión dañada: el clip «{}» usa un archivo que no existe", c.title));
+            }
+            max_id = max_id.max(c.id);
+            let (start, offset, len, fi, fo) = (fin(c.start, "inicio de clip")?, fin(c.offset, "desfase de clip")?, fin(c.len, "duración de clip")?, fin(c.fade_in, "fundido")?, fin(c.fade_out, "fundido")?);
+            if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
+                return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
+            }
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain, fade_in: fi, fade_out: fo });
+        }
+        if !t.pan.is_finite() || !t.vol.is_finite() {
+            return Err("sesión dañada: pista con valores inválidos".into());
+        }
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips });
+    }
+
+    Ok(Project {
+        session_name: text(&h.session_name, "nombre de sesión")?,
+        files,
+        tracks,
+        master_vol: h.master_vol.clamp(0.0, 1.0),
+        out_gain_db: h.out_gain_db,
+        fx_slots: h.fx_slots.iter().map(|f| Ok(FxSlot { name: text(&f.name, "efecto")?, detail: text(&f.detail, "efecto")?, enabled: f.enabled })).collect::<Result<_, String>>()?,
+        tempo: h.tempo,
+        bars: h.bars,
+        ext: h.ext,
+        next_id: h.next_id.max(max_id),
+    })
+}
+
+/// Muestras f32 LE; un valor no finito (archivo corrupto) se vuelve silencio.
+fn read_samples(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|c| {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
