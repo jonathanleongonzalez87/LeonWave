@@ -42,6 +42,43 @@ fn normalize_hits_target_and_undo_restores() {
 }
 
 #[test]
+fn video_abrir_guardar_y_quitar() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    // Rutas inválidas: no existe, no es video, UNC.
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": "no_existe.mp4"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": r"\servidor\share.mp4"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.close", json!({})).is_err());
+    // Con ffmpeg real (se salta si no está): abrir, desfase, guardar y reabrir la sesión.
+    if let Ok(tools) = crate::core::video::find_tools() {
+        let d = std::env::temp_dir().join("lw_video_ops");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("v.mp4");
+        let ok = std::process::Command::new(&tools.ffmpeg).args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=2", "-pix_fmt", "yuv420p"]).arg(&f).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok);
+        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        call(&reg, &mut p, &mut c, "core.video.set_offset", json!({"seconds": 1.5})).unwrap();
+        assert!(call(&reg, &mut p, &mut c, "core.video.set_offset", json!({"seconds": 1e12})).is_err());
+        let path = tmp_path("video.lwx");
+        crate::core::session::save(&path, &p).unwrap();
+        let q = crate::core::session::load(&path).unwrap();
+        let (vp, off) = crate::core::modules::video::current(&q.ext).unwrap();
+        assert!(vp.ends_with("v.mp4") && (off - 1.5).abs() < 1e-9);
+        call(&reg, &mut p, &mut c, "core.video.close", json!({})).unwrap();
+        assert!(crate::core::modules::video::current(&p.ext).is_none());
+    }
+    // Avance por cuadro: alinea al cuadro y no baja de cero.
+    c.playhead = 1.0;
+    call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": 1, "fps": 25.0})).unwrap();
+    assert!((c.playhead - 1.04).abs() < 1e-9);
+    call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": -100, "fps": 25.0})).unwrap();
+    assert_eq!(c.playhead, 0.0);
+    assert!(call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": 1, "fps": 0.0})).is_err());
+}
+
+#[test]
 fn amplify_3db_matches_original_preset() {
     // Amplify.xfm: "3dB Boost" = 141.254 %
     assert!((dsp::db_to_lin(3.0) * 100.0 - 141.254).abs() < 0.01);

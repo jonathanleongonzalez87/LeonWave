@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
     let mut workspace: Option<usize> = None;
     let mut hold_splash = false;
     let mut empty = false;
+    let mut video: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--screenshot" {
@@ -33,6 +34,10 @@ fn main() -> eframe::Result<()> {
         } else if args[i] == "--splash" {
             // Con --screenshot: muestra y captura la pantalla de inicio en vez de la app.
             hold_splash = true;
+        } else if args[i] == "--video" {
+            // Abre un video de referencia al arrancar.
+            video = args.get(i + 1).map(PathBuf::from);
+            i += 1;
         } else if args[i] == "--workspace" {
             // Abre directamente en la sala N (1 = Edición de Onda, 2 = Multipista...).
             workspace = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()).map(|n| n.saturating_sub(1));
@@ -50,5 +55,5 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace, splash, hold_splash, empty)))))
+    eframe::run_native("LeonWave", options, Box::new(move |cc| Ok(Box::new(app::LeonWaveApp::new(cc, screenshot, workspace, splash, hold_splash, empty, video)))))
 }

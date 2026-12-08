@@ -93,7 +93,7 @@ struct Splash {
 
 
 impl LeonWaveApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool, video: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         let logo = theme::load_png(&cc.egui_ctx, "isotipo", theme::ISOTIPO_PNG);
         let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), hold: hold_splash });
@@ -160,6 +160,9 @@ impl LeonWaveApp {
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
         if empty {
             app.replace_session(Project::empty(), None);
+        }
+        if let Some(p) = video {
+            app.run(Invocation { op: "core.video.open".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, 0.0);
         }
         app
     }
@@ -503,6 +506,9 @@ impl LeonWaveApp {
         }
         for f in files.into_iter().take(32) {
             match f.path {
+                Some(p) if crate::core::video::is_video(&p) && !crate::core::audio_io::is_openable(&p) => {
+                    self.run(Invocation { op: "core.video.open".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
+                }
                 Some(p) if crate::core::audio_io::is_openable(&p) => {
                     self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
                 }

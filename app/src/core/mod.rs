@@ -11,4 +11,5 @@ pub mod project;
 pub mod registry;
 pub mod session;
 pub mod synth;
+pub mod video;
 pub mod wav;

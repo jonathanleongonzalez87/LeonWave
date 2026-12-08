@@ -4,6 +4,7 @@
 
 pub mod multitrack;
 pub mod transport;
+pub mod video;
 pub mod wave;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ pub fn core_modules() -> Vec<(String, Arc<dyn Addon>)> {
         ("transport".into(), Arc::new(transport::TransportModule) as Arc<dyn Addon>),
         ("wave".into(), Arc::new(wave::WaveModule)),
         ("mt".into(), Arc::new(multitrack::MultitrackModule)),
+        ("video".into(), Arc::new(video::VideoModule)),
         ("editors".into(), Arc::new(crate::editors::CoreEditors)),
     ]
 }
