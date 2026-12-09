@@ -107,7 +107,14 @@ impl LeonWaveApp {
         let (workspaces, active_ws) = match persist.then(workspaces::load).flatten() {
             Some(s) => {
                 let a = s.active.min(s.list.len() - 1);
-                (s.list, a)
+                let mut list = s.list;
+                // Salas predefinidas nuevas (p. ej. «Video») que la lista guardada todavía no tiene.
+                for p in workspaces::presets() {
+                    if !list.iter().any(|w| w.builtin && w.name == p.name) {
+                        list.push(p);
+                    }
+                }
+                (list, a)
             }
             None => (workspaces::presets(), 0),
         };
