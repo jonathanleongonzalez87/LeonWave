@@ -62,6 +62,114 @@ fn thumbs_for(ui: &egui::Ui, c: &VideoClip) -> Thumbs {
     st
 }
 
+
+/// Estado del arrastre de un nodo de envolvente: (índice, llave para agrupar el deshacer).
+#[derive(Clone)]
+struct EnvDrag {
+    index: usize,
+    key: String,
+}
+
+/// Rango de valores de una envolvente según su objetivo y tipo.
+fn env_range(target: &str, kind: crate::core::context::EnvKind) -> (f32, f32) {
+    use crate::core::context::EnvKind;
+    match (target, kind) {
+        ("clip", EnvKind::Vol) => (0.0, 2.0),
+        (_, EnvKind::Vol) => (0.0, 1.0),
+        (_, EnvKind::Pan) => (-100.0, 100.0),
+    }
+}
+
+/// Dibuja una envolvente con nodos sobre `area` y la edita: clic añade, arrastrar mueve, doble clic o clic derecho quita.
+/// `xt` pasa tiempo del objeto a x; `tx` x a tiempo del objeto; `rest` es el valor fijo cuando no hay nodos.
+#[allow(clippy::too_many_arguments)]
+fn env_layer(ui: &mut egui::Ui, cx: &mut EditorCx, pl: &egui::Painter, area: Rect, env: &crate::core::project::Env, target: &'static str, id: u32, kind: crate::core::context::EnvKind, tmax: f64, xt: &dyn Fn(f64) -> f32, tx: &dyn Fn(f32) -> f64, rest: f32) {
+    use crate::core::context::EnvKind;
+    let (lo, hi) = env_range(target, kind);
+    let col = if kind == EnvKind::Vol { theme::ORANGE } else { theme::SKY };
+    let y_of = |v: f32| area.max.y - ((v - lo) / (hi - lo)).clamp(0.0, 1.0) * area.height();
+    let v_of = |y: f32| lo + ((area.max.y - y) / area.height().max(1.0)).clamp(0.0, 1.0) * (hi - lo);
+    let pc = pl.with_clip_rect(area.intersect(pl.clip_rect()));
+    // Línea de referencia en el valor neutro.
+    let neutral = if kind == EnvKind::Vol { if target == "clip" { 1.0 } else { 0.8 } } else { 0.0 };
+    pc.line_segment([pos2(area.min.x, y_of(neutral)), pos2(area.max.x, y_of(neutral))], Stroke::new(1.0, theme::cream_a(0.12)));
+    let mut pts: Vec<Pos2> = vec![];
+    if env.is_empty() {
+        pts.push(pos2(area.min.x, y_of(rest)));
+        pts.push(pos2(area.max.x, y_of(rest)));
+    } else {
+        pts.push(pos2(area.min.x, y_of(env.nodes[0].1)));
+        pts.extend(env.nodes.iter().map(|n| pos2(xt(n.0), y_of(n.1))));
+        pts.push(pos2(area.max.x, y_of(env.nodes[env.nodes.len() - 1].1)));
+    }
+    pc.add(egui::Shape::line(pts, Stroke::new(if env.is_empty() { 1.0 } else { 1.8 }, if env.is_empty() { theme::with_a(col, 0.45) } else { col })));
+    let nodes: Vec<Pos2> = env.nodes.iter().map(|n| pos2(xt(n.0), y_of(n.1))).collect();
+    let near = |pp: Pos2| nodes.iter().position(|n| n.distance(pp) < 8.0);
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    for (i, n) in nodes.iter().enumerate() {
+        let hot = pointer.map(|pp| n.distance(pp) < 8.0).unwrap_or(false);
+        pc.circle_filled(*n, if hot { 5.5 } else { 4.0 }, col);
+        pc.circle_stroke(*n, if hot { 5.5 } else { 4.0 }, Stroke::new(1.0, theme::GRAPHITE900));
+        let _ = i;
+    }
+    let rid = ui.id().with(("env", target, id));
+    let resp = ui.interact(area, rid, Sense::click_and_drag());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    let drag_id = rid.with("drag");
+    let mut drag: Option<EnvDrag> = ui.ctx().data(|d| d.get_temp(drag_id));
+    let kind_s = if kind == EnvKind::Vol { "vol" } else { "pan" };
+    let args = |index: Option<usize>, pp: Pos2| {
+        let mut a = json!({"target": target, "id": id, "kind": kind_s, "t": tx(pp.x).clamp(0.0, tmax), "value": v_of(pp.y)});
+        if let Some(i) = index {
+            a["index"] = json!(i);
+        }
+        a
+    };
+    if resp.drag_started() {
+        if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+            let key = format!("env-{target}-{id}-{kind_s}-{:.3}", ui.input(|i| i.time));
+            let index = match near(o) {
+                Some(i) => i,
+                None => {
+                    // Arrastrar sobre la línea crea el nodo y lo sigue moviendo.
+                    let t = tx(o.x).clamp(0.0, tmax);
+                    cx.invoke_coalesced("core.env.set_node", args(None, o), key.clone());
+                    env.nodes.partition_point(|n| n.0 < t)
+                }
+            };
+            drag = Some(EnvDrag { index, key });
+        }
+    }
+    if let (Some(d), Some(pp)) = (&drag, ui.input(|i| i.pointer.interact_pos())) {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if resp.dragged() {
+                cx.invoke_coalesced("core.env.set_node", args(Some(d.index), pp), d.key.clone());
+            }
+        } else {
+            drag = None;
+        }
+    }
+    if resp.drag_stopped() {
+        drag = None;
+    }
+    ui.ctx().data_mut(|d| match &drag {
+        Some(v) => d.insert_temp(drag_id, v.clone()),
+        None => d.remove::<EnvDrag>(drag_id),
+    });
+    if let Some(pp) = resp.interact_pointer_pos() {
+        let remove = resp.double_clicked() || resp.secondary_clicked();
+        if remove {
+            if let Some(i) = near(pp) {
+                cx.invoke("core.env.remove_node", json!({"target": target, "id": id, "kind": kind_s, "index": i}));
+            }
+        } else if resp.clicked() && near(pp).is_none() {
+            cx.invoke("core.env.set_node", args(None, pp));
+        }
+    }
+}
+
 /// Ctrl+clic: añade o quita un clip de la selección múltiple (la selección principal pasa a ella).
 fn toggle_multi(cx: &mut EditorCx, project: &crate::core::project::Project, id: u32) {
     let mut set = project.expand_groups(&cx.ctx.selected_ids());
@@ -246,6 +354,11 @@ impl Editor for MultitrackEditor {
         }
         if theme::button(&mut hui, "+ Pista Video", false).on_hover_text("Añade otra pista de video (la más alta se ve encima)").clicked() {
             cx.invoke("core.video.add_lane", json!({}));
+        }
+        for (label, kind, tip) in [("Paneo clips", crate::core::context::EnvKind::Pan, "Muestra y edita la envolvente de paneo de los clips (nodos)"), ("Volumen clips", crate::core::context::EnvKind::Vol, "Muestra y edita la envolvente de volumen de los clips (nodos)")] {
+            if theme::button(&mut hui, label, cx.ctx.clip_env_view == Some(kind)).on_hover_text(tip).clicked() {
+                cx.ctx.clip_env_view = if cx.ctx.clip_env_view == Some(kind) { None } else { Some(kind) };
+            }
         }
         if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
             cx.invoke("core.mt.add_track", json!({}));
@@ -466,9 +579,9 @@ impl Editor for MultitrackEditor {
                     cx.invoke("core.mt.set_track", json!({"track": t.id, "field": field}));
                 }
             }
-            ph.text(pos2(hr.min.x + 12.0, hr.max.y - 22.0), Align2::LEFT_CENTER, fmt_db(fader_db(t.vol)), FontId::proportional(10.0), theme::GRAY300);
+            ph.text(pos2(hr.min.x + 12.0, hr.max.y - 22.0), Align2::LEFT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(10.0), theme::GRAY300);
             let sr = Rect::from_min_max(pos2(hr.min.x + 62.0, hr.max.y - 30.0), pos2(hr.max.x - 12.0, hr.max.y - 14.0));
-            let (sresp, val) = hslider(ui, &ph, sr, ui.id().with(("trk-vol", t.id)), t.vol);
+            let (sresp, val) = hslider(ui, &ph, sr, ui.id().with(("trk-vol", t.id)), t.vol_at(cx.ctx.playhead));
             if let Some(v) = val {
                 let key = gesture_key(ui, &sresp, &format!("vol-{}", t.id));
                 cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "vol", "value": v}), key);
@@ -486,6 +599,23 @@ impl Editor for MultitrackEditor {
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
                 let sel = sel_set.contains(&c.id);
                 draw_clip(&pl, cx, r, c, t, sel, audible);
+            }
+            // Envolventes: de la pista (V / P) o de los clips (botones de la cabecera).
+            let area_y = Rect::from_min_max(pos2(lr.min.x, lr.min.y + 6.0), pos2(lr.max.x, lr.max.y - 6.0));
+            if let Some(kind) = cx.ctx.track_env_view.get(&t.id).copied() {
+                let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&t.vol_env, t.vol) } else { (&t.pan_env, t.pan) };
+                env_layer(ui, cx, &pl, area_y.intersect(lanes), env, "track", t.id, kind, session, &|tt| tm.x(tt), &|x| tm.t(x), rest);
+            } else if let Some(kind) = cx.ctx.clip_env_view {
+                for c in &t.clips {
+                    let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
+                    if x1 < lanes.min.x || x0 > lanes.max.x {
+                        continue;
+                    }
+                    let body = Rect::from_min_max(pos2(x0, lr.min.y + 22.0), pos2(x1.max(x0 + 4.0), lr.max.y - 8.0));
+                    let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&c.vol_env, 1.0) } else { (&c.pan_env, 0.0) };
+                    let start = c.start;
+                    env_layer(ui, cx, &pl, body.intersect(lanes), env, "clip", c.id, kind, c.len, &|tt| tm.x(start + tt), &|x| tm.t(x) - start, rest);
+                }
             }
             // Interacción del carril
             let lresp = ui.interact(lr.intersect(lanes), ui.id().with(("lane", t.id)), Sense::click_and_drag());

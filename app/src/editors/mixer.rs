@@ -126,14 +126,14 @@ impl Editor for MixerEditor {
             ps.line_segment([pos2(r.max.x - 0.5, r.min.y), pos2(r.max.x - 0.5, r.max.y)], Stroke::new(1.0, theme::cream_a(0.1)));
             let inner = r.shrink(6.0);
             // Fila superior: perilla + lecturas
-            let (kresp, kval) = knob(ui, &ps, pos2(inner.min.x + 12.0, inner.min.y + 12.0), ui.id().with(("pan", t.id)), t.pan);
+            let (kresp, kval) = knob(ui, &ps, pos2(inner.min.x + 12.0, inner.min.y + 12.0), ui.id().with(("pan", t.id)), t.pan_at(cx.ctx.playhead));
             if let Some(v) = kval {
                 let key = gesture_key(ui, &kresp, &format!("pan-{}", t.id));
                 cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "pan", "value": v}), key);
             }
             let pan_lab = if t.pan.abs() < 0.5 { "C".to_string() } else if t.pan < 0.0 { format!("{:.0}L", -t.pan) } else { format!("{:.0}R", t.pan) };
             ps.text(pos2(inner.max.x, inner.min.y + 6.0), Align2::RIGHT_CENTER, pan_lab, FontId::proportional(9.0), theme::BRONZE);
-            ps.text(pos2(inner.max.x, inner.min.y + 18.0), Align2::RIGHT_CENTER, fmt_db(fader_db(t.vol)), FontId::proportional(9.0), theme::CREAM);
+            ps.text(pos2(inner.max.x, inner.min.y + 18.0), Align2::RIGHT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(9.0), theme::CREAM);
             // Centro: vúmetro | fader | botones
             let mid = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 30.0), pos2(inner.max.x, inner.max.y - 26.0));
             if mid.height() > 30.0 {
@@ -142,7 +142,7 @@ impl Editor for MixerEditor {
                 let mr = Rect::from_min_max(pos2(mid.min.x + 2.0, mid.min.y), pos2(mid.min.x + 8.0, mid.max.y));
                 theme::meter(&ps, mr, Meters::frac(lv[0].max(lv[1])), true, !audible);
                 let fr = Rect::from_min_max(pos2(mid.min.x + 16.0, mid.min.y + 6.0), pos2(mid.min.x + 40.0, mid.max.y - 6.0));
-                let (fresp, fval) = fader(ui, &ps, fr, ui.id().with(("fader", t.id)), t.vol);
+                let (fresp, fval) = fader(ui, &ps, fr, ui.id().with(("fader", t.id)), t.vol_at(cx.ctx.playhead));
                 if let Some(v) = fval {
                     let key = gesture_key(ui, &fresp, &format!("fader-{}", t.id));
                     cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "vol", "value": v}), key);
