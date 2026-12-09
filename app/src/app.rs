@@ -1444,6 +1444,17 @@ impl LeonWaveApp {
                 ws.maximized = if ws.maximized == Some(id) { None } else { Some(id) };
             }
         }
+        // Alt+1..9: cambia el panel bajo el ratón (mismos números que el menú de paneles).
+        for (k, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9].into_iter().enumerate() {
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, key))) {
+                if let (Some((id, _)), Some(ed)) = (self.hovered_area.clone(), layout::panel_for_key(&self.registry, k + 1)) {
+                    if let Some(a) = self.workspaces[self.active_ws].root.leaf_mut(id) {
+                        a.editor = ed;
+                        a.view = Default::default();
+                    }
+                }
+            }
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.swap_source = None;
         }

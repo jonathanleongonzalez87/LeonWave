@@ -107,6 +107,25 @@ fn draw_node(ui: &mut egui::Ui, rect: Rect, node: &mut Node, env: &mut Env) {
     }
 }
 
+/// Grupos del selector de paneles (por función) con los editores del núcleo que contienen, en orden.
+pub const PANEL_GROUPS: [(&str, &[&str]); 4] = [("Edición", &["waveform", "multitrack", "files"]), ("Mezcla", &["mixer", "effects"]), ("Video", &["video"]), ("Sistema", &["inspector", "console", "addons"])];
+
+/// Parte final del id de un editor (`core.editors.waveform` → `waveform`).
+pub fn short_id(id: &str) -> &str {
+    id.rsplit('.').next().unwrap_or(id)
+}
+
+/// Alt+N de un editor del núcleo según su posición en los grupos (1..9).
+pub fn panel_key(short: &str) -> Option<usize> {
+    PANEL_GROUPS.iter().flat_map(|(_, ids)| ids.iter()).position(|s| *s == short).map(|i| i + 1).filter(|k| *k <= 9)
+}
+
+/// Editor del núcleo para Alt+`key`.
+pub fn panel_for_key(registry: &crate::core::registry::Registry, key: usize) -> Option<String> {
+    let short = PANEL_GROUPS.iter().flat_map(|(_, ids)| ids.iter()).nth(key.checked_sub(1)?)?;
+    registry.editors.iter().find(|e| matches!(e.owner, Owner::Core(_)) && short_id(&e.id) == *short).map(|e| e.id.clone())
+}
+
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = p.downcast_ref::<&str>() {
         s.to_string()
@@ -139,25 +158,53 @@ fn draw_area(ui: &mut egui::Ui, rect: Rect, area: &mut Area, env: &mut Env, maxi
         let mut hui = ui.new_child(UiBuilder::new().max_rect(header.shrink2(vec2(6.0, 3.0))).layout(Layout::left_to_right(Align::Center)).id_salt(("area-head", area.id)));
         hui.set_clip_rect(header);
         let current = def.as_ref().map(|d| d.label.clone()).unwrap_or_else(|| format!("! {}", area.editor));
-        egui::ComboBox::from_id_salt(("editor-pick", area.id))
-            .selected_text(RichText::new(current).size(11.5).color(theme::CREAM))
-            .width((header.width() - 130.0).clamp(70.0, 180.0))
-            .truncate()
-            .show_ui(&mut hui, |ui| {
-                let mut last_core = true;
-                for e in env.registry.editors.iter() {
-                    let is_core = matches!(e.owner, Owner::Core(_));
-                    if !is_core && last_core {
+        // Selector de panel: menú en columnas agrupadas por función (como el selector de editores de Blender).
+        let pick_id = ui.id().with(("editor-pick", area.id));
+        let pick = hui.add_sized([(header.width() - 130.0).clamp(70.0, 180.0), 20.0], egui::Button::new(RichText::new(format!("{current}  ▾")).size(11.5).color(theme::CREAM)).truncate());
+        if pick.clicked() {
+            hui.memory_mut(|m| m.toggle_popup(pick_id));
+        }
+        egui::popup::popup_below_widget(&hui, pick_id, &pick, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(200.0);
+            ui.horizontal_top(|ui| {
+                let cur = def.as_ref().map(|d| d.id.as_str());
+                let mut column = |ui: &mut egui::Ui, title: &str, items: Vec<(&crate::core::registry::EditorDef, Option<usize>)>| {
+                    ui.vertical(|ui| {
+                        ui.set_min_width(190.0);
+                        ui.label(RichText::new(title).size(11.0).color(theme::GRAY300));
+                        ui.add_space(2.0);
+                        for (e, key) in items {
+                            let mut b = egui::Button::new(e.label.as_str()).selected(cur == Some(e.id.as_str())).min_size(vec2(180.0, 0.0));
+                            if let Some(k) = key {
+                                b = b.shortcut_text(format!("Alt+{k}"));
+                            }
+                            if ui.add(b).clicked() {
+                                env.actions.push(AreaAction::SetEditor(area.id, e.id.clone()));
+                            }
+                        }
+                    });
+                };
+                for (title, ids) in PANEL_GROUPS {
+                    let items: Vec<_> = ids.iter().filter_map(|short| env.registry.editors.iter().find(|e| matches!(e.owner, Owner::Core(_)) && short_id(&e.id) == *short).map(|e| (e, panel_key(short)))).collect();
+                    if !items.is_empty() {
+                        column(ui, title, items);
                         ui.separator();
-                        ui.label(RichText::new("ADDONS").size(9.5).color(theme::GRAY300));
-                    }
-                    last_core = is_core;
-                    let txt = if is_core { e.label.clone() } else { format!("{}  · {}", e.label, e.owner.label()) };
-                    if ui.selectable_label(def.as_ref().map(|d| d.id == e.id).unwrap_or(false), txt).clicked() {
-                        env.actions.push(AreaAction::SetEditor(area.id, e.id.clone()));
                     }
                 }
+                // Addons: una columna por addon.
+                let mut owners: Vec<String> = vec![];
+                for e in env.registry.editors.iter() {
+                    if !matches!(e.owner, Owner::Core(_)) && !owners.contains(&e.owner.label()) {
+                        owners.push(e.owner.label());
+                    }
+                }
+                for o in owners {
+                    let items: Vec<_> = env.registry.editors.iter().filter(|e| !matches!(e.owner, Owner::Core(_)) && e.owner.label() == o).map(|e| (e, None)).collect();
+                    column(ui, &format!("Addon · {o}"), items);
+                    ui.separator();
+                }
             });
+        });
         if let Some(d) = &def {
             if let Owner::Addon(a) = &d.owner {
                 theme::pill(&mut hui, &format!("addon · {a}"), theme::SKY);

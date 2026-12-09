@@ -1082,3 +1082,16 @@ fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
     assert!((cl[1].0 - 4.0).abs() < 1e-9 && (cl[1].1 - 2.0).abs() < 0.01, "la toma se recorta al punto de salida: {cl:?}");
     assert!((cl[2].0 - 6.0).abs() < 1e-9 && (cl[2].1 - 4.0).abs() < 1e-9 && (cl[2].2 - 6.0).abs() < 1e-9);
 }
+
+#[test]
+fn menu_de_paneles_agrupa_todos_los_editores_del_nucleo() {
+    use crate::workspaces::layout::{panel_for_key, short_id, PANEL_GROUPS};
+    let (reg, _h, _l) = setup();
+    // Todo editor del núcleo aparece en algún grupo (si no, no se podría elegir).
+    for e in reg.editors.iter().filter(|e| matches!(e.owner, crate::api::Owner::Core(_))) {
+        assert!(PANEL_GROUPS.iter().any(|(_, ids)| ids.contains(&short_id(&e.id))), "falta en el menú: {}", e.id);
+    }
+    assert_eq!(panel_for_key(&reg, 1).map(|i| short_id(&i).to_string()).as_deref(), Some("waveform"));
+    assert_eq!(panel_for_key(&reg, 2).map(|i| short_id(&i).to_string()).as_deref(), Some("multitrack"));
+    assert!(panel_for_key(&reg, 0).is_none() && panel_for_key(&reg, 10).is_none());
+}
