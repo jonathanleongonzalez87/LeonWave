@@ -12,9 +12,14 @@ use super::audio::AudioPrefs;
 /// Duración máxima de una toma (límite de memoria: ~2 canales × 4 bytes × 48 kHz × 600 s ≈ 230 MB).
 pub const MAX_REC_SECS: f64 = 600.0;
 
+/// Cuadros por bloque del resumen de onda en vivo.
+pub const WAVE_BLOCK: usize = 512;
+
 #[derive(Default)]
 struct Shared {
     data: Mutex<(Vec<f32>, Vec<f32>)>,
+    /// Resumen para dibujar en vivo: (mínimo, máximo) por bloque de `WAVE_BLOCK` cuadros.
+    wave: Arc<Mutex<Vec<(f32, f32)>>>,
     frames: AtomicUsize,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
@@ -66,6 +71,10 @@ impl Recorder {
         Ok(Self { _stream: stream, shared, rate, channels, device: device.name().unwrap_or_default() })
     }
 
+    /// Resumen de onda compartido con la interfaz.
+    pub fn wave(&self) -> Arc<Mutex<Vec<(f32, f32)>>> {
+        self.shared.wave.clone()
+    }
     pub fn seconds(&self) -> f64 {
         self.shared.frames.load(Ordering::Relaxed) as f64 / self.rate as f64
     }
@@ -96,6 +105,7 @@ where
     let ch = channels.max(1) as usize;
     let cap = (MAX_REC_SECS * rate as f64) as usize;
     let err = shared.clone();
+    let (mut bmin, mut bmax, mut bn) = (0.0f32, 0.0f32, 0usize);
     device
         .build_input_stream(
             cfg,
@@ -114,6 +124,16 @@ where
                     pr = pr.max(r.abs());
                     d.0.push(l);
                     d.1.push(r);
+                    let m = (l + r) * 0.5;
+                    bmin = bmin.min(m);
+                    bmax = bmax.max(m);
+                    bn += 1;
+                    if bn == WAVE_BLOCK {
+                        if let Ok(mut w) = shared.wave.lock() {
+                            w.push((bmin, bmax));
+                        }
+                        (bmin, bmax, bn) = (0.0, 0.0, 0);
+                    }
                 }
                 shared.frames.store(d.0.len(), Ordering::Relaxed);
                 shared.peak_l.fetch_max(pl.to_bits(), Ordering::Relaxed);

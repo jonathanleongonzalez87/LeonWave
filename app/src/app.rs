@@ -720,6 +720,8 @@ impl LeonWaveApp {
                 Ok(r) => {
                     self.ctx.rec_start = self.ctx.playhead;
                     self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
+                    self.ctx.rec_wave = Some(r.wave());
+                    self.ctx.rec_rate = r.rate;
                     self.recorder = Some(r);
                 }
                 Err(e) => {
@@ -746,6 +748,7 @@ impl LeonWaveApp {
             if let Some(r) = self.recorder.take() {
                 self.ctx.take = Some(r.finish());
                 self.ctx.rec_info = None;
+                self.ctx.rec_wave = None;
                 self.ctx.playing = false;
                 self.run(Invocation { op: "core.mt.add_take".into(), args: json!({}), coalesce: None }, now);
                 self.ctx.take = None;

@@ -41,6 +41,9 @@ pub struct AppContext {
     pub rec_start: f64,
     pub take: Option<crate::core::record::Take>,
     pub rec_info: Option<(f64, f32, f32)>,
+    /// Onda en vivo de la toma (resumen compartido con la captura).
+    pub rec_rate: u32,
+    pub rec_wave: Option<std::sync::Arc<std::sync::Mutex<Vec<(f32, f32)>>>>,
     pub selected_track: Option<u32>,
     pub selected_clip: Option<(u32, u32)>,
     /// Clip de la pista de video seleccionado.
@@ -106,6 +109,8 @@ impl Default for AppContext {
             rec_start: 0.0,
             take: None,
             rec_info: None,
+            rec_rate: 48_000,
+            rec_wave: None,
             selected_track: None,
             selected_clip: None,
             selected_video_clip: None,

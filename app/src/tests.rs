@@ -963,3 +963,18 @@ fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
     c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10], r: vec![0.0; 10], truncated: false });
     assert!(call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).is_err());
 }
+
+#[test]
+fn toma_en_edicion_de_onda_crea_archivo_nuevo_sin_tocar_la_mezcla() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::Destructive;
+    let (files, clips) = (p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
+    let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone(), r: sine, truncated: false });
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert_eq!(p.files.len(), files + 1);
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), clips, "no debe agregar clips a la mezcla");
+    assert_eq!(c.active_file, p.files.last().unwrap().id, "el archivo nuevo queda abierto para editar");
+}

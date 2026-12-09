@@ -653,6 +653,36 @@ impl Editor for MultitrackEditor {
             if lresp.drag_stopped() {
                 drag = None;
             }
+            // Toma en curso: el clip crece y su onda se dibuja en vivo sobre la pista armada.
+            if let (Some((secs, ..)), Some(wave)) = (cx.ctx.rec_info, cx.ctx.rec_wave.clone()) {
+                let target = cx.ctx.selected_track.filter(|id| project.tracks.iter().any(|x| x.id == *id && x.arm)).or_else(|| project.tracks.iter().find(|x| x.arm).map(|x| x.id));
+                if target == Some(t.id) {
+                    let (x0, x1) = (tm.x(cx.ctx.rec_start), tm.x(cx.ctx.rec_start + secs));
+                    let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
+                    let pr = pl.with_clip_rect(r.intersect(lanes));
+                    pr.rect_filled(r, CornerRadius::same(6), theme::with_a(theme::RED, 0.18));
+                    pr.rect_filled(Rect::from_min_max(r.min, pos2(r.max.x, (r.min.y + 15.0).min(r.max.y))), CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, theme::RED);
+                    pr.text(pos2(r.min.x + 7.0, r.min.y + 7.5), Align2::LEFT_CENTER, "● Grabando", FontId::proportional(10.0), egui::Color32::WHITE);
+                    let body = Rect::from_min_max(pos2(r.min.x + 3.0, r.min.y + 18.0), pos2(r.max.x - 3.0, r.max.y - 3.0));
+                    let (cy, amp) = (body.center().y, body.height() * 0.5);
+                    let block = crate::core::record::WAVE_BLOCK as f64 / cx.ctx.rec_rate.max(1) as f64;
+                    if let Ok(w) = wave.lock() {
+                        let mut x = body.min.x.max(lanes.min.x);
+                        let xe = body.max.x.min(lanes.max.x);
+                        while x < xe {
+                            let (a, b) = (((tm.t(x) - cx.ctx.rec_start) / block).floor().max(0.0) as usize, ((tm.t(x + 2.0) - cx.ctx.rec_start) / block).ceil().max(1.0) as usize);
+                            let (mut mn, mut mx) = (0.0f32, 0.0f32);
+                            for v in w.iter().take(b.min(w.len())).skip(a) {
+                                mn = mn.min(v.0);
+                                mx = mx.max(v.1);
+                            }
+                            pr.line_segment([pos2(x, cy - mx.min(1.0) * amp), pos2(x, cy - mn.max(-1.0) * amp + 0.5)], Stroke::new(1.2, theme::with_a(theme::RED, 0.9)));
+                            x += 2.0;
+                        }
+                    }
+                    pr.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, theme::RED), StrokeKind::Inside);
+                }
+            }
             // Envolventes: de la pista (V / P) o de los clips (botones de la cabecera).
             let area_y = Rect::from_min_max(pos2(lr.min.x, lr.min.y + 6.0), pos2(lr.max.x, lr.max.y - 6.0));
             if let Some(kind) = cx.ctx.track_env_view.get(&t.id).copied() {
