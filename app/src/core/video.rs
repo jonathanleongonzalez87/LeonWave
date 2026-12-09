@@ -204,44 +204,60 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// Tope de memoria del audio extraído de un video (floats estéreo): igual que el presupuesto del proyecto.
-const MAX_EXTRACT_FRAMES: u64 = 300_000_000;
-
 /// Extrae el audio de un video como estéreo f32 a `rate` Hz, con ffmpeg externo.
 /// Límites: tamaño según la duración declarada (más un margen) y tiempo máximo proporcional.
-pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32) -> Result<(Vec<f32>, Vec<f32>), String> {
+pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
     let path = validate_path(path)?;
-    let max_frames = (((duration + 2.0) * rate as f64) as u64).min(MAX_EXTRACT_FRAMES);
-    let max_bytes = max_frames * 8; // 2 canales × f32
+    // Tope por duración declarada y por la memoria que le queda al proyecto: se aplica mientras se lee.
+    let max_frames = ((((duration + 2.0) * rate as f64) as u64) as usize).min(budget_frames);
+    if max_frames == 0 {
+        return Err("no hay memoria suficiente para el audio".into());
+    }
     let mut c = command(&tools.ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-i"]).arg(&path);
     c.args(["-vn", "-sn", "-dn", "-ac", "2", "-ar"]).arg(rate.to_string()).args(["-f", "f32le", "-"]);
     let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
     let mut out = child.stdout.take().ok_or("sin salida")?;
+    // Se lee en bloques y se deentrelaza directo a L/R: no hay búfer intermedio del tamaño total.
     let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut out).take(max_bytes).read_to_end(&mut buf);
-        buf
+        let (mut l, mut r): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut carry = 0usize;
+        while l.len() < max_frames {
+            let n = match out.read(&mut chunk[carry..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let total = carry + n;
+            let whole = total / 8 * 8;
+            if l.try_reserve(whole / 8).is_err() || r.try_reserve(whole / 8).is_err() {
+                break;
+            }
+            for f in chunk[..whole].chunks_exact(8) {
+                if l.len() >= max_frames {
+                    break;
+                }
+                let a = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+                let b = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                l.push(if a.is_finite() { a } else { 0.0 });
+                r.push(if b.is_finite() { b } else { 0.0 });
+            }
+            chunk.copy_within(whole..total, 0);
+            carry = total - whole;
+        }
+        (l, r)
     });
-    let limit = Duration::from_secs_f64((duration * 3.0).clamp(30.0, 3600.0));
+    let limit = Duration::from_secs_f64((duration * 1.5 + 30.0).clamp(30.0, 600.0));
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                let buf = reader.join().unwrap_or_default();
-                if !st.success() && buf.is_empty() {
+                let (l, r) = reader.join().unwrap_or_default();
+                if !st.success() && l.is_empty() {
                     return Err("ffmpeg no pudo extraer el audio".into());
                 }
-                let n = buf.len() / 8;
-                if n == 0 {
+                if l.is_empty() {
                     return Err("el video no tiene audio".into());
-                }
-                let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
-                for f in buf.chunks_exact(8) {
-                    let a = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-                    let b = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
-                    l.push(if a.is_finite() { a } else { 0.0 });
-                    r.push(if b.is_finite() { b } else { 0.0 });
                 }
                 return Ok((l, r));
             }
@@ -251,7 +267,11 @@ pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32) -> Re
                 return Err("la extracción de audio tardó demasiado y se canceló".into());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
     }
 }

@@ -117,6 +117,12 @@ fn sesion_rechaza_clips_de_video_invalidos() {
     crate::core::session::save(&bad, &p).unwrap();
     assert!(crate::core::session::load(&bad).is_err());
     p.video_clips[0].fps = 25.0;
+    p.video_clips[0].len = 1e12;
+    p.video_clips[0].src_len = 1e12;
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
+    p.video_clips[0].len = 1.0;
+    p.video_clips[0].src_len = 1.0;
     p.video_clips[0].width = 100_000;
     crate::core::session::save(&bad, &p).unwrap();
     assert!(crate::core::session::load(&bad).is_err());

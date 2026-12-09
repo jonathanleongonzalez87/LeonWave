@@ -83,8 +83,11 @@ fn draw_video_clip(p: &egui::Painter, ui: &egui::Ui, r: Rect, c: &VideoClip, sel
         let tw = (body.height() * aspect).max(8.0);
         let w = body.width().max(1.0);
         let n = s.textures.len();
-        let mut x = 0.0f32;
-        while x < w {
+        // Solo se dibuja lo visible: un clip enorme no puede colgar la interfaz.
+        let vis = p.clip_rect();
+        let x_end = w.min(vis.max.x - body.min.x + tw);
+        let mut x = ((vis.min.x - body.min.x).max(0.0) / tw).floor() * tw;
+        while x < x_end {
             // Instante del video que corresponde a este trozo del clip.
             let src_t = c.offset + (x / w) as f64 * c.len;
             let idx = ((src_t / c.src_len.max(1e-6)) * n as f64).floor().clamp(0.0, n as f64 - 1.0) as usize;

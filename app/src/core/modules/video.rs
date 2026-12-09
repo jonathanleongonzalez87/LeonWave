@@ -21,7 +21,7 @@ impl Addon for VideoModule {
             let info = video::probe(&tools, std::path::Path::new(path))?;
             // Primer video: al inicio. Los siguientes: en el cabezal (o donde se indique).
             let first = cx.project.video_clips.is_empty();
-            let mut start = f(a, "start").unwrap_or(if first { 0.0 } else { cx.ctx.playhead }).max(0.0);
+            let mut start = f(a, "start").unwrap_or(if first { 0.0 } else { cx.ctx.playhead }).clamp(0.0, 86_400.0);
             if cx.ctx.snap && !first {
                 start = super::multitrack::snap_time(cx.project.session_len(), start);
             }
@@ -35,11 +35,8 @@ impl Addon for VideoModule {
             let mut audio_clip = None;
             let mut audio_note = String::new();
             if info.has_audio {
-                match video::extract_audio(&tools, &info.path, info.duration, SESSION_RATE) {
-                    Ok((l, r)) if cx.project.loaded_frames() + l.len() > PROJECT_FRAMES_BUDGET => {
-                        let _ = r;
-                        audio_note = " · el audio no entró: no hay memoria suficiente".into();
-                    }
+                let budget = PROJECT_FRAMES_BUDGET.saturating_sub(cx.project.loaded_frames());
+                match video::extract_audio(&tools, &info.path, info.duration, SESSION_RATE, budget) {
                     Ok((l, r)) => {
                         let fid = cx.project.alloc_id();
                         let color = PALETTE[cx.project.files.len() % PALETTE.len()];
@@ -59,6 +56,9 @@ impl Addon for VideoModule {
                 audio_note = " · el video no tiene audio".into();
             }
 
+            if cx.project.video_clips.len() >= 4096 || cx.project.tracks.len() >= 1024 {
+                return Err("demasiados clips o pistas en la sesión".into());
+            }
             let id = cx.project.alloc_id();
             cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip });
             cx.ctx.selected_video_clip = Some(id);

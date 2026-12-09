@@ -334,7 +334,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         }
         max_id = max_id.max(v.id);
         let (start, offset, len, src_len, fps) = (fin(v.start, "inicio de video")?, fin(v.offset, "desfase de video")?, fin(v.len, "duración de video")?, fin(v.src_len, "duración del video fuente")?, fin(v.fps, "tasa del video")?);
-        if start < 0.0 || offset < 0.0 || len <= 0.0 || src_len <= 0.0 || !(1.0..=240.0).contains(&fps) || v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 || v.path.len() > 1024 {
+        if start < 0.0 || offset < 0.0 || len <= 0.0 || src_len <= 0.0 || start > 86_400.0 || offset > 86_400.0 || len > src_len || src_len > 86_400.0 || !(1.0..=240.0).contains(&fps) || v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 || v.path.len() > 1024 {
             return Err(format!("sesión dañada: el clip de video «{}» tiene valores inválidos", v.title));
         }
         video_clips.push(VideoClip { id: v.id, title: text(&v.title, "título de video")?, path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec, "códec")?, audio_clip: v.audio_clip });
