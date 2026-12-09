@@ -37,6 +37,10 @@ pub struct AppContext {
     pub playing: bool,
     pub looping: bool,
     pub recording: bool,
+    /// Inicio (s) de la toma en curso, toma terminada pendiente de insertar, y estado para mostrar (segundos, picos).
+    pub rec_start: f64,
+    pub take: Option<crate::core::record::Take>,
+    pub rec_info: Option<(f64, f32, f32)>,
     pub selected_track: Option<u32>,
     pub selected_clip: Option<(u32, u32)>,
     /// Clip de la pista de video seleccionado.
@@ -99,6 +103,9 @@ impl Default for AppContext {
             playing: false,
             looping: false,
             recording: false,
+            rec_start: 0.0,
+            take: None,
+            rec_info: None,
             selected_track: None,
             selected_clip: None,
             selected_video_clip: None,

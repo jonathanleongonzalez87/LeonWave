@@ -69,6 +69,36 @@ impl Addon for MultitrackModule {
         AddonManifest { id: "mt".into(), name: "Multipista y mezcla".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Pistas, clips no destructivos, mezclador y bastidor de efectos.".into(), permissions: vec![], stage: Stage::Core }
     }
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
+        // Inserta la toma terminada (ctx.take) como medio nuevo y clip en la pista armada.
+        r.operator(op("add_take", "Insertar toma grabada", |cx, _| {
+            let take = cx.ctx.take.take().ok_or("no hay toma pendiente")?;
+            if take.l.len() < (take.rate as usize / 20) {
+                return Err("La toma es demasiado corta; se descartó".into());
+            }
+            if take.l.len() > audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(cx.project.loaded_frames()) {
+                return Err("No hay memoria suficiente en la sesión para la toma".into());
+            }
+            if cx.project.files.len() >= 4096 {
+                return Err("demasiados archivos en la sesión".into());
+            }
+            let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
+            let n = cx.project.files.len() + 1;
+            let fid = cx.project.alloc_id();
+            let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+            let name = format!("Toma {n}.wav");
+            let file = AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r));
+            let dur = file.duration();
+            cx.project.files.push(file);
+            let start = cx.ctx.rec_start.clamp(0.0, 86_400.0);
+            let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
+            cx.project.bars = cx.project.bars.max(need.min(1024));
+            let cid = cx.project.alloc_id();
+            let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
+            tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+            cx.ctx.selected_clip = Some((tid, cid));
+            Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }))
+        }).category("Clip"))?;
+
         r.operator(op("add_track", "Añadir pista", |cx, _| {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();

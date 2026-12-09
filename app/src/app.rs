@@ -52,6 +52,7 @@ pub struct LeonWaveApp {
     /// Varios archivos soltados: se pregunta si van en una pista o en pistas separadas.
     drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
+    recorder: Option<crate::core::record::Recorder>,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
     audio_prefs: AudioPrefs,
     audio_win: Option<(DeviceList, AudioPrefs, String)>,
@@ -155,6 +156,7 @@ impl LeonWaveApp {
             toast_t: (0.0, 0.0),
             drop_ask: None,
             audio,
+            recorder: None,
             audio_prefs,
             audio_win: None,
             mix_dirty: true,
@@ -708,6 +710,49 @@ impl LeonWaveApp {
         }
     }
 
+    /// Grabación: abre la captura al activar Grabar y, al detener, inserta la toma (un paso de deshacer).
+    fn record_tick(&mut self, now: f64) {
+        if !self.persist {
+            return;
+        }
+        if self.ctx.recording && self.recorder.is_none() {
+            match crate::core::record::Recorder::start(&self.audio_prefs) {
+                Ok(r) => {
+                    self.ctx.rec_start = self.ctx.playhead;
+                    self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
+                    self.recorder = Some(r);
+                }
+                Err(e) => {
+                    self.ctx.recording = false;
+                    self.ctx.playing = false;
+                    self.log.push(LogKind::Warn, format!("No se pudo grabar: {e}"));
+                    self.toast(format!("No se pudo grabar: {e}"), now);
+                }
+            }
+        }
+        if let Some(r) = &self.recorder {
+            let (pl, pr) = r.take_peaks();
+            self.ctx.rec_info = Some((r.seconds(), pl, pr));
+            if r.is_full() || r.failed() {
+                if r.failed() {
+                    self.toast("La entrada de audio se interrumpió; se guarda lo grabado", now);
+                }
+                self.ctx.recording = false;
+            }
+        } else {
+            self.ctx.rec_info = None;
+        }
+        if !self.ctx.recording {
+            if let Some(r) = self.recorder.take() {
+                self.ctx.take = Some(r.finish());
+                self.ctx.rec_info = None;
+                self.ctx.playing = false;
+                self.run(Invocation { op: "core.mt.add_take".into(), args: json!({}), coalesce: None }, now);
+                self.ctx.take = None;
+            }
+        }
+    }
+
     fn rename_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.ctx.renaming else { return };
         if self.rename_buf.0 != id {
@@ -1181,6 +1226,7 @@ impl LeonWaveApp {
             }
         }
         self.was_playing = self.ctx.playing;
+        self.record_tick(now);
 
         // Medidores
         let dtf = dt as f32;
@@ -1670,8 +1716,12 @@ impl LeonWaveApp {
             if tbtn(ui, Icon::Loop, "Bucle de reproducción (L)", 36.0, false, self.ctx.looping) {
                 self.requests.push(inv("core.transport.loop"));
             }
-            if tbtn(ui, Icon::Record, "Grabar (Shift+R)", 36.0, false, self.ctx.recording) {
+            if tbtn(ui, Icon::Record, "Grabar (Shift+R): graba en la pista armada (R)", 36.0, false, self.ctx.recording) {
                 self.requests.push(inv("core.transport.record"));
+            }
+            if let Some((secs, pl, pr)) = self.ctx.rec_info {
+                let db = |v: f32| if v > 1e-5 { 20.0 * v.log10() } else { -99.0 };
+                ui.label(RichText::new(format!("● REC {}  {:.0}/{:.0} dB", crate::core::dsp::fmt_time(secs), db(pl), db(pr))).size(11.0).color(theme::RED));
             }
             ui.add_space(12.0);
             // Código de tiempo

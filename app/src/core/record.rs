@@ -1,0 +1,126 @@
+//! Captura de audio desde el dispositivo de entrada (cpal). El audio se acumula en memoria
+//! (tope de `MAX_REC_SECS`) y al detener se entrega como un medio nuevo; nunca se pisa un archivo.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::Sample;
+
+use super::audio::AudioPrefs;
+
+/// Duración máxima de una toma (límite de memoria: ~2 canales × 4 bytes × 48 kHz × 600 s ≈ 230 MB).
+pub const MAX_REC_SECS: f64 = 600.0;
+
+#[derive(Default)]
+struct Shared {
+    data: Mutex<(Vec<f32>, Vec<f32>)>,
+    frames: AtomicUsize,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    full: AtomicBool,
+    error: AtomicBool,
+}
+
+pub struct Recorder {
+    _stream: cpal::Stream,
+    shared: Arc<Shared>,
+    pub rate: u32,
+    pub channels: u16,
+    pub device: String,
+}
+
+/// Una toma terminada: frecuencia y canales (si el dispositivo es mono, R es copia de L).
+#[derive(Clone, Debug)]
+pub struct Take {
+    pub rate: u32,
+    pub l: Vec<f32>,
+    pub r: Vec<f32>,
+    pub truncated: bool,
+}
+
+impl Recorder {
+    pub fn start(prefs: &AudioPrefs) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = match &prefs.input {
+            Some(n) => host.input_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| &x == n).unwrap_or(false)).ok_or_else(|| format!("'{n}' ya no está conectado"))?,
+            None => host.default_input_device().ok_or("No hay dispositivo de entrada (revisa Transporte → Dispositivos de audio)")?,
+        };
+        let config = device.default_input_config().map_err(|e| e.to_string())?;
+        let rate = config.sample_rate().0;
+        let channels = config.channels();
+        let fmt = config.sample_format();
+        let cfg: cpal::StreamConfig = config.into();
+        let shared = Arc::new(Shared::default());
+        if let Ok(mut d) = shared.data.lock() {
+            d.0.reserve(rate as usize * 30);
+            d.1.reserve(rate as usize * 30);
+        }
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels)?,
+            cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels)?,
+            cpal::SampleFormat::U16 => build::<u16>(&device, &cfg, shared.clone(), rate, channels)?,
+            _ => return Err("formato de muestra de entrada no soportado".into()),
+        };
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self { _stream: stream, shared, rate, channels, device: device.name().unwrap_or_default() })
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.shared.frames.load(Ordering::Relaxed) as f64 / self.rate as f64
+    }
+    /// Picos de entrada desde la última lectura.
+    pub fn take_peaks(&self) -> (f32, f32) {
+        (f32::from_bits(self.shared.peak_l.swap(0, Ordering::Relaxed)), f32::from_bits(self.shared.peak_r.swap(0, Ordering::Relaxed)))
+    }
+    pub fn is_full(&self) -> bool {
+        self.shared.full.load(Ordering::Relaxed)
+    }
+    pub fn failed(&self) -> bool {
+        self.shared.error.load(Ordering::Relaxed)
+    }
+    /// Detiene la captura y entrega la toma.
+    pub fn finish(self) -> Take {
+        let truncated = self.shared.full.load(Ordering::Relaxed);
+        drop(self._stream);
+        let (l, r) = self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default();
+        Take { rate: self.rate, l, r, truncated }
+    }
+}
+
+fn build<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, shared: Arc<Shared>, rate: u32, channels: u16) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let ch = channels.max(1) as usize;
+    let cap = (MAX_REC_SECS * rate as f64) as usize;
+    let err = shared.clone();
+    device
+        .build_input_stream(
+            cfg,
+            move |data: &[T], _| {
+                let have = shared.frames.load(Ordering::Relaxed);
+                if have >= cap {
+                    shared.full.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let Ok(mut d) = shared.data.lock() else { return };
+                let (mut pl, mut pr) = (0.0f32, 0.0f32);
+                for frame in data.chunks(ch) {
+                    let l = f32::from_sample(frame[0]);
+                    let r = if ch > 1 { f32::from_sample(frame[1]) } else { l };
+                    pl = pl.max(l.abs());
+                    pr = pr.max(r.abs());
+                    d.0.push(l);
+                    d.1.push(r);
+                }
+                shared.frames.store(d.0.len(), Ordering::Relaxed);
+                shared.peak_l.fetch_max(pl.to_bits(), Ordering::Relaxed);
+                shared.peak_r.fetch_max(pr.to_bits(), Ordering::Relaxed);
+            },
+            move |_e| err.error.store(true, Ordering::Relaxed),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}

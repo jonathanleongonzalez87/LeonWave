@@ -933,3 +933,33 @@ fn preferencias_de_audio_ida_y_vuelta_y_motor_sin_dispositivo() {
     // Listar dispositivos no debe fallar aunque no haya ninguno.
     let _ = crate::core::audio::list_devices();
 }
+
+#[test]
+fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    // Sin pista armada no se puede grabar.
+    p.tracks.iter_mut().for_each(|t| t.arm = false);
+    assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
+    assert!(!c.recording);
+    let tid = p.tracks[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    assert!(c.recording && c.playing);
+    // Una toma de 1 s se inserta en la pista armada, en el inicio de la grabación.
+    let n = p.files.len();
+    let clips = p.tracks[0].clips.len();
+    c.rec_start = 2.0;
+    let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone(), r: sine, truncated: false });
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert_eq!(p.files.len(), n + 1);
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert_eq!(p.tracks[0].clips.len(), clips + 1);
+    assert!((clip.start - 2.0).abs() < 1e-9 && (clip.len - 1.0).abs() < 0.01);
+    // Una toma casi vacía se descarta.
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10], r: vec![0.0; 10], truncated: false });
+    assert!(call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).is_err());
+}

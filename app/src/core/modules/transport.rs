@@ -19,6 +19,7 @@ impl Addon for TransportModule {
         }).ui_only().category("Transporte").shortcut("Space"))?;
         r.operator(op("stop", "Detener", |cx, _| {
             cx.ctx.playing = false;
+            cx.ctx.recording = false;
             cx.ctx.playhead = 0.0;
             Ok("Detenido".into())
         }).ui_only().category("Transporte"))?;
@@ -31,8 +32,15 @@ impl Addon for TransportModule {
             Ok(if cx.ctx.looping { "Bucle activado" } else { "Bucle desactivado" }.into())
         }).ui_only().category("Transporte").shortcut("L"))?;
         r.operator(op("record", "Grabar", |cx, _| {
+            if !cx.ctx.recording && !cx.project.tracks.iter().any(|t| t.arm) {
+                return Err("Arma una pista para grabar (botón R de la pista)".into());
+            }
             cx.ctx.recording = !cx.ctx.recording;
-            Ok(if cx.ctx.recording { "Grabación armada: captura de entrada pendiente en esta versión" } else { "Grabación detenida" }.into())
+            if cx.ctx.recording {
+                // Se oye el resto de la sesión mientras se graba.
+                cx.ctx.playing = true;
+            }
+            Ok(if cx.ctx.recording { "Grabando…" } else { "Grabación detenida" }.into())
         }).ui_only().category("Transporte").shortcut("Shift+R"))?;
         r.operator(op("seek", "Mover cabezal", |cx, a: &Value| {
             cx.ctx.playhead = f(a, "time").unwrap_or(0.0).max(0.0);

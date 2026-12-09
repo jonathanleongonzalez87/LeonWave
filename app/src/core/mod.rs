@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod record;
 pub mod audio_io;
 pub mod caches;
 pub mod context;
