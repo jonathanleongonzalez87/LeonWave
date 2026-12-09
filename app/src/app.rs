@@ -58,6 +58,8 @@ pub struct LeonWaveApp {
     screenshot: Option<PathBuf>,
     frame: u64,
     shot_requested: bool,
+    /// La ventana está en pantalla completa por el video (para enviar la orden solo al cambiar).
+    fs_applied: bool,
     persist: bool,
     rename: Option<(usize, String)>,
     logo: egui::TextureHandle,
@@ -144,6 +146,7 @@ impl LeonWaveApp {
             screenshot,
             frame: 0,
             shot_requested: false,
+            fs_applied: false,
             persist,
             rename: None,
             logo,
@@ -1545,6 +1548,16 @@ impl eframe::App for LeonWaveApp {
             self.shortcuts(ctx, now);
         }
 
+        // Pantalla completa de video: Esc sale; las barras se ocultan y la ventana ocupa todo el monitor.
+        if self.ctx.video_fullscreen.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ctx.video_fullscreen = None;
+        }
+        let fs = self.ctx.video_fullscreen.is_some();
+        if fs != self.fs_applied {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+            self.fs_applied = fs;
+        }
+        if !fs {
         egui::TopBottomPanel::top("menubar").exact_height(40.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.1)))).show(ctx, |ui| {
             self.menu_bar(ui, now);
         });
@@ -1554,6 +1567,7 @@ impl eframe::App for LeonWaveApp {
         egui::TopBottomPanel::bottom("transport").exact_height(64.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.15)))).show(ctx, |ui| {
             self.transport_bar(ui);
         });
+        }
 
         let mut actions = vec![];
         let mut faults = vec![];

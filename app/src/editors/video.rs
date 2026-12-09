@@ -87,6 +87,11 @@ impl Editor for VideoEditor {
         } else {
             (false, false, false, false, false)
         };
+        let full_key = hovered && !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::F));
+        let is_full = cx.ctx.video_fullscreen == Some(cx.area_id);
+        if full_key {
+            cx.ctx.video_fullscreen = if is_full { None } else { Some(cx.area_id) };
+        }
         let fps = info.fps;
         let step = |cx: &mut EditorCx, n: f64| cx.invoke("core.video.step", json!({"frames": n, "fps": fps}));
         if left {
@@ -189,8 +194,11 @@ impl Editor for VideoEditor {
             }
             ui.label(RichText::new(format!("{}×{} · {:.3} fps · {} · {}", info.width, info.height, info.fps, info.codec, proxy_note)).size(10.0).color(theme::GRAY300));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::button(ui, "Quitar", false).clicked() {
+                if !is_full && theme::button(ui, "Quitar", false).clicked() {
                     cx.invoke("core.video.close", json!({}));
+                }
+                if theme::button(ui, if is_full { "Salir (Esc)" } else { "Pantalla completa (F)" }, false).clicked() {
+                    cx.ctx.video_fullscreen = if is_full { None } else { Some(cx.area_id) };
                 }
                 let mut off = offset;
                 let r = ui.add(egui::DragValue::new(&mut off).speed(0.01).max_decimals(3).suffix(" s").prefix("desfase "));

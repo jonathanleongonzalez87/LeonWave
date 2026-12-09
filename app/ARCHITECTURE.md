@@ -169,7 +169,7 @@ soltar el flujo. El video se guarda en `ext["core.video"]` de la sesión (`{path
 en el `PATH`; si falta, muestra cómo instalarlo (`winget install Gyan.FFmpeg`). Si se distribuye con el
 instalador (Issue #36) hay que usar un build LGPL y acompañar su licencia.
 
-**Pendiente:** salida a segundo monitor y pantalla completa; audio del video como medio de la sesión;
+**Pantalla completa:** botón o tecla F sobre el área de video (Esc sale): se ocultan las barras y la ventana pasa a pantalla completa. **Pendiente:** salida a segundo monitor (Issue #43); audio del video como medio de la sesión;
 velocidad J-K-L con audio (hoy J/K/L mueve el cabezal en silencio); `ffprobe` corre en el hilo de la
 interfaz al abrir un video (tope de 10 s); la caché de proxies no tiene límite de tamaño ni limpieza
 (debe seguir el skill `borrado-seguro`); un MP4 que en realidad es una lista de reproducción podría

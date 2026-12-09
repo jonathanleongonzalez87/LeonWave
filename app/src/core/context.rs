@@ -35,6 +35,8 @@ pub struct AppContext {
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
+    /// Área de video a pantalla completa (la ventana entera muestra solo el video).
+    pub video_fullscreen: Option<u32>,
     /// Archivo de origen de cada medio (para «Guardar» en Edición de Onda).
     pub paths: HashMap<u32, PathBuf>,
     /// Versión del archivo en el último guardado: distinta de la actual = cambios sin guardar.
@@ -66,6 +68,7 @@ impl Default for AppContext {
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,
+            video_fullscreen: None,
             paths: HashMap::new(),
             saved: HashMap::new(),
             src: HashMap::new(),
