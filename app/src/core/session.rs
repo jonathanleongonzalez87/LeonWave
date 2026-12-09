@@ -101,6 +101,8 @@ struct VideoClipDto {
     audio_clip: Option<u32>,
     #[serde(default)]
     lane: u32,
+    #[serde(default)]
+    group: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +116,8 @@ struct ClipDto {
     gain: f32,
     fade_in: f64,
     fade_out: f64,
+    #[serde(default)]
+    group: Option<u32>,
 }
 
 /// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
@@ -159,11 +163,11 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 clips: t
                     .clips
                     .iter()
-                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out })
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group })
                     .collect(),
             })
             .collect(),
-        video_clips: p.video_clips.iter().map(|v| VideoClipDto { id: v.id, title: v.title.clone(), path: v.path.clone(), start: v.start, offset: v.offset, len: v.len, src_len: v.src_len, fps: v.fps, width: v.width, height: v.height, codec: v.codec.clone(), audio_clip: v.audio_clip, lane: v.lane }).collect(),
+        video_clips: p.video_clips.iter().map(|v| VideoClipDto { id: v.id, title: v.title.clone(), path: v.path.clone(), start: v.start, offset: v.offset, len: v.len, src_len: v.src_len, fps: v.fps, width: v.width, height: v.height, codec: v.codec.clone(), audio_clip: v.audio_clip, lane: v.lane, group: v.group }).collect(),
         video_lanes: p.video_lanes,
         ext: p.ext.clone(),
     };
@@ -319,7 +323,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo });
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
@@ -342,7 +346,18 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         if start < 0.0 || offset < 0.0 || len <= 0.0 || src_len <= 0.0 || start > 86_400.0 || offset > 86_400.0 || len > src_len || src_len > 86_400.0 || !(1.0..=240.0).contains(&fps) || v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 || v.path.len() > 1024 {
             return Err(format!("sesión dañada: el clip de video «{}» tiene valores inválidos", v.title));
         }
-        video_clips.push(VideoClip { id: v.id, title: text(&v.title, "título de video")?, path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec, "códec")?, audio_clip: v.audio_clip, lane: v.lane.min(MAX_VIDEO_LANES - 1) });
+        video_clips.push(VideoClip { id: v.id, title: text(&v.title, "título de video")?, path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec, "códec")?, audio_clip: v.audio_clip, lane: v.lane.min(MAX_VIDEO_LANES - 1), group: v.group });
+    }
+
+    // Sesiones anteriores a los grupos: el video y su audio enlazado quedan agrupados.
+    for v in video_clips.iter_mut() {
+        if let (None, Some(ac)) = (v.group, v.audio_clip) {
+            let found = tracks.iter_mut().flat_map(|t| t.clips.iter_mut()).find(|c| c.id == ac && c.group.is_none());
+            if let Some(c) = found {
+                c.group = Some(v.id);
+                v.group = Some(v.id);
+            }
+        }
     }
 
     Ok(Project {

@@ -95,6 +95,8 @@ pub struct Clip {
     pub gain: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    /// Grupo (G / U): los clips del mismo grupo se seleccionan, mueven, copian y dividen juntos.
+    pub group: Option<u32>,
 }
 
 impl Clip {
@@ -126,6 +128,8 @@ pub struct VideoClip {
     pub audio_clip: Option<u32>,
     /// Pista (carril) de video, desde 0 (V1). En reproducción manda la más alta.
     pub lane: u32,
+    /// Grupo al que pertenece (un video importado queda agrupado con su audio).
+    pub group: Option<u32>,
 }
 
 /// Máximo de pistas de video.
@@ -217,6 +221,27 @@ impl Project {
             return 0;
         }
         self.video_lanes.max(self.video_clips.iter().map(|c| c.lane + 1).max().unwrap_or(1)).clamp(1, MAX_VIDEO_LANES)
+    }
+    /// Grupo de un clip (de audio o de video).
+    pub fn group_of(&self, id: u32) -> Option<u32> {
+        self.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).and_then(|c| c.group).or_else(|| self.video_clips.iter().find(|v| v.id == id).and_then(|v| v.group))
+    }
+    /// Amplía una selección con todos los clips de sus grupos.
+    pub fn expand_groups(&self, ids: &std::collections::BTreeSet<u32>) -> std::collections::BTreeSet<u32> {
+        let groups: std::collections::BTreeSet<u32> = ids.iter().filter_map(|i| self.group_of(*i)).collect();
+        let mut out = ids.clone();
+        if groups.is_empty() {
+            return out;
+        }
+        out.extend(self.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.group.is_some_and(|g| groups.contains(&g))).map(|c| c.id));
+        out.extend(self.video_clips.iter().filter(|v| v.group.is_some_and(|g| groups.contains(&g))).map(|v| v.id));
+        out
+    }
+    /// Audio enlazado de un video: solo si siguen en el mismo grupo (U los separa).
+    pub fn linked_audio(&self, v: &VideoClip) -> Option<u32> {
+        let ac = v.audio_clip?;
+        let g = v.group?;
+        self.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).filter(|c| c.group == Some(g)).map(|c| c.id)
     }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
@@ -319,7 +344,7 @@ impl Project {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);
                 let cid = p.alloc_id();
-                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0 });
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None });
             }
             p.tracks.push(t);
         }

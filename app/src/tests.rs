@@ -240,7 +240,7 @@ fn pegar_video_enlaza_con_su_audio_pegado() {
     let mut c = AppContext::default();
     c.mode = crate::core::context::EditMode::NonDestructive;
     let ac = p.tracks[0].clips[0].id;
-    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: p.tracks[0].clips[0].start, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 1 });
+    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: p.tracks[0].clips[0].start, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 1, group: None });
     c.multi = [ac, 901].into_iter().collect();
     call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).unwrap();
     c.playhead = 30.0;
@@ -251,6 +251,69 @@ fn pegar_video_enlaza_con_su_audio_pegado() {
     let new_audio = v.audio_clip.expect("enlazado al audio pegado");
     assert_ne!(new_audio, ac);
     assert!(p.tracks.iter().flat_map(|t| t.clips.iter()).any(|c| c.id == new_audio && (c.start - 30.0).abs() < 1e-9));
+}
+
+#[test]
+fn grupos_mover_varios_dividir_y_migrar_sesion() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    let ac = p.tracks[0].clips[0].id;
+    let (a_start, a_len) = (p.tracks[0].clips[0].start, p.tracks[0].clips[0].len);
+    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: a_start, offset: 0.0, len: a_len, src_len: a_len + 5.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 0, group: None });
+    // Sin grupo, el video no arrastra su audio: se mueve solo.
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": 901, "start": a_start + 1.0})).unwrap();
+    assert_eq!(p.tracks[0].clips[0].start, a_start);
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": 901, "start": a_start})).unwrap();
+    // G agrupa la selección; seleccionar uno selecciona al otro.
+    c.multi = [ac, 901].into_iter().collect();
+    call(&reg, &mut p, &mut c, "core.edit.group", json!({})).unwrap();
+    let g = p.video_clips[0].group.expect("grupo");
+    assert_eq!(p.tracks[0].clips[0].group, Some(g));
+    c.multi.clear();
+    c.selected_video_clip = Some(901);
+    assert!(p.expand_groups(&c.selected_ids()).contains(&ac));
+    // Mover la selección mueve los dos lo mismo, y no baja de cero.
+    call(&reg, &mut p, &mut c, "core.edit.move_selection", json!({"clip": 901, "start": a_start + 2.0})).unwrap();
+    assert!((p.video_clips[0].start - (a_start + 2.0)).abs() < 1e-9 && (p.tracks[0].clips[0].start - (a_start + 2.0)).abs() < 1e-9);
+    call(&reg, &mut p, &mut c, "core.edit.move_selection", json!({"clip": 901, "start": -50.0})).unwrap();
+    assert!(p.video_clips[0].start >= 0.0 && (p.video_clips[0].start - p.tracks[0].clips[0].start).abs() < 1e-9);
+    // Dividir el grupo: las mitades derechas forman un grupo nuevo (independiente de las izquierdas).
+    let s0 = p.video_clips[0].start;
+    c.playhead = s0 + a_len / 2.0;
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": s0 + a_len / 2.0})).unwrap();
+    assert_eq!(p.video_clips.len(), 2);
+    let (vl, vr) = (p.video_clips[0].clone(), p.video_clips[1].clone());
+    assert_eq!(vl.group, Some(g));
+    assert!(vr.group.is_some() && vr.group != vl.group);
+    let ar = p.tracks[0].clips.iter().find(|c| Some(c.id) == vr.audio_clip).unwrap();
+    assert_eq!(ar.group, vr.group);
+    // U separa: el video ya no arrastra su audio.
+    c.multi.clear();
+    c.selected_video_clip = Some(vl.id);
+    call(&reg, &mut p, &mut c, "core.edit.ungroup", json!({})).unwrap();
+    assert!(p.video_clips[0].group.is_none());
+    assert!(call(&reg, &mut p, &mut c, "core.edit.ungroup", json!({})).is_err());
+    // Sesiones sin grupos (antiguas) se abren con el video agrupado a su audio.
+    let mut old = small_project();
+    let ac0 = old.tracks[0].clips[0].id;
+    old.video_clips.push(crate::core::project::VideoClip { id: 902, title: "v".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac0), lane: 0, group: None });
+    let path = tmp_path("grupos_old.lwx");
+    crate::core::session::save(&path, &old).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.video_clips[0].group, Some(902));
+    assert_eq!(q.tracks[0].clips[0].group, Some(902));
+    // Pegar un grupo crea un grupo nuevo.
+    let mut p2 = q;
+    c.multi.clear();
+    c.selected_video_clip = Some(902);
+    call(&reg, &mut p2, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 40.0;
+    call(&reg, &mut p2, &mut c, "core.edit.paste", json!({})).unwrap();
+    assert_eq!(p2.video_clips.len(), 2);
+    assert!(p2.video_clips[1].group.is_some() && p2.video_clips[1].group != Some(902));
 }
 
 #[test]
@@ -283,6 +346,7 @@ fn video_importar_mover_guardar_y_quitar() {
         assert_eq!((vc.start, vc.width, vc.height), (0.0, 320, 180));
         assert!((vc.len - 2.0).abs() < 0.2 && (vc.fps - 30.0).abs() < 0.01);
         let ac = vc.audio_clip.expect("audio enlazado");
+        assert!(vc.group.is_some(), "el video importado queda agrupado con su audio");
         let find_audio = |p: &Project| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).cloned().unwrap();
         let a0 = find_audio(&p);
         assert_eq!(a0.start, vc.start);
@@ -322,7 +386,7 @@ fn video_importar_mover_guardar_y_quitar() {
 #[test]
 fn sesion_rechaza_clips_de_video_invalidos() {
     let mut p = small_project();
-    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None, lane: 0 });
+    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None, lane: 0, group: None });
     let path = tmp_path("vclip_ok.lwx");
     crate::core::session::save(&path, &p).unwrap();
     assert!(crate::core::session::load(&path).is_ok());

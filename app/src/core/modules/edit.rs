@@ -1,7 +1,7 @@
 //! Edición de clips al estilo Vegas Pro (Fase 1, Issue #55): selección múltiple, borrar,
 //! copiar / cortar / pegar, renombrar y mute / solo rápidos de la pista seleccionada.
 
-use super::{s, u};
+use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::context::{ClipItem, EditMode};
 use crate::core::project::MAX_VIDEO_LANES;
@@ -9,8 +9,13 @@ use crate::core::project::MAX_VIDEO_LANES;
 pub struct EditModule;
 
 /// Copia los clips seleccionados al portapapeles de la aplicación.
+/// Selección real: la marcada más los demás clips de sus grupos.
+fn selection(cx: &OpCx) -> std::collections::BTreeSet<u32> {
+    cx.project.expand_groups(&cx.ctx.selected_ids())
+}
+
 fn copy_selection(cx: &mut OpCx) -> usize {
-    let ids = cx.ctx.selected_ids();
+    let ids = selection(cx);
     let mut items = vec![];
     for t in &cx.project.tracks {
         for c in t.clips.iter().filter(|c| ids.contains(&c.id)) {
@@ -28,7 +33,7 @@ fn copy_selection(cx: &mut OpCx) -> usize {
 }
 
 fn delete_selection(cx: &mut OpCx) -> usize {
-    let ids = cx.ctx.selected_ids();
+    let ids = selection(cx);
     let mut n = 0;
     for t in cx.project.tracks.iter_mut() {
         let before = t.clips.len();
@@ -41,6 +46,16 @@ fn delete_selection(cx: &mut OpCx) -> usize {
     cx.ctx.multi.clear();
     cx.ctx.selected_clip = None;
     cx.ctx.selected_video_clip = None;
+    n
+}
+
+/// Grupo nuevo para los clips pegados (uno por cada grupo copiado).
+fn new_group(cx: &mut OpCx, map: &mut Vec<(u32, u32)>, old: u32) -> u32 {
+    if let Some(m) = map.iter().find(|m| m.0 == old) {
+        return m.1;
+    }
+    let n = cx.project.alloc_id();
+    map.push((old, n));
     n
 }
 
@@ -100,6 +115,7 @@ impl Addon for EditModule {
             let at = cx.ctx.playhead.max(0.0);
             let fallback = cx.ctx.selected_track.filter(|t| cx.project.track(*t).is_some()).or(cx.project.tracks.first().map(|t| t.id)).ok_or("no hay pistas")?;
             let mut map: Vec<(u32, u32)> = vec![];
+            let mut gmap: Vec<(u32, u32)> = vec![];
             let mut new_ids = vec![];
             let mut end: f64 = 0.0;
             // Audio primero, para poder enlazar el video pegado con su audio pegado.
@@ -110,6 +126,7 @@ impl Addon for EditModule {
                     let mut c = clip.clone();
                     c.id = nid;
                     c.start = at + (clip.start - base);
+                    c.group = c.group.map(|g| new_group(cx, &mut gmap, g));
                     end = end.max(c.end());
                     cx.project.track_mut(tid).ok_or("pista inexistente")?.clips.push(c);
                     map.push((clip.id, nid));
@@ -126,6 +143,7 @@ impl Addon for EditModule {
                     v.id = nid;
                     v.start = at + (clip.start - base);
                     v.lane = v.lane.min(MAX_VIDEO_LANES - 1);
+                    v.group = v.group.map(|g| new_group(cx, &mut gmap, g));
                     v.audio_clip = clip.audio_clip.and_then(|a| map.iter().find(|m| m.0 == a).map(|m| m.1));
                     end = end.max(v.end());
                     cx.project.video_clips.push(v);
@@ -138,6 +156,85 @@ impl Addon for EditModule {
             cx.ctx.selected_video_clip = None;
             cx.ctx.multi = new_ids.iter().copied().collect();
             Ok(format!("{} clip(s) pegado(s) en el cabezal", new_ids.len()))
+        }).category("Selección"))?;
+
+        r.operator(op("group", "Agrupar clips", |cx, _| {
+            let ids = selection(cx);
+            if ids.len() < 2 {
+                return Err("Selecciona al menos dos clips para agruparlos".into());
+            }
+            let g = cx.project.alloc_id();
+            for t in cx.project.tracks.iter_mut() {
+                for c in t.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                    c.group = Some(g);
+                }
+            }
+            for v in cx.project.video_clips.iter_mut().filter(|v| ids.contains(&v.id)) {
+                v.group = Some(g);
+            }
+            cx.ctx.multi = ids.clone();
+            Ok(format!("{} clips agrupados", ids.len()))
+        }).category("Selección").shortcut("G"))?;
+
+        r.operator(op("ungroup", "Desagrupar clips", |cx, _| {
+            let ids = selection(cx);
+            let mut n = 0;
+            for t in cx.project.tracks.iter_mut() {
+                for c in t.clips.iter_mut().filter(|c| ids.contains(&c.id) && c.group.is_some()) {
+                    c.group = None;
+                    n += 1;
+                }
+            }
+            for v in cx.project.video_clips.iter_mut().filter(|v| ids.contains(&v.id) && v.group.is_some()) {
+                v.group = None;
+                n += 1;
+            }
+            if n == 0 {
+                return Err("La selección no tiene clips agrupados".into());
+            }
+            // Los clips quedan seleccionados pero ya independientes.
+            cx.ctx.multi = ids;
+            Ok(format!("{n} clips desagrupados"))
+        }).category("Selección").shortcut("U"))?;
+
+        // Mueve toda la selección (con sus grupos) llevando `clip` a `start`; los demás van con el mismo desplazamiento.
+        r.operator(op("move_selection", "Mover clips seleccionados", |cx, a| {
+            let anchor = u(a, "clip").ok_or("falta el clip")?;
+            let mut want = f(a, "start").filter(|v| v.is_finite()).ok_or("falta el inicio")?;
+            if cx.ctx.snap {
+                want = super::multitrack::snap_time(cx.project.session_len(), want);
+            }
+            let mut ids = selection(cx);
+            ids.insert(anchor);
+            let ids = cx.project.expand_groups(&ids);
+            let cur = cx.project.tracks.iter().flat_map(|t| t.clips.iter().map(|c| (c.id, c.start))).chain(cx.project.video_clips.iter().map(|v| (v.id, v.start)));
+            let (mut anchor_start, mut min_start) = (None, f64::MAX);
+            for (id, st) in cur {
+                if ids.contains(&id) {
+                    min_start = min_start.min(st);
+                    if id == anchor {
+                        anchor_start = Some(st);
+                    }
+                }
+            }
+            let anchor_start = anchor_start.ok_or("el clip ya no existe")?;
+            // Ningún clip puede quedar antes de 0.
+            let delta = (want - anchor_start).max(-min_start);
+            if delta.abs() < 1e-12 {
+                return Ok(String::new());
+            }
+            for t in cx.project.tracks.iter_mut() {
+                for c in t.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+                    c.start += delta;
+                }
+            }
+            for v in cx.project.video_clips.iter_mut().filter(|v| ids.contains(&v.id)) {
+                v.start += delta;
+            }
+            let end = cx.project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| ids.contains(&c.id)).map(|c| c.end())).chain(cx.project.video_clips.iter().filter(|v| ids.contains(&v.id)).map(|v| v.end())).fold(0.0, f64::max);
+            let need = (end / cx.project.bar_len()).ceil() as u32;
+            cx.project.bars = cx.project.bars.max(need.min(1024));
+            Ok(format!("{} clip(s) movido(s)", ids.len()))
         }).category("Selección"))?;
 
         r.operator(op("rename_start", "Renombrar clip", |cx, _| {

@@ -140,7 +140,7 @@ impl Addon for MultitrackModule {
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
-                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None });
                 }
                 if sequence {
                     start += len;
@@ -168,7 +168,7 @@ impl Addon for MultitrackModule {
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
             let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
-            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
             Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
@@ -211,7 +211,8 @@ impl Addon for MultitrackModule {
                     done.push((c, new_id));
                 }
             }
-            let vids: Vec<(u32, Option<u32>)> = cx.project.video_clips.iter().filter(|v| at > v.start && at < v.end()).filter_map(|v| match v.audio_clip.and_then(|ac| done.iter().find(|d| d.0 == ac)) {
+            let mut rights: Vec<u32> = done.iter().map(|d| d.1).collect();
+            let vids: Vec<(u32, Option<u32>)> = cx.project.video_clips.iter().filter(|v| at > v.start && at < v.end()).filter_map(|v| match cx.project.linked_audio(v).and_then(|ac| done.iter().find(|d| d.0 == ac)) {
                 Some(d) => Some((v.id, Some(d.1))),
                 None if all => Some((v.id, None)),
                 None => None,
@@ -221,10 +222,13 @@ impl Addon for MultitrackModule {
                     Some(id) => super::video::AudioSplit::Done(id),
                     None => super::video::AudioSplit::Do,
                 };
-                if super::video::split_video(cx, vid, at, mode) {
+                if let Some(r) = super::video::split_video(cx, vid, at, mode) {
                     n += 1;
+                    // La parte derecha del audio ya está en `rights`; solo se suma el video.
+                    rights.push(r[0]);
                 }
             }
+            super::video::regroup_rights(cx, &rights);
             if n == 0 {
                 return Err("Coloca el cabezal sobre un clip para dividirlo".into());
             }

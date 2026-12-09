@@ -18,14 +18,15 @@ pub(super) enum AudioSplit {
 }
 
 /// Divide un clip de video en `at` (segundos de la sesión) junto con su audio enlazado.
-pub(super) fn split_video(cx: &mut crate::api::OpCx, vid: u32, at: f64, audio: AudioSplit) -> bool {
-    let Some(i) = cx.project.video_clips.iter().position(|c| c.id == vid) else { return false };
+pub(super) fn split_video(cx: &mut crate::api::OpCx, vid: u32, at: f64, audio: AudioSplit) -> Option<Vec<u32>> {
+    let i = cx.project.video_clips.iter().position(|c| c.id == vid)?;
     let c = cx.project.video_clips[i].clone();
     let min = (1.0 / c.fps).max(0.01);
     if at <= c.start + min || at >= c.end() - min || cx.project.video_clips.len() >= 4096 {
-        return false;
+        return None;
     }
-    let right_audio = match (audio, c.audio_clip) {
+    let linked = cx.project.linked_audio(&c);
+    let right_audio = match (audio, linked) {
         (AudioSplit::Done(id), _) => Some(id),
         (AudioSplit::Do, Some(ac)) => {
             let track = cx.project.tracks.iter().find(|t| t.clips.iter().any(|x| x.id == ac)).map(|t| t.id);
@@ -41,9 +42,36 @@ pub(super) fn split_video(cx: &mut crate::api::OpCx, vid: u32, at: f64, audio: A
     right.offset = c.offset + left;
     right.len = c.len - left;
     right.audio_clip = right_audio;
+    let mut rights = vec![right.id];
+    rights.extend(right_audio);
     cx.project.video_clips[i].len = left;
     cx.project.video_clips.insert(i + 1, right);
-    true
+    Some(rights)
+}
+
+/// Las partes derechas de una división forman grupos nuevos (una por cada grupo de origen),
+/// para que mover la mitad izquierda no arrastre a la derecha.
+pub(super) fn regroup_rights(cx: &mut crate::api::OpCx, rights: &[u32]) {
+    let mut map: Vec<(u32, u32)> = vec![];
+    for id in rights {
+        let Some(old) = cx.project.group_of(*id) else { continue };
+        let new = match map.iter().find(|m| m.0 == old) {
+            Some(m) => m.1,
+            None => {
+                let n = cx.project.alloc_id();
+                map.push((old, n));
+                n
+            }
+        };
+        for t in cx.project.tracks.iter_mut() {
+            if let Some(c) = t.clips.iter_mut().find(|c| c.id == *id) {
+                c.group = Some(new);
+            }
+        }
+        if let Some(v) = cx.project.video_clips.iter_mut().find(|v| v.id == *id) {
+            v.group = Some(new);
+        }
+    }
 }
 
 impl Addon for VideoModule {
@@ -82,6 +110,7 @@ impl Addon for VideoModule {
             cx.project.bars = cx.project.bars.max(need.min(1024));
 
             // Audio del video: medio nuevo + pista nueva + clip alineado al video.
+            let gid = cx.project.alloc_id();
             let mut audio_clip = None;
             let mut audio_note = d.audio_note;
             if let Some((l, r)) = d.audio {
@@ -97,7 +126,7 @@ impl Addon for VideoModule {
                     let tid = cx.project.alloc_id();
                     let cid = cx.project.alloc_id();
                     let len = dur.min(cx.project.session_len() - start).max(0.1);
-                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 }] });
+                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: Some(gid) }] });
                     cx.ctx.selected_track = Some(tid);
                     audio_clip = Some(cid);
                 }
@@ -113,7 +142,7 @@ impl Addon for VideoModule {
             };
             cx.project.video_lanes = cx.project.video_lanes.max(lane + 1);
             let id = cx.project.alloc_id();
-            cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip, lane });
+            cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip, lane, group: audio_clip.map(|_| gid) });
             cx.ctx.selected_video_clip = Some(id);
             Ok(format!("Video importado en {start:.2} s: {}×{} a {:.3} fps, {:.1} s ({}){audio_note}", info.width, info.height, info.fps, info.duration, info.codec))
         }).category("Video"))?;
@@ -154,7 +183,8 @@ impl Addon for VideoModule {
             new_start = new_start.clamp(0.0, (session - c.len).max(0.0));
             let delta = new_start - c.start;
             c.start = new_start;
-            let linked = c.audio_clip;
+            let vclone = c.clone();
+            let linked = cx.project.linked_audio(&vclone);
             // El audio enlazado se mueve lo mismo, para que sigan sincronizados.
             if let Some(ac) = linked {
                 for t in cx.project.tracks.iter_mut() {
@@ -173,7 +203,15 @@ impl Addon for VideoModule {
                 Some(c) => vec![c],
                 None => cx.project.video_clips.iter().filter(|c| at > c.start && at < c.end()).map(|c| c.id).collect(),
             };
-            let n = ids.into_iter().filter(|id| split_video(cx, *id, at, AudioSplit::Do)).count();
+            let mut rights = vec![];
+            let mut n = 0;
+            for id in ids {
+                if let Some(r) = split_video(cx, id, at, AudioSplit::Do) {
+                    n += 1;
+                    rights.extend(r);
+                }
+            }
+            regroup_rights(cx, &rights);
             if n == 0 {
                 return Err("Coloca el cabezal sobre un clip de video para dividirlo".into());
             }
@@ -190,7 +228,7 @@ impl Addon for VideoModule {
             }
             let v = cx.project.video_clips.iter().find(|c| c.id == id).ok_or("el clip de video ya no existe")?.clone();
             let min = (1.0 / v.fps).max(0.05);
-            let ac = v.audio_clip;
+            let ac = cx.project.linked_audio(&v);
             let audio = ac.and_then(|ac| cx.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).cloned());
             let afile_len = audio.as_ref().and_then(|c| cx.project.file(c.file)).map(|f| f.duration());
             // delta = cuánto se mueve el borde (segundos).

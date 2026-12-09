@@ -63,10 +63,15 @@ fn thumbs_for(ui: &egui::Ui, c: &VideoClip) -> Thumbs {
 }
 
 /// Ctrl+clic: añade o quita un clip de la selección múltiple (la selección principal pasa a ella).
-fn toggle_multi(cx: &mut EditorCx, id: u32) {
-    let mut set = cx.ctx.selected_ids();
-    if !set.remove(&id) {
-        set.insert(id);
+fn toggle_multi(cx: &mut EditorCx, project: &crate::core::project::Project, id: u32) {
+    let mut set = project.expand_groups(&cx.ctx.selected_ids());
+    let members = project.expand_groups(&std::iter::once(id).collect());
+    if members.iter().all(|m| set.contains(m)) {
+        for m in &members {
+            set.remove(m);
+        }
+    } else {
+        set.extend(members);
     }
     cx.ctx.selected_clip = None;
     cx.ctx.selected_video_clip = None;
@@ -305,6 +310,8 @@ impl Editor for MultitrackEditor {
         p.rect_filled(left, CornerRadius::ZERO, theme::CARBON);
         p.line_segment([pos2(left.max.x - 0.5, ruler_y), pos2(left.max.x - 0.5, full.max.y)], Stroke::new(1.0, theme::cream_a(0.15)));
 
+        // Selección real (con los grupos): se resalta y se mueve toda junta.
+        let sel_set = project.expand_groups(&cx.ctx.selected_ids());
         let drag_id = ui.id().with("mt-clip-drag");
         let mut drag: Option<ClipDrag> = ui.ctx().data(|d| d.get_temp(drag_id));
         let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -343,7 +350,7 @@ impl Editor for MultitrackEditor {
                 }
                 let lr = lane_rect(c.lane.min(nlanes - 1));
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 4.0), pos2(x1.max(x0 + 4.0), lr.max.y - 4.0));
-                draw_video_clip(&pl, ui, r, c, cx.ctx.selected_video_clip == Some(c.id) || cx.ctx.multi.contains(&c.id));
+                draw_video_clip(&pl, ui, r, c, sel_set.contains(&c.id));
             }
             let lane_at = |y: f32| (nlanes as i32 - 1 - ((y - vy) / VIDEO_H).floor() as i32).clamp(0, nlanes as i32 - 1) as u32;
             let vresp = ui.interact(vlr.intersect(lanes), ui.id().with("video-lane"), Sense::click_and_drag());
@@ -371,7 +378,11 @@ impl Editor for MultitrackEditor {
             if vresp.drag_started() && !razor {
                 if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
                     if let Some((c, edge)) = vhit(o) {
-                        cx.ctx.selected_video_clip = Some(c.id);
+                        if !sel_set.contains(&c.id) || edge.is_some() {
+                            cx.ctx.multi.clear();
+                            cx.ctx.selected_clip = None;
+                            cx.ctx.selected_video_clip = Some(c.id);
+                        }
                         vdrag = Some(VideoDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("vmove-{}-{:.3}", c.id, ui.input(|i| i.time)), edge });
                     }
                 }
@@ -383,7 +394,7 @@ impl Editor for MultitrackEditor {
                             cx.ctx.selected_video_clip = Some(c.id);
                             cx.invoke("core.video.split", json!({"clip": c.id, "time": tm.t(pp.x)}));
                         }
-                        Some((c, _)) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, c.id),
+                        Some((c, _)) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, project, c.id),
                         Some((c, _)) => {
                             cx.ctx.multi.clear();
                             cx.ctx.selected_video_clip = Some(c.id);
@@ -403,6 +414,7 @@ impl Editor for MultitrackEditor {
                 if ui.input(|i| i.pointer.primary_down()) {
                     match d.edge {
                         Some(e) => cx.invoke_coalesced("core.video.trim", json!({"clip": d.clip, "edge": e, "time": tm.t(pp.x)}), d.key.clone()),
+                        None if sel_set.len() > 1 && sel_set.contains(&d.clip) => cx.invoke_coalesced("core.edit.move_selection", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab}), d.key.clone()),
                         None => cx.invoke_coalesced("core.video.move_clip", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab, "lane": lane_at(pp.y)}), d.key.clone()),
                     }
                 } else {
@@ -464,7 +476,7 @@ impl Editor for MultitrackEditor {
                     continue;
                 }
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
-                let sel = cx.ctx.selected_clip == Some((t.id, c.id)) || cx.ctx.multi.contains(&c.id);
+                let sel = sel_set.contains(&c.id);
                 draw_clip(&pl, cx, r, c, t, sel, audible);
             }
             // Interacción del carril
@@ -480,7 +492,11 @@ impl Editor for MultitrackEditor {
             if lresp.drag_started() && cx.ctx.tool != Tool::Razor {
                 if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
                     if let Some(c) = hit(o) {
-                        cx.ctx.selected_clip = Some((t.id, c.id));
+                        if !sel_set.contains(&c.id) {
+                            cx.ctx.multi.clear();
+                            cx.ctx.selected_video_clip = None;
+                            cx.ctx.selected_clip = Some((t.id, c.id));
+                        }
                         cx.ctx.selected_track = Some(t.id);
                         drag = Some(ClipDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("move-{}-{:.3}", c.id, ui.input(|i| i.time)) });
                     }
@@ -492,7 +508,7 @@ impl Editor for MultitrackEditor {
                         Some(c) if cx.ctx.tool == Tool::Razor => {
                             cx.invoke("core.mt.split", json!({"track": t.id, "clip": c.id, "time": tm.t(pp.x)}));
                         }
-                        Some(c) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, c.id),
+                        Some(c) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, project, c.id),
                         Some(c) => {
                             cx.ctx.multi.clear();
                             cx.ctx.selected_clip = Some((t.id, c.id));
@@ -516,7 +532,9 @@ impl Editor for MultitrackEditor {
         if let (Some(d), Some(pp)) = (&drag, pointer) {
             if ui.input(|i| i.pointer.primary_down()) {
                 let track_now = project.tracks.iter().find(|t| t.clips.iter().any(|c| c.id == d.clip)).map(|t| t.id);
-                if let Some(tid) = track_now {
+                if sel_set.len() > 1 && sel_set.contains(&d.clip) {
+                    cx.invoke_coalesced("core.edit.move_selection", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab}), d.key.clone());
+                } else if let Some(tid) = track_now {
                     let to = row_rects.iter().find(|(_, r)| pp.y >= r.min.y && pp.y < r.max.y).map(|(id, _)| *id).unwrap_or(tid);
                     let start = tm.t(pp.x) - d.grab;
                     cx.invoke_coalesced("core.mt.move_clip", json!({"track": tid, "clip": d.clip, "start": start, "to_track": to}), d.key.clone());
