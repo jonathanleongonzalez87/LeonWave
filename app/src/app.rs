@@ -605,7 +605,48 @@ impl LeonWaveApp {
     }
 
     /// Reemplaza la sesión actual: contexto, historial y cachés vuelven a empezar.
+    /// Importación de video en segundo plano: aplica lo que terminó (un paso deshacible por video),
+    /// lanza el siguiente de la cola y dibuja el progreso con su botón de cancelar.
+    fn video_import_tick(&mut self, ctx: &egui::Context, now: f64) {
+        loop {
+            self.ctx.video_import.poll();
+            if !self.ctx.video_import.has_ready() {
+                break;
+            }
+            self.run(Invocation { op: "core.video.apply".into(), args: json!({}), coalesce: None }, now);
+        }
+        self.ctx.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames()));
+        for e in self.ctx.video_import.take_errors() {
+            self.log.push(LogKind::Warn, e.clone());
+            self.toast(e, now);
+        }
+        let Some(st) = self.ctx.video_import.status() else { return };
+        let mut cancel = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("video-import")).fixed_pos(pos2(screen.max.x - 16.0, screen.max.y - 84.0)).pivot(Align2::RIGHT_BOTTOM).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::cream_a(0.2))).inner_margin(Margin::symmetric(12, 8)).corner_radius(6.0).show(ui, |ui| {
+                ui.set_width(260.0);
+                let more = if st.queued > 0 { format!(" (+{} en cola)", st.queued) } else { String::new() };
+                ui.label(RichText::new(format!("Importando video: {}{more}", st.label)).size(11.0).color(theme::CREAM));
+                let bar = match st.fraction {
+                    Some(fr) => egui::ProgressBar::new(fr).text(format!("Extrayendo audio {:.0} %", fr * 100.0)),
+                    None => egui::ProgressBar::new(0.0).text("Analizando el archivo…"),
+                };
+                ui.add(bar);
+                if theme::button(ui, "Cancelar", false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.ctx.video_import.cancel_all();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
     fn replace_session(&mut self, project: Project, path: Option<PathBuf>) {
+        // Un video a medio importar pertenece a la sesión anterior.
+        self.ctx.video_import.cancel_all();
         self.ctx.playing = false;
         self.ctx.recording = false;
         self.ctx.active_file = project.files.first().map(|f| f.id).unwrap_or(0);
@@ -1575,6 +1616,8 @@ impl eframe::App for LeonWaveApp {
             self.transport_bar(ui);
         });
         }
+
+        self.video_import_tick(ctx, now);
 
         let mut actions = vec![];
         let mut faults = vec![];

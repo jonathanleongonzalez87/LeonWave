@@ -39,6 +39,8 @@ pub struct AppContext {
     pub snap: bool,
     /// Área de video a pantalla completa (la ventana entera muestra solo el video).
     pub video_fullscreen: Option<u32>,
+    /// Importación de video en segundo plano (cola, progreso y resultados por aplicar).
+    pub video_import: super::video_import::VideoImport,
     /// Archivo de origen de cada medio (para «Guardar» en Edición de Onda).
     pub paths: HashMap<u32, PathBuf>,
     /// Versión del archivo en el último guardado: distinta de la actual = cambios sin guardar.
@@ -72,6 +74,7 @@ impl Default for AppContext {
             tool: Tool::Select,
             snap: true,
             video_fullscreen: None,
+            video_import: Default::default(),
             paths: HashMap::new(),
             saved: HashMap::new(),
             src: HashMap::new(),

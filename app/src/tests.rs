@@ -41,6 +41,84 @@ fn normalize_hits_target_and_undo_restores() {
     assert!((dsp::lin_to_db(dsp::peak(f, 0, f.len())) + 1.0).abs() > 0.5);
 }
 
+/// Espera a que termine la cola de importación de video y aplica cada resultado, como hace la interfaz.
+fn drain_video_import(reg: &Registry, p: &mut Project, c: &mut AppContext) -> Vec<Result<String, String>> {
+    let mut out = vec![];
+    let t0 = std::time::Instant::now();
+    while c.video_import.is_busy() {
+        assert!(t0.elapsed().as_secs() < 60, "la importación no terminó");
+        c.video_import.poll();
+        while c.video_import.has_ready() {
+            out.push(call(reg, p, c, "core.video.apply", json!({})));
+        }
+        c.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(p.loaded_frames()));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    out
+}
+
+fn make_test_video(name: &str, secs: u32, audio: bool) -> Option<std::path::PathBuf> {
+    let tools = crate::core::video::find_tools().ok()?;
+    let d = std::env::temp_dir().join("lw_video_ops");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join(name);
+    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+    cmd.args(["-y", "-v", "error", "-f", "lavfi", "-i"]).arg(format!("testsrc=size=320x180:rate=30:duration={secs}"));
+    if audio {
+        cmd.args(["-f", "lavfi", "-i"]).arg(format!("sine=frequency=440:duration={secs}"));
+    }
+    cmd.args(["-pix_fmt", "yuv420p"]);
+    if audio {
+        cmd.arg("-shortest");
+    }
+    assert!(cmd.arg(&f).status().map(|s| s.success()).unwrap_or(false));
+    Some(f)
+}
+
+#[test]
+fn video_importar_en_cola_aplica_un_paso_y_se_cancela() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.snap = false;
+    let (Some(f1), Some(f2)) = (make_test_video("q1.mp4", 2, true), make_test_video("q2.mp4", 1, false)) else { return };
+    // `open` no toca el proyecto: solo encola, y no es deshacible.
+    let before = (p.tracks.len(), p.video_clips.len());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap().contains("Importando"));
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f2.to_string_lossy(), "start": 5.0})).unwrap().contains("cola"));
+    assert_eq!((p.tracks.len(), p.video_clips.len()), before);
+    let res = drain_video_import(&reg, &mut p, &mut c);
+    assert_eq!(res.len(), 2, "{res:?}");
+    assert!(res.iter().all(|r| r.is_ok()), "{res:?}");
+    assert_eq!(p.video_clips.len(), 2);
+    assert_eq!(p.tracks.len(), before.0 + 1, "solo el video con audio crea pista");
+    assert!(res[1].as_ref().unwrap().contains("no tiene audio"));
+    assert_eq!(p.video_clips[1].start, 5.0);
+    assert!(c.video_import.take_errors().is_empty());
+    // Sin nada listo, aplicar falla sin tocar nada.
+    assert!(call(&reg, &mut p, &mut c, "core.video.apply", json!({})).is_err());
+    // Cancelar: ni se aplica nada ni queda la cola.
+    let n = p.video_clips.len();
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    c.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET);
+    call(&reg, &mut p, &mut c, "core.video.cancel_import", json!({})).unwrap();
+    assert!(drain_video_import(&reg, &mut p, &mut c).is_empty());
+    assert_eq!(p.video_clips.len(), n);
+    assert!(!c.video_import.is_busy());
+    // Con la memoria agotada el video entra igual, sin audio.
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    c.video_import.start_next(0);
+    let t0 = std::time::Instant::now();
+    while !c.video_import.has_ready() && t0.elapsed().as_secs() < 30 {
+        c.video_import.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let msg = call(&reg, &mut p, &mut c, "core.video.apply", json!({})).unwrap();
+    assert!(msg.contains("sin audio"), "{msg}");
+    assert_eq!(p.video_clips.len(), n + 1);
+}
+
 #[test]
 fn video_importar_mover_guardar_y_quitar() {
     let (reg, _h, _l) = setup();
@@ -61,7 +139,8 @@ fn video_importar_mover_guardar_y_quitar() {
         assert!(ok);
         let (tracks0, files0) = (p.tracks.len(), p.files.len());
         c.snap = false;
-        let msg = call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        let msg = drain_video_import(&reg, &mut p, &mut c).remove(0).unwrap();
         assert!(msg.contains("320×180"), "{msg}");
         // Pista de video + audio extraído en una pista nueva, alineado.
         assert_eq!(p.video_clips.len(), 1);
@@ -90,6 +169,7 @@ fn video_importar_mover_guardar_y_quitar() {
         // Un segundo video va al cabezal.
         c.playhead = 10.0;
         call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        drain_video_import(&reg, &mut p, &mut c);
         assert_eq!(p.video_clips.len(), 2);
         assert_eq!(p.video_clips[1].start, 10.0);
         // Quitar el clip.

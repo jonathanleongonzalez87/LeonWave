@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,6 +208,11 @@ pub struct Frame {
 /// Extrae el audio de un video como estéreo f32 a `rate` Hz, con ffmpeg externo.
 /// Límites: tamaño según la duración declarada (más un margen) y tiempo máximo proporcional.
 pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
+    extract_audio_ex(tools, path, duration, rate, budget_frames, &AtomicBool::new(false), &Arc::new(AtomicUsize::new(0)))
+}
+
+/// Como `extract_audio`, con cancelación (mata ffmpeg) y progreso (cuadros de audio leídos).
+pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize, cancel: &AtomicBool, progress: &Arc<AtomicUsize>) -> Result<(Vec<f32>, Vec<f32>), String> {
     let path = validate_path(path)?;
     // Tope por duración declarada y por la memoria que le queda al proyecto: se aplica mientras se lee.
     let max_frames = ((((duration + 2.0) * rate as f64) as u64) as usize).min(budget_frames);
@@ -219,6 +225,7 @@ pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budge
     let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
     let mut out = child.stdout.take().ok_or("sin salida")?;
     // Se lee en bloques y se deentrelaza directo a L/R: no hay búfer intermedio del tamaño total.
+    let prog = progress.clone();
     let reader = std::thread::spawn(move || {
         let (mut l, mut r): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
         let mut chunk = vec![0u8; 64 * 1024];
@@ -244,12 +251,19 @@ pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budge
             }
             chunk.copy_within(whole..total, 0);
             carry = total - whole;
+            prog.store(l.len(), Ordering::Relaxed);
         }
         (l, r)
     });
     let limit = Duration::from_secs_f64((duration * 1.5 + 30.0).clamp(30.0, 600.0));
     let start = Instant::now();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err("importación cancelada".into());
+        }
         match child.try_wait() {
             Ok(Some(st)) => {
                 let (l, r) = reader.join().unwrap_or_default();
@@ -415,7 +429,6 @@ impl Drop for CancelOnDrop {
 }
 
 fn build_proxy(tools: &Tools, info: &VideoInfo, out: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<PathBuf, String> {
-    use std::sync::atomic::Ordering;
     let dir = out.parent().ok_or("sin carpeta de caché")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("no se pudo crear la caché: {e}"))?;
     // Temporal propio de este proceso: nunca se pisa con otro.

@@ -12,4 +12,5 @@ pub mod registry;
 pub mod session;
 pub mod synth;
 pub mod video;
+pub mod video_import;
 pub mod wav;
