@@ -735,6 +735,10 @@ impl LeonWaveApp {
                             f.sample_rate = r.rate;
                             f.stereo = true;
                             f.r = std::sync::Arc::new(vec![]);
+                            // Reserva para ~5 min: evita copias grandes de memoria en pleno registro.
+                            let (fl, fr) = f.channels_mut();
+                            fl.reserve(r.rate as usize * 300);
+                            fr.reserve(r.rate as usize * 300);
                         }
                         self.rec_file = Some(id);
                         self.rec_flush = now;

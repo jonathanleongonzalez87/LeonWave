@@ -14,6 +14,12 @@ impl Addon for TransportModule {
     }
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
         r.operator(op("play", "Reproducir / Pausar", |cx, _| {
+            // Con la grabación en curso, Espacio la detiene.
+            if cx.ctx.recording {
+                cx.ctx.recording = false;
+                cx.ctx.playing = false;
+                return Ok("Grabación detenida".into());
+            }
             cx.ctx.playing = !cx.ctx.playing;
             Ok(if cx.ctx.playing { "Reproduciendo" } else { "Pausa" }.into())
         }).ui_only().category("Transporte").shortcut("Space"))?;

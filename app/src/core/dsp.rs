@@ -186,11 +186,12 @@ pub struct Peaks {
 impl Peaks {
     /// Completa los picos de un archivo que solo creció al final (`f.grow`). Devuelve false si no aplica.
     pub fn extend(&mut self, f: &AudioFile) -> bool {
-        let Some((ver, old_len)) = f.grow else { return false };
-        if ver != self.version || old_len != self.len || f.len() < old_len {
+        // `grow` marca dónde empezó una racha de añadidos; unos picos hechos dentro de la racha siguen valiendo hasta su largo.
+        let Some((base_ver, _)) = f.grow else { return false };
+        if self.version < base_ver || f.len() < self.len {
             return false;
         }
-        let first = old_len / PEAK_BLOCK;
+        let first = self.len / PEAK_BLOCK;
         for v in [&mut self.min_l, &mut self.max_l, &mut self.min_r, &mut self.max_r] {
             v.truncate(first);
         }

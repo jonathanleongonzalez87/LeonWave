@@ -995,3 +995,38 @@ fn nuevo_audio_crea_archivo_vacio_donde_se_escribe_la_grabacion() {
     assert!(pk.max_l.iter().any(|v| *v > 0.2));
     // Deshacer quita el archivo vacío.
 }
+
+#[test]
+#[ignore]
+fn medir_costo_de_grabar_en_vivo() {
+    let mut f = crate::core::project::AudioFile::new(1, "x", [0, 0, 0], 48_000, vec![], Some(vec![]));
+    let mut caches = crate::core::caches::Caches::default();
+    let chunk: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.01).sin()).collect();
+    let (mut worst_a, mut worst_p) = (0.0f64, 0.0f64);
+    for i in 0..1500 {
+        let t = std::time::Instant::now();
+        f.append(&chunk, &chunk);
+        let a = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let _ = caches.peaks(&f);
+        let p = t.elapsed().as_secs_f64() * 1000.0;
+        worst_a = worst_a.max(a);
+        worst_p = worst_p.max(p);
+        if i % 500 == 499 {
+            println!("{} s: append {:.2} ms, peaks {:.2} ms", (i + 1) / 5, a, p);
+        }
+    }
+    println!("peor append {worst_a:.2} ms, peor peaks {worst_p:.2} ms");
+}
+
+#[test]
+fn espacio_detiene_la_grabacion() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::Destructive;
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    assert!(c.recording);
+    call(&reg, &mut p, &mut c, "core.transport.play", json!({})).unwrap();
+    assert!(!c.recording && !c.playing);
+}
