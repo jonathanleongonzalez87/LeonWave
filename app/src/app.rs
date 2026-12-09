@@ -762,7 +762,7 @@ impl LeonWaveApp {
             let (pl, pr) = r.take_peaks();
             self.ctx.rec_info = Some((r.seconds(), pl, pr));
             // Edición de Onda: lo capturado se escribe en el archivo cada ~0.2 s y se ve crecer.
-            if let (Some(id), true) = (self.rec_file, now - self.rec_flush > 0.2) {
+            if let (Some(id), true) = (self.rec_file, now - self.rec_flush > 0.015) {
                 self.rec_flush = now;
                 let (l, rr) = r.drain();
                 let room = crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames());
@@ -2020,7 +2020,7 @@ impl eframe::App for LeonWaveApp {
         }
         // Grabando: la onda y el tiempo se redibujan ~30 veces por segundo aunque no haya movimiento del ratón.
         if self.recorder.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint();
         }
 
         // Con cambios sin guardar, cerrar la ventana nunca cierra directo: solo la respuesta del aviso.
