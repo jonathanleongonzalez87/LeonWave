@@ -22,38 +22,6 @@ pub fn pill_at(p: &egui::Painter, pos: Pos2, text: &str, color: egui::Color32) -
 impl Editor for WaveformEditor {
     fn ui(&self, ui: &mut egui::Ui, cx: &mut EditorCx) {
         let project = cx.project;
-        // Grabando en Edición de Onda: se muestra la toma en vivo (los últimos 30 s, o toda si es más corta).
-        if let (crate::core::context::EditMode::Destructive, Some((secs, pl, pr)), Some(wave)) = (cx.ctx.mode, cx.ctx.rec_info, cx.ctx.rec_wave.clone()) {
-            let full = ui.available_rect_before_wrap();
-            ui.allocate_rect(full, Sense::hover());
-            let p = ui.painter_at(full);
-            p.rect_filled(full, CornerRadius::ZERO, theme::GRAPHITE900);
-            let head = Rect::from_min_size(full.min, vec2(full.width(), 28.0));
-            p.rect_filled(head, CornerRadius::ZERO, theme::with_a(theme::CARBON, 0.92));
-            let db = |v: f32| if v > 1e-5 { 20.0 * v.log10() } else { -99.0 };
-            p.text(pos2(head.min.x + 10.0, head.center().y), Align2::LEFT_CENTER, format!("● Grabando una toma nueva · {} · {:.0}/{:.0} dB", fmt_time(secs), db(pl), db(pr)), FontId::proportional(12.0), theme::RED);
-            let canvas = Rect::from_min_max(pos2(full.min.x, head.max.y), full.max);
-            let (cy, amp) = (canvas.center().y, canvas.height() * 0.45);
-            p.line_segment([pos2(canvas.min.x, cy), pos2(canvas.max.x, cy)], Stroke::new(1.0, theme::bronze_a(0.25)));
-            let block = crate::core::record::WAVE_BLOCK as f64 / cx.ctx.rec_rate.max(1) as f64;
-            let win = secs.max(1.0).min(30.0);
-            let t0 = (secs - win).max(0.0);
-            if let Ok(w) = wave.lock() {
-                let n = canvas.width() as usize;
-                for px in 0..n {
-                    let a = ((t0 + px as f64 / n as f64 * win) / block) as usize;
-                    let b = (((t0 + (px + 1) as f64 / n as f64 * win) / block).ceil() as usize).max(a + 1);
-                    let (mut mn, mut mx) = (0.0f32, 0.0f32);
-                    for v in w.iter().take(b.min(w.len())).skip(a) {
-                        mn = mn.min(v.0);
-                        mx = mx.max(v.1);
-                    }
-                    let x = canvas.min.x + px as f32 + 0.5;
-                    p.line_segment([pos2(x, cy - mx.min(1.0) * amp), pos2(x, cy - mn.max(-1.0) * amp + 0.5)], Stroke::new(1.0, theme::RED));
-                }
-            }
-            return;
-        }
         let Some(file) = project.file(cx.ctx.active_file) else {
             ui.centered_and_justified(|ui| ui.label("Abre un archivo desde «Archivos» para editarlo"));
             return;
@@ -86,7 +54,7 @@ impl Editor for WaveformEditor {
 
         // ---- Mapa de tiempo, regla y rueda ----
         let mut tm = TimeMap::new(canvas, cx.view, dur);
-        if cx.ctx.playing && (cx.ctx.playhead > tm.start + tm.visible || cx.ctx.playhead < tm.start) && cx.view.zoom > 1.0 {
+        if (cx.ctx.playing || cx.ctx.rec_info.is_some()) && (cx.ctx.playhead > tm.start + tm.visible || cx.ctx.playhead < tm.start) && cx.view.zoom > 1.0 {
             cx.view.scroll = (cx.ctx.playhead - tm.visible * 0.1).max(0.0);
             tm = TimeMap::new(canvas, cx.view, dur);
         }

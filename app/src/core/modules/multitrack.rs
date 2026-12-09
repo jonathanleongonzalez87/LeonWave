@@ -81,20 +81,6 @@ impl Addon for MultitrackModule {
             if cx.project.files.len() >= 4096 {
                 return Err("demasiados archivos en la sesión".into());
             }
-            if cx.ctx.mode == crate::core::context::EditMode::Destructive {
-                // Edición de Onda: la toma es un archivo nuevo para editar; no entra a la mezcla (eso es la Multipista).
-                let n = cx.project.files.len() + 1;
-                let fid = cx.project.alloc_id();
-                let color = PALETTE[cx.project.files.len() % PALETTE.len()];
-                let name = format!("Grabación {n}.wav");
-                let file = AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r));
-                let dur = file.duration();
-                cx.project.files.push(file);
-                cx.ctx.active_file = fid;
-                cx.ctx.selection = (0.0, 0.0);
-                cx.ctx.playhead = 0.0;
-                return Ok(format!("Grabación nueva «{name}» ({:.1} s){}", dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }));
-            }
             let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
             let n = cx.project.files.len() + 1;
             let fid = cx.project.alloc_id();

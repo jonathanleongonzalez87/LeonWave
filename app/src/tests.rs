@@ -965,16 +965,27 @@ fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
 }
 
 #[test]
-fn toma_en_edicion_de_onda_crea_archivo_nuevo_sin_tocar_la_mezcla() {
+fn nuevo_audio_crea_archivo_vacio_donde_se_escribe_la_grabacion() {
     let (reg, _h, _l) = setup();
     let mut p = small_project();
     let mut c = AppContext::default();
     c.mode = crate::core::context::EditMode::Destructive;
     let (files, clips) = (p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
-    let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone(), r: sine, truncated: false });
-    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    call(&reg, &mut p, &mut c, "core.wave.new_audio", json!({"rate": 44_100})).unwrap();
     assert_eq!(p.files.len(), files + 1);
-    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), clips, "no debe agregar clips a la mezcla");
-    assert_eq!(c.active_file, p.files.last().unwrap().id, "el archivo nuevo queda abierto para editar");
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), clips, "no toca la mezcla");
+    let id = c.active_file;
+    assert_eq!(id, p.files.last().unwrap().id);
+    assert_eq!(p.file(id).unwrap().len(), 0);
+    // Un archivo vacío no rompe los picos ni la duración; luego crece con lo grabado.
+    let mut caches = crate::core::caches::Caches::default();
+    let _ = caches.peaks(p.file(id).unwrap());
+    let f = p.file_mut(id).unwrap();
+    let (l, r) = f.channels_mut();
+    l.extend(std::iter::repeat(0.25f32).take(44_100));
+    r.extend(std::iter::repeat(0.25f32).take(44_100));
+    assert!((p.file(id).unwrap().duration() - 1.0).abs() < 1e-9);
+    let pk = caches.peaks(p.file(id).unwrap());
+    assert!(pk.max_l.iter().any(|v| *v > 0.2));
+    // Deshacer quita el archivo vacío.
 }

@@ -36,8 +36,8 @@ impl Addon for TransportModule {
                 return Err("Arma una pista para grabar (botón R de la pista)".into());
             }
             cx.ctx.recording = !cx.ctx.recording;
-            if cx.ctx.recording {
-                // Se oye el resto de la sesión mientras se graba.
+            if cx.ctx.recording && cx.ctx.mode == crate::core::context::EditMode::NonDestructive {
+                // En la Multipista se oye el resto de la sesión mientras se graba; en Edición de Onda se escribe sobre el archivo.
                 cx.ctx.playing = true;
             }
             Ok(if cx.ctx.recording { "Grabando…" } else { "Grabación detenida" }.into())

@@ -53,6 +53,9 @@ pub struct LeonWaveApp {
     drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
     recorder: Option<crate::core::record::Recorder>,
+    /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
+    rec_file: Option<u32>,
+    rec_flush: f64,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
     audio_prefs: AudioPrefs,
     audio_win: Option<(DeviceList, AudioPrefs, String)>,
@@ -157,6 +160,8 @@ impl LeonWaveApp {
             drop_ask: None,
             audio,
             recorder: None,
+            rec_file: None,
+            rec_flush: 0.0,
             audio_prefs,
             audio_win: None,
             mix_dirty: true,
@@ -719,6 +724,22 @@ impl LeonWaveApp {
             match crate::core::record::Recorder::start(&self.audio_prefs) {
                 Ok(r) => {
                     self.ctx.rec_start = self.ctx.playhead;
+                    if self.ctx.mode == EditMode::Destructive {
+                        // Como en Audition: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
+                        let empty = self.project.file(self.ctx.active_file).map(|f| f.len() == 0).unwrap_or(false);
+                        if !empty {
+                            self.run(Invocation { op: "core.wave.new_audio".into(), args: json!({"rate": r.rate}), coalesce: None }, now);
+                        }
+                        let id = self.ctx.active_file;
+                        if let Some(f) = self.project.file_mut(id) {
+                            f.sample_rate = r.rate;
+                            f.stereo = true;
+                            f.r = std::sync::Arc::new(vec![]);
+                        }
+                        self.rec_file = Some(id);
+                        self.rec_flush = now;
+                        self.ctx.playing = false;
+                    }
                     self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
                     self.ctx.rec_wave = Some(r.wave());
                     self.ctx.rec_rate = r.rate;
@@ -732,9 +753,28 @@ impl LeonWaveApp {
                 }
             }
         }
+        let mut low_mem = false;
         if let Some(r) = &self.recorder {
             let (pl, pr) = r.take_peaks();
             self.ctx.rec_info = Some((r.seconds(), pl, pr));
+            // Edición de Onda: lo capturado se escribe en el archivo cada ~0.2 s y se ve crecer.
+            if let (Some(id), true) = (self.rec_file, now - self.rec_flush > 0.2) {
+                self.rec_flush = now;
+                let (l, rr) = r.drain();
+                let room = crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames());
+                if l.len() > room {
+                    low_mem = true;
+                    self.ctx.recording = false;
+                }
+                if let Some(f) = self.project.file_mut(id) {
+                    if l.len() <= room {
+                        let (fl, fr) = f.channels_mut();
+                        fl.extend_from_slice(&l);
+                        fr.extend_from_slice(&rr);
+                    }
+                    self.ctx.playhead = f.duration();
+                }
+            }
             if r.is_full() || r.failed() {
                 if r.failed() {
                     self.toast("La entrada de audio se interrumpió; se guarda lo grabado", now);
@@ -744,8 +784,26 @@ impl LeonWaveApp {
         } else {
             self.ctx.rec_info = None;
         }
+        if low_mem {
+            self.toast("No hay memoria suficiente en la sesión: se detiene la grabación", now);
+        }
         if !self.ctx.recording {
-            if let Some(r) = self.recorder.take() {
+            if let (Some(r), Some(id)) = (self.recorder.take(), self.rec_file.take()) {
+                // Edición de Onda: lo que quedaba va al archivo y termina la grabación.
+                let take = r.finish();
+                self.ctx.rec_info = None;
+                self.ctx.rec_wave = None;
+                if let Some(f) = self.project.file_mut(id) {
+                    let (fl, fr) = f.channels_mut();
+                    fl.extend_from_slice(&take.l);
+                    fr.extend_from_slice(&take.r);
+                    self.ctx.playhead = f.duration();
+                    self.ctx.selection = (0.0, 0.0);
+                    let msg = format!("Grabación lista: «{}» ({:.1} s){}", f.name, f.duration(), if take.truncated { " · cortada en el tope de 10 min" } else { "" });
+                    self.log.push(LogKind::Info, msg.clone());
+                    self.toast(msg, now);
+                }
+            } else if let Some(r) = self.recorder.take() {
                 self.ctx.take = Some(r.finish());
                 self.ctx.rec_info = None;
                 self.ctx.rec_wave = None;
@@ -1372,6 +1430,10 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
                 if self.ctx.mode == EditMode::Destructive {
+                    if ui.add(egui::Button::new("Nuevo audio")).on_hover_text("Crea un archivo de audio vacío para grabar sobre él o pegar audio").clicked() {
+                        self.requests.push(Request::Invoke(Invocation { op: "core.wave.new_audio".into(), args: json!({}), coalesce: None }));
+                        ui.close_menu();
+                    }
                     if ui.add(egui::Button::new("Guardar archivo").shortcut_text("Ctrl+S")).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
                         self.requests.push(Request::SaveFile);
                         ui.close_menu();

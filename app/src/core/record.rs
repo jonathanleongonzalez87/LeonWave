@@ -71,6 +71,10 @@ impl Recorder {
         Ok(Self { _stream: stream, shared, rate, channels, device: device.name().unwrap_or_default() })
     }
 
+    /// Entrega (y quita) lo capturado desde la última llamada: para escribirlo en un archivo mientras se graba.
+    pub fn drain(&self) -> (Vec<f32>, Vec<f32>) {
+        self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default()
+    }
     /// Resumen de onda compartido con la interfaz.
     pub fn wave(&self) -> Arc<Mutex<Vec<(f32, f32)>>> {
         self.shared.wave.clone()
