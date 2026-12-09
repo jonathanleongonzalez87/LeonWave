@@ -1376,6 +1376,10 @@ impl LeonWaveApp {
             egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(2)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for i in 0..self.workspaces.len() {
+                    // Eliminar una sala dentro del bucle acorta la lista: no seguir con índices viejos.
+                    if i >= self.workspaces.len() {
+                        break;
+                    }
                     let w = &self.workspaces[i];
                     let active = i == self.active_ws;
                     let icon = if w.mode == EditMode::Destructive { Icon::Wave } else { Icon::Tracks };
