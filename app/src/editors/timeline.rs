@@ -225,10 +225,33 @@ pub fn hbar(ui: &mut egui::Ui, r: Rect, view: &mut AreaView, total: f64, id: egu
     let x0 = track.min.x + (view.scroll / total) as f32 * track.width();
     let w = ((vis / total) as f32 * track.width()).max(18.0);
     let thumb = Rect::from_min_max(pos2(x0, track.min.y + 2.0), pos2((x0 + w).min(track.max.x), track.max.y - 2.0));
-    let resp = ui.interact(thumb, id.with("body"), egui::Sense::drag());
-    p.rect_filled(thumb, CornerRadius::same(255), if resp.hovered() || resp.dragged() { theme::BRONZE } else { theme::GRAPHITE700 });
-    if resp.dragged() {
-        view.scroll += resp.drag_delta().x as f64 * total / track.width().max(1.0) as f64;
+    // Extremos de la ventana: mantener el clic y arrastrar cambia el zoom (como en Vegas).
+    let edge = 8.0_f32.min(thumb.width() / 3.0);
+    let (lh, rh) = (Rect::from_min_max(thumb.min, pos2(thumb.min.x + edge, thumb.max.y)), Rect::from_min_max(pos2(thumb.max.x - edge, thumb.min.y), thumb.max));
+    let mid = Rect::from_min_max(pos2(lh.max.x, thumb.min.y), pos2(rh.min.x, thumb.max.y));
+    let resp = ui.interact(mid, id.with("body"), egui::Sense::drag());
+    let lr = ui.interact(lh, id.with("lh"), egui::Sense::drag());
+    let rr = ui.interact(rh, id.with("rh"), egui::Sense::drag());
+    let hot = resp.hovered() || resp.dragged() || lr.dragged() || rr.dragged();
+    p.rect_filled(thumb, CornerRadius::same(255), if hot { theme::BRONZE } else { theme::GRAPHITE700 });
+    for (h, r2) in [(lh, &lr), (rh, &rr)] {
+        p.rect_filled(h, CornerRadius::same(255), theme::cream_a(if r2.hovered() || r2.dragged() { 0.6 } else { 0.25 }));
+        if r2.hovered() || r2.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+    let per_px = total / track.width().max(1.0) as f64;
+    let end = view.scroll + vis;
+    let min_vis = total / ZOOM_MAX as f64;
+    if lr.dragged() {
+        let new_start = (view.scroll + lr.drag_delta().x as f64 * per_px).clamp(0.0, end - min_vis);
+        view.zoom = (total / (end - new_start)).clamp(ZOOM_MIN as f64, ZOOM_MAX as f64) as f32;
+        view.scroll = new_start;
+    } else if rr.dragged() {
+        let new_end = (end + rr.drag_delta().x as f64 * per_px).clamp(view.scroll + min_vis, total);
+        view.zoom = (total / (new_end - view.scroll)).clamp(ZOOM_MIN as f64, ZOOM_MAX as f64) as f32;
+    } else if resp.dragged() {
+        view.scroll += resp.drag_delta().x as f64 * per_px;
     }
     let over = ui.interact(r, id.with("wheel"), egui::Sense::hover());
     if over.hovered() {
@@ -263,9 +286,27 @@ pub fn vbar(ui: &mut egui::Ui, r: Rect, y: &mut f32, content_h: f32, view_h: f32
         let h = (frac * track.height()).max(18.0).min(track.height());
         let ty = if max_y > 0.0 { track.min.y + (*y / max_y) * (track.height() - h) } else { track.min.y };
         let thumb = Rect::from_min_max(pos2(track.min.x + 2.0, ty), pos2(track.max.x - 2.0, ty + h));
-        let resp = ui.interact(thumb, id.with("t"), egui::Sense::drag());
-        p.rect_filled(thumb, CornerRadius::same(255), if resp.hovered() || resp.dragged() { theme::BRONZE } else { theme::GRAPHITE700 });
-        if resp.dragged() && max_y > 0.0 {
+        // Extremos de la ventana: mantener el clic y arrastrar cambia la altura de las pistas.
+        let edge = 8.0_f32.min(thumb.height() / 3.0);
+        let (th_, bh_) = (Rect::from_min_max(thumb.min, pos2(thumb.max.x, thumb.min.y + edge)), Rect::from_min_max(pos2(thumb.min.x, thumb.max.y - edge), thumb.max));
+        let mid = Rect::from_min_max(pos2(thumb.min.x, th_.max.y), pos2(thumb.max.x, bh_.min.y));
+        let resp = ui.interact(mid, id.with("t"), egui::Sense::drag());
+        let tr = ui.interact(th_, id.with("th"), egui::Sense::drag());
+        let br = ui.interact(bh_, id.with("bh"), egui::Sense::drag());
+        let hot = resp.hovered() || resp.dragged() || tr.dragged() || br.dragged();
+        p.rect_filled(thumb, CornerRadius::same(255), if hot { theme::BRONZE } else { theme::GRAPHITE700 });
+        for (hd, r2) in [(th_, &tr), (bh_, &br)] {
+            p.rect_filled(hd, CornerRadius::same(255), theme::cream_a(if r2.hovered() || r2.dragged() { 0.6 } else { 0.25 }));
+            if r2.hovered() || r2.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+        }
+        // Ventana más corta = pistas más altas (zoom in); más larga = pistas más bajas.
+        let dh = if tr.dragged() { -tr.drag_delta().y } else if br.dragged() { br.drag_delta().y } else { 0.0 };
+        if dh != 0.0 {
+            let new_h = (h + dh).clamp(18.0, track.height());
+            *vzoom = (*vzoom * h / new_h).clamp(VZOOM_MIN, VZOOM_MAX);
+        } else if resp.dragged() && max_y > 0.0 {
             *y += resp.drag_delta().y * max_y / (track.height() - h).max(1.0);
         }
     }
