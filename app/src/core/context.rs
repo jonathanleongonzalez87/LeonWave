@@ -14,6 +14,13 @@ pub enum EditMode {
     NonDestructive,
 }
 
+/// Qué envolvente se muestra / edita.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EnvKind {
+    Vol,
+    Pan,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
     Select,
@@ -40,6 +47,9 @@ pub struct AppContext {
     pub clipboard: Vec<ClipItem>,
     /// Clip cuyo nombre se está editando (F2).
     pub renaming: Option<u32>,
+    /// Envolvente de clips a la vista (botones del Multipista) y envolvente visible por pista (V / P).
+    pub clip_env_view: Option<EnvKind>,
+    pub track_env_view: HashMap<u32, EnvKind>,
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
@@ -95,6 +105,8 @@ impl Default for AppContext {
             multi: BTreeSet::new(),
             clipboard: vec![],
             renaming: None,
+            clip_env_view: None,
+            track_env_view: HashMap::new(),
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,

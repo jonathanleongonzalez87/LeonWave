@@ -3,6 +3,7 @@
 //! `legacy` id queda como alias (ver ARCHITECTURE.md, "Promoción").
 
 pub mod edit;
+pub mod env;
 pub mod multitrack;
 pub mod transport;
 pub mod video;
@@ -21,6 +22,7 @@ pub fn core_modules() -> Vec<(String, Arc<dyn Addon>)> {
         ("mt".into(), Arc::new(multitrack::MultitrackModule)),
         ("video".into(), Arc::new(video::VideoModule)),
         ("edit".into(), Arc::new(edit::EditModule)),
+        ("env".into(), Arc::new(env::EnvModule)),
         ("editors".into(), Arc::new(crate::editors::CoreEditors)),
     ]
 }

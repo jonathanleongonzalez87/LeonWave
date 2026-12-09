@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Track, VideoClip, MAX_VIDEO_LANES};
+use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_VIDEO_LANES};
 
 const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
@@ -83,6 +83,10 @@ struct TrackDto {
     pan: f32,
     vol: f32,
     clips: Vec<ClipDto>,
+    #[serde(default)]
+    vol_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    pan_env: Vec<(f64, f32)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +122,10 @@ struct ClipDto {
     fade_out: f64,
     #[serde(default)]
     group: Option<u32>,
+    #[serde(default)]
+    vol_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    pan_env: Vec<(f64, f32)>,
 }
 
 /// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
@@ -160,10 +168,12 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 phase: t.phase,
                 pan: t.pan,
                 vol: t.vol,
+                vol_env: t.vol_env.nodes.clone(),
+                pan_env: t.pan_env.nodes.clone(),
                 clips: t
                     .clips
                     .iter()
-                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group })
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone() })
                     .collect(),
             })
             .collect(),
@@ -323,12 +333,12 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group });
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0) });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0) });
     }
 
     // Clips de video: datos externos, se validan igual que los de audio.

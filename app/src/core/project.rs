@@ -97,6 +97,9 @@ pub struct Clip {
     pub fade_out: f64,
     /// Grupo (G / U): los clips del mismo grupo se seleccionan, mueven, copian y dividen juntos.
     pub group: Option<u32>,
+    /// Envolventes del clip (tiempos relativos al inicio del clip): ganancia lineal 0..2 y paneo -100..100.
+    pub vol_env: Env,
+    pub pan_env: Env,
 }
 
 impl Clip {
@@ -156,9 +159,106 @@ pub struct Track {
     /// Posición del fader 0..1 (0.8 = 0 dB).
     pub vol: f32,
     pub clips: Vec<Clip>,
+    /// Envolventes de la pista (tiempos de la sesión): posición del fader 0..1 y paneo -100..100.
+    /// Con nodos, mandan sobre `vol` / `pan`, y el fader los sigue en el cabezal.
+    pub vol_env: Env,
+    pub pan_env: Env,
+}
+
+/// Nodos máximos por envolvente.
+pub const MAX_ENV_NODES: usize = 2048;
+
+/// Línea con nodos (tiempo, valor), ordenada por tiempo, con interpolación lineal y valores fijos fuera de los extremos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Env {
+    pub nodes: Vec<(f64, f32)>,
+}
+
+impl Env {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+    pub fn value_at(&self, t: f64) -> Option<f32> {
+        let n = &self.nodes;
+        let first = n.first()?;
+        let last = n.last()?;
+        if t <= first.0 {
+            return Some(first.1);
+        }
+        if t >= last.0 {
+            return Some(last.1);
+        }
+        let i = n.partition_point(|x| x.0 <= t);
+        let (a, b) = (n[i - 1], n[i]);
+        let k = ((t - a.0) / (b.0 - a.0).max(1e-12)) as f32;
+        Some(a.1 + (b.1 - a.1) * k)
+    }
+    /// Pone un nodo en `t`: si hay uno a menos de `tol` segundos lo cambia, si no lo inserta. Devuelve su posición.
+    pub fn set_node(&mut self, t: f64, v: f32, tol: f64) -> Option<usize> {
+        let t = t.max(0.0);
+        if let Some(i) = self.nodes.iter().position(|n| (n.0 - t).abs() < tol) {
+            self.nodes[i].1 = v;
+            return Some(i);
+        }
+        if self.nodes.len() >= MAX_ENV_NODES {
+            return None;
+        }
+        let i = self.nodes.partition_point(|x| x.0 < t);
+        self.nodes.insert(i, (t, v));
+        Some(i)
+    }
+    /// Mueve el nodo `i` sin cruzar a sus vecinos.
+    pub fn move_node(&mut self, i: usize, t: f64, v: f32) -> bool {
+        if i >= self.nodes.len() {
+            return false;
+        }
+        let lo = if i > 0 { self.nodes[i - 1].0 + 1e-4 } else { 0.0 };
+        let hi = if i + 1 < self.nodes.len() { self.nodes[i + 1].0 - 1e-4 } else { f64::MAX };
+        self.nodes[i] = (t.clamp(lo, hi.max(lo)), v);
+        true
+    }
+    /// Parte la envolvente en `at`: (izquierda, derecha con tiempos desde 0).
+    pub fn split(&self, at: f64) -> (Env, Env) {
+        if self.nodes.is_empty() {
+            return (Env::default(), Env::default());
+        }
+        let v = self.value_at(at).unwrap_or(0.0);
+        let mut l: Vec<(f64, f32)> = self.nodes.iter().copied().filter(|n| n.0 < at).collect();
+        l.push((at, v));
+        let mut r: Vec<(f64, f32)> = vec![(0.0, v)];
+        r.extend(self.nodes.iter().filter(|n| n.0 > at).map(|n| (n.0 - at, n.1)));
+        (Env { nodes: l }, Env { nodes: r })
+    }
+    /// El origen se corre `d` segundos hacia adelante (recorte del inicio): los tiempos bajan `d`.
+    pub fn shift_origin(&mut self, d: f64) {
+        if self.nodes.is_empty() || d == 0.0 {
+            return;
+        }
+        if d > 0.0 {
+            let v = self.value_at(d).unwrap_or(0.0);
+            self.nodes.retain(|n| n.0 > d);
+            self.nodes.insert(0, (d, v));
+        }
+        for n in self.nodes.iter_mut() {
+            n.0 = (n.0 - d).max(0.0);
+        }
+    }
+    /// Limpia datos externos: finitos, acotados, ordenados y sin exceso de nodos.
+    pub fn sanitize(nodes: &[(f64, f32)], lo: f32, hi: f32) -> Env {
+        let mut v: Vec<(f64, f32)> = nodes.iter().filter(|n| n.0.is_finite() && n.1.is_finite()).take(MAX_ENV_NODES).map(|n| (n.0.clamp(0.0, 86_400.0), n.1.clamp(lo, hi))).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Env { nodes: v }
+    }
 }
 
 impl Track {
+    /// Fader en el instante `t` de la sesión: el valor de la envolvente si la hay, si no el fijo.
+    pub fn vol_at(&self, t: f64) -> f32 {
+        self.vol_env.value_at(t).unwrap_or(self.vol)
+    }
+    pub fn pan_at(&self, t: f64) -> f32 {
+        self.pan_env.value_at(t).unwrap_or(self.pan)
+    }
     pub fn color32(&self) -> eframe::egui::Color32 {
         eframe::egui::Color32::from_rgb(self.color[0], self.color[1], self.color[2])
     }
@@ -339,12 +439,12 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, pan, vol, clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, pan, vol, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);
                 let cid = p.alloc_id();
-                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None });
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             }
             p.tracks.push(t);
         }

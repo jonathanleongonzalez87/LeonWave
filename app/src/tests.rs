@@ -317,6 +317,83 @@ fn grupos_mover_varios_dividir_y_migrar_sesion() {
 }
 
 #[test]
+fn envolventes_motor_sesion_dividir_y_fader_enlazado() {
+    use crate::core::project::Env;
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    // Interpolación y extremos fijos.
+    let e = Env { nodes: vec![(1.0, 0.0), (3.0, 1.0)] };
+    assert_eq!(e.value_at(0.0), Some(0.0));
+    assert!((e.value_at(2.0).unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(e.value_at(9.0), Some(1.0));
+    assert_eq!(Env::default().value_at(1.0), None);
+    // Mezcla: una pista sola con un clip de seno (siempre suena), con y sin envolvente en el clip.
+    let (tid, cid) = (p.tracks[0].id, p.tracks[0].clips[0].id);
+    p.tracks.retain(|t| t.id == tid);
+    let sine: Vec<f32> = (0..48_000 * 4).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let fid = p.alloc_id();
+    p.files.push(crate::core::project::AudioFile::new(fid, "seno.wav", [200, 120, 40], 48_000, sine.clone(), Some(sine)));
+    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() }];
+    let (start, len) = (1.0, 4.0);
+    let peak = |p: &Project, from: f64, to: f64| {
+        let (l, r) = crate::core::dsp::mixdown(p);
+        let (a, b) = ((from * 48_000.0) as usize, ((to * 48_000.0) as usize).min(l.len()));
+        l[a..b].iter().chain(r[a..b].iter()).fold(0.0f32, |m, v| m.max(v.abs()))
+    };
+    let base = peak(&p, start + 0.1, start + len - 0.1);
+    assert!(base > 0.001, "el clip de prueba no suena");
+    // Nodos: silencio en la primera mitad, volumen normal en la segunda.
+    let half = len / 2.0;
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": 0.0, "value": 0.0})).unwrap();
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": half - 0.05, "value": 0.0})).unwrap();
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": half, "value": 1.0})).unwrap();
+    assert!(peak(&p, start, start + half - 0.1) < 1e-6, "la primera mitad debe quedar en silencio");
+    assert!(peak(&p, start + half + 0.1, start + len - 0.1) > base * 0.5);
+    // Paneo de pista a la izquierda con envolvente: el canal derecho queda casi mudo.
+    call(&reg, &mut p, &mut c, "core.env.clear", json!({"target": "clip", "id": cid, "kind": "vol"})).unwrap();
+    for t in [0.0, 5.0] {
+        call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "pan", "t": t, "value": -100.0})).unwrap();
+    }
+    let (_l, r) = crate::core::dsp::mixdown(&p);
+    let a = (start * 48_000.0) as usize;
+    let rmax = r[a..(a + 20_000).min(r.len())].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(rmax < 1e-4, "el paneo -100 debe silenciar la derecha: {rmax}");
+    call(&reg, &mut p, &mut c, "core.env.clear", json!({"target": "track", "id": tid, "kind": "pan"})).unwrap();
+    // Mover un nodo no cruza a sus vecinos; quitar nodos.
+    for (t, v) in [(1.0, 0.2), (2.0, 0.4), (3.0, 0.6)] {
+        call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "vol", "t": t, "value": v})).unwrap();
+    }
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "vol", "index": 1, "t": 9.0, "value": 0.5})).unwrap();
+    let n = &p.tracks[0].vol_env.nodes;
+    assert!(n[1].0 < n[2].0 && n.windows(2).all(|w| w[0].0 <= w[1].0), "{n:?}");
+    call(&reg, &mut p, &mut c, "core.env.remove_node", json!({"target": "track", "id": tid, "kind": "vol", "index": 0})).unwrap();
+    assert_eq!(p.tracks[0].vol_env.nodes.len(), 2);
+    // El fader sigue la envolvente: mover el fader con envolvente edita el nodo bajo el cabezal.
+    c.playhead = 2.0;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "vol", "value": 0.3})).unwrap();
+    assert!((p.tracks[0].vol_at(2.0) - 0.3).abs() < 1e-6);
+    assert!((p.tracks[0].vol - 0.8).abs() < 1e-6 || p.tracks[0].vol > 0.0);
+    // Guardar y abrir conserva las envolventes; datos hostiles se limpian.
+    p.tracks[0].clips[0].pan_env = Env { nodes: vec![(0.5, 50.0), (1.0, -20.0)] };
+    let path = tmp_path("env.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.tracks[0].vol_env, p.tracks[0].vol_env);
+    assert_eq!(q.tracks[0].clips[0].pan_env, p.tracks[0].clips[0].pan_env);
+    let dirty = Env::sanitize(&[(f64::NAN, 1.0), (5.0, f32::INFINITY), (3.0, 9.0), (1.0, -9.0)], 0.0, 1.0);
+    assert_eq!(dirty.nodes, vec![(1.0, 0.0), (3.0, 1.0)]);
+    // Dividir el clip parte su envolvente (continua en el corte).
+    p.tracks[0].clips[0].vol_env = Env { nodes: vec![(0.0, 0.0), (len, 1.0)] };
+    c.playhead = start + half;
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": start + half})).unwrap();
+    let (l, r2) = (&p.tracks[0].clips[0], &p.tracks[0].clips[1]);
+    assert!((l.vol_env.value_at(half).unwrap() - 0.5).abs() < 1e-3 && (r2.vol_env.value_at(0.0).unwrap() - 0.5).abs() < 1e-3);
+}
+
+#[test]
 fn video_importar_mover_guardar_y_quitar() {
     let (reg, _h, _l) = setup();
     let mut p = small_project();

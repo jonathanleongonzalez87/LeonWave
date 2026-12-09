@@ -126,7 +126,7 @@ impl Addon for VideoModule {
                     let tid = cx.project.alloc_id();
                     let cid = cx.project.alloc_id();
                     let len = dur.min(cx.project.session_len() - start).max(0.1);
-                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: Some(gid) }] });
+                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: Some(gid), vol_env: Default::default(), pan_env: Default::default() }] });
                     cx.ctx.selected_track = Some(tid);
                     audio_clip = Some(cid);
                 }
@@ -259,6 +259,10 @@ impl Addon for VideoModule {
                 for t in cx.project.tracks.iter_mut() {
                     if let Some(c) = t.clips.iter_mut().find(|c| c.id == ac) {
                         apply(&mut c.start, &mut c.offset, &mut c.len);
+                        if edge == "start" {
+                            c.vol_env.shift_origin(delta);
+                            c.pan_env.shift_origin(delta);
+                        }
                         c.fade_in = c.fade_in.min(c.len);
                         c.fade_out = c.fade_out.min(c.len);
                     }

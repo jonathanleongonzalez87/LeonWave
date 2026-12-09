@@ -52,6 +52,12 @@ pub(super) fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> Optio
     right.offset = c.offset + left_len;
     right.len = c.len - left_len;
     right.fade_in = 0.0;
+    let (lv, rv) = c.vol_env.split(left_len);
+    let (lp, rp) = c.pan_env.split(left_len);
+    t.clips[idx].vol_env = lv;
+    t.clips[idx].pan_env = lp;
+    right.vol_env = rv;
+    right.pan_env = rp;
     t.clips[idx].len = left_len;
     t.clips[idx].fade_out = 0.0;
     t.clips.insert(idx + 1, right);
@@ -67,7 +73,7 @@ impl Addon for MultitrackModule {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();
             let color = PALETTE[(n - 1) % PALETTE.len()];
-            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
         }).category("Multipista").shortcut("Ctrl+Q"))?;
@@ -132,7 +138,7 @@ impl Addon for MultitrackModule {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
-                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
                         tid
                     }
                 };
@@ -140,7 +146,7 @@ impl Addon for MultitrackModule {
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
-                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None });
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
                 }
                 if sequence {
                     start += len;
@@ -168,7 +174,7 @@ impl Addon for MultitrackModule {
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
             let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
-            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None });
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
             Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
@@ -245,6 +251,7 @@ impl Addon for MultitrackModule {
 
         r.operator(op("set_track", "Ajustar pista", |cx, a| {
             let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let playhead = cx.ctx.playhead;
             let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
             let field = s(a, "field").ok_or("falta el campo")?;
             let toggle = |x: &mut bool| {
@@ -258,12 +265,23 @@ impl Addon for MultitrackModule {
                 "fx" => format!("{}: inserciones {}", t.name, if toggle(&mut t.fx) { "ON" } else { "en bypass" }),
                 "phase" => format!("{}: fase {}", t.name, if toggle(&mut t.phase) { "invertida" } else { "normal" }),
                 "vol" => {
-                    t.vol = f(a, "value").ok_or("falta valor")?.clamp(0.0, 1.0) as f32;
-                    format!("{}: {}", t.name, dsp::fmt_db(dsp::fader_db(t.vol)))
+                    let v = f(a, "value").ok_or("falta valor")?.clamp(0.0, 1.0) as f32;
+                    // Con envolvente, mover el fader edita el nodo bajo el cabezal (el fader sigue a la línea).
+                    if t.vol_env.is_empty() {
+                        t.vol = v;
+                    } else {
+                        t.vol_env.set_node(playhead, v, 0.05);
+                    }
+                    format!("{}: {}", t.name, dsp::fmt_db(dsp::fader_db(v)))
                 }
                 "pan" => {
-                    t.pan = f(a, "value").ok_or("falta valor")?.clamp(-100.0, 100.0) as f32;
-                    format!("{}: paneo {:.0}", t.name, t.pan)
+                    let v = f(a, "value").ok_or("falta valor")?.clamp(-100.0, 100.0) as f32;
+                    if t.pan_env.is_empty() {
+                        t.pan = v;
+                    } else {
+                        t.pan_env.set_node(playhead, v, 0.05);
+                    }
+                    format!("{}: paneo {:.0}", t.name, v)
                 }
                 "name" => {
                     t.name = s(a, "value").ok_or("falta valor")?.to_string();

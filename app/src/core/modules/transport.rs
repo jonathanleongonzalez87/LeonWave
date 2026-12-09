@@ -53,7 +53,7 @@ impl Addon for TransportModule {
         r.operator(op("tool_move", "Herramienta: Mover", |cx, _| {
             cx.ctx.tool = Tool::Move;
             Ok("Mover / desplazar".into())
-        }).ui_only().category("Herramientas").shortcut("V"))?;
+        }).ui_only().category("Herramientas").shortcut("Ctrl+D"))?;
         r.operator(op("tool_razor", "Herramienta: Cuchilla", |cx, _| {
             cx.ctx.tool = Tool::Razor;
             Ok("Cuchilla".into())

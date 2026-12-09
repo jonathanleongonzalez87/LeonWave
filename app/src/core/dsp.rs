@@ -311,6 +311,21 @@ pub fn clip_env(c: &super::project::Clip, t: f64) -> f32 {
     g
 }
 
+/// Ganancia del clip en `rel` segundos desde su inicio: ganancia fija, fundidos y envolvente de volumen.
+pub fn clip_gain_at(c: &super::project::Clip, rel: f64) -> f32 {
+    clip_env(c, rel) * c.vol_env.value_at(rel).unwrap_or(1.0)
+}
+
+/// Ganancias (izquierda, derecha) de un clip en el instante `abs` de la sesión: fader y paneo de la pista
+/// (con sus envolventes), paneo del clip y fase.
+pub fn clip_gains_at(t: &super::project::Track, c: &super::project::Clip, abs: f64) -> (f32, f32) {
+    let rel = abs - c.start;
+    let pan = t.pan_at(abs) + c.pan_env.value_at(rel).unwrap_or(0.0);
+    let (pl, pr) = pan_gains(pan);
+    let g = clip_gain_at(c, rel) * fader_gain(t.vol_at(abs)) * if t.phase { -1.0 } else { 1.0 };
+    (g * pl, g * pr)
+}
+
 pub fn track_audible(p: &Project, t: &super::project::Track) -> bool {
     !t.mute && (!p.any_solo() || t.solo)
 }
@@ -327,8 +342,10 @@ pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
         }
         let (pl, pr) = pan_gains(t.pan);
         let tg = fader_gain(t.vol) * if t.phase { -1.0 } else { 1.0 };
+        let t_env = !t.vol_env.is_empty() || !t.pan_env.is_empty();
         for c in &t.clips {
             let Some(f) = p.file(c.file) else { continue };
+            let with_env = t_env || !c.vol_env.is_empty() || !c.pan_env.is_empty();
             let s0 = (c.start * sr) as usize;
             let len = (c.len * sr) as usize;
             let ratio = f.sample_rate as f64 / sr;
@@ -341,9 +358,16 @@ pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
                 if src >= f.len() {
                     break;
                 }
-                let g = clip_env(c, i as f64 / sr) * tg;
-                l[o] += f.l[src] * g * pl;
-                r[o] += f.r[src] * g * pr;
+                if with_env {
+                    // Con envolventes la ganancia y el paneo cambian muestra a muestra.
+                    let (gl, gr) = clip_gains_at(t, c, c.start + i as f64 / sr);
+                    l[o] += f.l[src] * gl;
+                    r[o] += f.r[src] * gr;
+                } else {
+                    let g = clip_env(c, i as f64 / sr) * tg;
+                    l[o] += f.l[src] * g * pl;
+                    r[o] += f.r[src] * g * pr;
+                }
             }
         }
     }
@@ -360,8 +384,6 @@ pub fn track_level(p: &Project, t: &super::project::Track, time: f64) -> (f32, f
     if !track_audible(p, t) {
         return (0.0, 0.0);
     }
-    let (pl, pr) = pan_gains(t.pan);
-    let tg = fader_gain(t.vol);
     let mut ml = 0.0f32;
     let mut mr = 0.0f32;
     for c in &t.clips {
@@ -372,10 +394,11 @@ pub fn track_level(p: &Project, t: &super::project::Track, time: f64) -> (f32, f
         let rel = time - c.start;
         let a = f.to_index(c.offset + rel);
         let b = (a + 1024).min(f.len());
-        let g = clip_env(c, rel) * tg;
+        let (gl, gr) = clip_gains_at(t, c, time);
+        let (gl, gr) = (gl.abs(), gr.abs());
         for i in a..b {
-            ml = ml.max(f.l[i].abs() * g * pl);
-            mr = mr.max(f.r[i].abs() * g * pr);
+            ml = ml.max(f.l[i].abs() * gl);
+            mr = mr.max(f.r[i].abs() * gr);
         }
     }
     (ml, mr)
