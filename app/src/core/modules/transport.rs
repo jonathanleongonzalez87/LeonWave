@@ -61,7 +61,7 @@ impl Addon for TransportModule {
         r.operator(op("snap", "Ajuste magnético", |cx, _| {
             cx.ctx.snap = !cx.ctx.snap;
             Ok(if cx.ctx.snap { "Ajuste a cuadrícula activado" } else { "Ajuste desactivado" }.into())
-        }).ui_only().category("Herramientas").shortcut("S"))?;
+        }).ui_only().category("Herramientas").shortcut("F8"))?;
         Ok(())
     }
 }

@@ -1424,7 +1424,7 @@ impl LeonWaveApp {
             let ctxtools: Vec<(Icon, &str, &str, Color32)> = if self.ctx.mode == EditMode::Destructive {
                 vec![(Icon::Crop, "Recortar a la selección", "core.wave.crop", theme::ORANGE), (Icon::Silence, "Silenciar selección (-∞ dB)", "core.wave.silence", theme::BRONZE), (Icon::Normalize, "Normalizar amplitud (-1.0 dBFS)", "core.wave.normalize", theme::ORANGE), (Icon::Reverse, "Invertir audio", "core.wave.reverse", theme::BRONZE)]
             } else {
-                vec![(Icon::Split, "Dividir clips en el cabezal (Ctrl+K)", "core.mt.split", theme::ORANGE), (Icon::Crossfade, "Fundidos de 1 s en el clip seleccionado", "crossfade", theme::BRONZE), (Icon::Envelope, "Normalizar clip seleccionado (no destructivo)", "core.mt.clip_normalize", theme::ORANGE)]
+                vec![(Icon::Split, "Dividir clips en el cabezal (S)", "core.mt.split", theme::ORANGE), (Icon::Crossfade, "Fundidos de 1 s en el clip seleccionado", "crossfade", theme::BRONZE), (Icon::Envelope, "Normalizar clip seleccionado (no destructivo)", "core.mt.clip_normalize", theme::ORANGE)]
             };
             for (icon, tip, op, col) in ctxtools {
                 if theme::icon_button(ui, icon, tip, false, col).clicked() {

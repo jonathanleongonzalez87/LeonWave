@@ -229,7 +229,7 @@ impl Addon for MultitrackModule {
                 return Err("Coloca el cabezal sobre un clip para dividirlo".into());
             }
             Ok(format!("Cuchilla: {n} clip(s) dividido(s) sin alterar el original"))
-        }).category("Clip").shortcut("Ctrl+K"))?;
+        }).category("Clip").shortcut("S"))?;
 
         r.operator(op("delete_clip", "Quitar clip", |cx, a| {
             let (t, c) = sel_clip(cx, a)?;
