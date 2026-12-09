@@ -4,6 +4,7 @@
 //! el proceso hijo, no la aplicación. Los cuadros llegan como RGBA crudo por una tubería y se
 //! muestran en una textura; el reloj maestro es el audio (el cabezal), no el video.
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,6 +22,8 @@ const MAX_DIM: u32 = 8_192;
 /// Tope del cuadro decodificado: alto y total de píxeles.
 const MAX_FRAME_H: u32 = 2_048;
 const MAX_FRAME_PIXELS: u64 = 960 * 540 * 2;
+/// Cuadros que el reproductor guarda por adelantado durante la reproducción.
+const MAX_QUEUE: usize = 12;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PROBE_BYTES: u64 = 1024 * 1024;
 
@@ -526,7 +529,11 @@ pub struct Player {
     pub proxy: Arc<Mutex<ProxyState>>,
     _proxy_job: CancelOnDrop,
     stream: Option<FrameStream>,
-    pending: Option<Frame>,
+    /// Cuadros ya recibidos que aún no les toca (pts > cabezal), en orden. Nunca se descartan por llegar antes.
+    queue: VecDeque<Frame>,
+    /// Inicio del flujo actual y pts más nuevo recibido (para detectar saltos, no retrasos de arranque).
+    stream_from: f64,
+    newest: f64,
     pub current: Option<Frame>,
     last_spawn: Instant,
     /// Cuadro pedido por el último arranque (evita relanzar ffmpeg por el mismo cuadro).
@@ -538,7 +545,7 @@ pub struct Player {
 impl Player {
     pub fn new(tools: Tools, info: VideoInfo) -> Self {
         let (proxy, _proxy_job) = ensure_proxy(tools.clone(), info.clone());
-        Self { info, tools, proxy, _proxy_job, stream: None, pending: None, current: None, last_spawn: Instant::now() - Duration::from_secs(1), requested: i64::MIN, requested_playing: false, error: None }
+        Self { info, tools, proxy, _proxy_job, stream: None, queue: VecDeque::new(), stream_from: 0.0, newest: 0.0, current: None, last_spawn: Instant::now() - Duration::from_secs(1), requested: i64::MIN, requested_playing: false, error: None }
     }
 
     fn source(&self) -> PathBuf {
@@ -554,7 +561,9 @@ impl Player {
 
     fn spawn(&mut self, from: f64, playing: bool) {
         let size = frame_size(self.info.width, self.info.height);
-        self.pending = None;
+        self.queue.clear();
+        self.stream_from = from;
+        self.newest = from;
         self.stream = None; // mata el proceso anterior
         match FrameStream::start(&self.tools, &self.source(), from, self.info.fps, size, if playing { None } else { Some(1) }) {
             Ok(s) => self.stream = Some(s),
@@ -571,40 +580,41 @@ impl Player {
         let t = t.clamp(0.0, self.info.duration);
         let want = self.frame_index(t);
         let mut changed = false;
-        // Recoger lo que haya llegado.
-        let mut got: Vec<Frame> = vec![];
-        if let Some(s) = &self.stream {
-            while let Ok(f) = s.rx.try_recv() {
-                got.push(f);
-                if got.len() >= 8 {
-                    break;
-                }
-            }
-        }
         if playing {
-            // Mostrar el último cuadro cuyo instante ya pasó.
-            let mut queue: Vec<Frame> = self.pending.take().into_iter().chain(got).collect();
-            while let Some(f) = (!queue.is_empty()).then(|| queue.remove(0)) {
-                if f.pts <= t + 0.5 / self.info.fps {
-                    self.current = Some(f);
-                    changed = true;
-                } else {
-                    self.pending = Some(f);
-                    break;
+            // Recoger lo que haya llegado sin perder ninguno: lo que aún no toca espera en la cola
+            // (la tubería acotada frena a ffmpeg, así que nunca crece sin límite).
+            if let Some(s) = &self.stream {
+                while self.queue.len() < MAX_QUEUE {
+                    match s.rx.try_recv() {
+                        Ok(f) => {
+                            self.newest = self.newest.max(f.pts);
+                            self.queue.push_back(f);
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
-            // Reiniciar el flujo si no hay, si saltaron hacia atrás o si nos quedamos muy atrás.
-            let cur = self.current.as_ref().map(|f| f.pts);
-            let stale = match (&self.stream, cur) {
-                (None, _) => true,
-                (_, Some(c)) => t < c - 0.1 || t > c + 1.5,
-                _ => false,
-            };
+            // Mostrar el último cuadro cuyo instante ya pasó; si vamos tarde, se saltan los viejos.
+            let limit = t + 0.5 / self.info.fps;
+            while self.queue.front().is_some_and(|f| f.pts <= limit) {
+                self.current = self.queue.pop_front();
+                changed = true;
+            }
+            // Reiniciar solo ante un salto del cabezal (atrás, o muy por delante de lo recibido) o sin flujo.
+            // Que el arranque de ffmpeg tarde un poco NO cuenta como salto.
+            let cur = self.current.as_ref().map(|f| f.pts).unwrap_or(self.stream_from);
+            let stale = self.stream.is_none() || t < self.stream_from - 0.1 || t < cur - 0.1 || t > self.newest + 1.5;
             if (stale || !self.requested_playing) && self.last_spawn.elapsed() > Duration::from_millis(80) {
                 self.spawn(t, true);
             }
         } else {
-            if let Some(f) = got.into_iter().last() {
+            let mut last = None;
+            if let Some(s) = &self.stream {
+                while let Ok(f) = s.rx.try_recv() {
+                    last = Some(f);
+                }
+            }
+            if let Some(f) = last {
                 self.current = Some(f);
                 changed = true;
             }
@@ -732,6 +742,62 @@ mod tests {
         std::fs::write(&a, b"x").unwrap();
         assert_eq!(proxy_path(&a), proxy_path(&a));
         assert!(proxy_path(&a).to_string_lossy().ends_with(".mp4"));
+    }
+
+    /// Mide la reproducción: simula la interfaz a ~60 Hz con el reloj de pared como cabezal.
+    fn medir_reproduccion(name: &str, size: &str, codec: &[&str]) -> Option<(usize, f64, f64)> {
+        let tools = find_tools().ok()?;
+        let d = std::env::temp_dir().join("lw_video_real");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join(name);
+        if !f.is_file() {
+            let ok = Command::new(&tools.ffmpeg).args(["-y", "-v", "error", "-f", "lavfi", "-i"]).arg(format!("testsrc2=size={size}:rate=30:duration=12")).args(codec).args(["-pix_fmt", "yuv420p"]).arg(&f).status().map(|s| s.success()).unwrap_or(false);
+            assert!(ok);
+        }
+        let info = probe(&tools, &f).unwrap();
+        let mut p = Player::new(tools, info);
+        let t0 = Instant::now();
+        let start = 2.0;
+        let (mut shown, mut last_pts, mut max_lag, mut first_frame_at) = (0usize, -1.0f64, 0.0f64, None);
+        let mut ref_t0 = None;
+        while t0.elapsed() < Duration::from_secs(6) {
+            // El cabezal solo corre cuando ya hay primer cuadro (como en la app el audio arranca aparte, así que corre desde ya).
+            let t = start + t0.elapsed().as_secs_f64();
+            if p.update(t, true) {
+                if let Some(c) = &p.current {
+                    if c.pts != last_pts {
+                        shown += 1;
+                        last_pts = c.pts;
+                    }
+                }
+            }
+            if let Some(c) = &p.current {
+                first_frame_at.get_or_insert(t0.elapsed().as_secs_f64());
+                ref_t0.get_or_insert(());
+                max_lag = max_lag.max(t - c.pts);
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let secs = 6.0 - first_frame_at.unwrap_or(6.0);
+        println!("{name} {size}: {shown} cuadros distintos en {secs:.1} s (esperados {:.0}); retraso máx {max_lag:.2} s; primer cuadro a {:.2} s", secs * 30.0, first_frame_at.unwrap_or(-1.0));
+        Some((shown, secs * 30.0, max_lag))
+    }
+
+    /// Regresión (Issue #48): la reproducción sigue el cabezal sin perder cuadros ni quedarse atrás.
+    #[test]
+    fn reproduccion_en_tiempo_real_sin_perder_cuadros() {
+        let Some((shown, expected, lag)) = medir_reproduccion("m720.mp4", "1280x720", &["-c:v", "libx264", "-preset", "ultrafast"]) else { return };
+        assert!(shown as f64 >= expected * 0.9, "solo {shown} de {expected:.0} cuadros");
+        assert!(lag < 0.25, "retraso {lag:.2} s");
+    }
+
+    /// Medición manual con 1080p y 4K: `cargo test --release medir_reproduccion_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn medir_reproduccion_real() {
+        medir_reproduccion("m720.mp4", "1280x720", &["-c:v", "libx264", "-preset", "ultrafast"]);
+        medir_reproduccion("m1080.mp4", "1920x1080", &["-c:v", "libx264", "-preset", "ultrafast"]);
+        medir_reproduccion("m4k.mp4", "3840x2160", &["-c:v", "libx264", "-preset", "ultrafast"]);
     }
 
     // Prueba con ffmpeg real: se salta sola si no está instalado.
