@@ -43,12 +43,20 @@ impl Addon for TransportModule {
                 return Err("Arma una pista para grabar (botón R de la pista)".into());
             }
             cx.ctx.recording = !cx.ctx.recording;
-            if cx.ctx.recording && cx.ctx.mode == crate::core::context::EditMode::NonDestructive {
-                // En la Multipista se oye el resto de la sesión mientras se graba; en Edición de Onda se escribe sobre el archivo.
-                cx.ctx.playing = true;
-            }
             Ok(if cx.ctx.recording { "Grabando…" } else { "Grabación detenida" }.into())
         }).ui_only().category("Transporte").shortcut("Shift+R"))?;
+        r.operator(op("metronome", "Metrónomo", |cx, _| {
+            cx.ctx.metronome = !cx.ctx.metronome;
+            Ok(if cx.ctx.metronome { "Metrónomo activado" } else { "Metrónomo desactivado" }.into())
+        }).ui_only().category("Transporte").shortcut("Ctrl+Shift+M"))?;
+        r.operator(op("monitor", "Monitoreo de entrada", |cx, _| {
+            cx.ctx.monitor = !cx.ctx.monitor;
+            Ok(if cx.ctx.monitor { "Monitoreo activado: oyes la entrada al grabar (usa audífonos para evitar acople)" } else { "Monitoreo desactivado" }.into())
+        }).ui_only().category("Transporte"))?;
+        r.operator(op("count_in", "Cuenta previa (0, 1 o 2 compases)", |cx, _| {
+            cx.ctx.count_in = (cx.ctx.count_in + 1) % 3;
+            Ok(if cx.ctx.count_in == 0 { "Sin cuenta previa".to_string() } else { format!("Cuenta previa: {} compás(es)", cx.ctx.count_in) })
+        }).ui_only().category("Transporte"))?;
         r.operator(op("seek", "Mover cabezal", |cx, a: &Value| {
             cx.ctx.playhead = f(a, "time").unwrap_or(0.0).max(0.0);
             Ok(String::new())

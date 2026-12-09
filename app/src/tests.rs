@@ -922,7 +922,7 @@ fn soltar_audio_en_pista_existente_y_crear_pistas_nuevas() {
 #[test]
 fn preferencias_de_audio_ida_y_vuelta_y_motor_sin_dispositivo() {
     use crate::core::audio::{AudioEngine, AudioPrefs};
-    let p = AudioPrefs { output: Some("Altavoces".into()), input: None, buffer: Some(256) };
+    let p = AudioPrefs { output: Some("Altavoces".into()), buffer: Some(256), metronome: true, count_in: 2, ..Default::default() };
     let t = serde_json::to_string(&p).unwrap();
     assert_eq!(serde_json::from_str::<AudioPrefs>(&t).unwrap(), p);
     // Un archivo viejo o incompleto carga con valores por defecto.
@@ -947,7 +947,7 @@ fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
     let tid = p.tracks[0].id;
     call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
     call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
-    assert!(c.recording && c.playing);
+    assert!(c.recording);
     // Una toma de 1 s se inserta en la pista armada, en el inicio de la grabación.
     let n = p.files.len();
     let clips = p.tracks[0].clips.len();
@@ -1029,4 +1029,23 @@ fn espacio_detiene_la_grabacion() {
     assert!(c.recording);
     call(&reg, &mut p, &mut c, "core.transport.play", json!({})).unwrap();
     assert!(!c.recording && !c.playing);
+}
+
+#[test]
+fn metronomo_monitor_y_cuenta_previa_son_operadores_sin_deshacer() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    call(&reg, &mut p, &mut c, "core.transport.metronome", json!({})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.monitor", json!({})).unwrap();
+    assert!(c.metronome && c.monitor);
+    for _ in 0..3 {
+        call(&reg, &mut p, &mut c, "core.transport.count_in", json!({})).unwrap();
+    }
+    assert_eq!(c.count_in, 0, "cicla 0 → 1 → 2 → 0");
+    // El motor sin dispositivo acepta las órdenes sin fallar.
+    let e = crate::core::audio::AudioEngine::disabled();
+    e.set_metronome(true, 120.0);
+    e.set_monitor(true);
+    e.click(true);
 }

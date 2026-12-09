@@ -39,6 +39,11 @@ pub struct AppContext {
     pub recording: bool,
     /// Inicio (s) de la toma en curso, toma terminada pendiente de insertar, y estado para mostrar (segundos, picos).
     pub rec_start: f64,
+    /// Metrónomo, monitoreo y cuenta previa (compases); `counting` = clics restantes de la cuenta previa.
+    pub metronome: bool,
+    pub monitor: bool,
+    pub count_in: u8,
+    pub counting: u32,
     pub take: Option<crate::core::record::Take>,
     pub rec_info: Option<(f64, f32, f32)>,
     /// Onda en vivo de la toma (resumen compartido con la captura).
@@ -107,6 +112,10 @@ impl Default for AppContext {
             looping: false,
             recording: false,
             rec_start: 0.0,
+            metronome: false,
+            monitor: false,
+            count_in: 0,
+            counting: 0,
             take: None,
             rec_info: None,
             rec_rate: 48_000,

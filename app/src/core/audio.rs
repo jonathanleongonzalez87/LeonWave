@@ -16,6 +16,13 @@ pub struct AudioPrefs {
     /// Tamaño de buffer de salida en muestras (`None` = el del dispositivo).
     #[serde(default)]
     pub buffer: Option<u32>,
+    /// Metrónomo, monitoreo de la entrada al grabar y compases de cuenta previa (0, 1 o 2).
+    #[serde(default)]
+    pub metronome: bool,
+    #[serde(default)]
+    pub monitor: bool,
+    #[serde(default)]
+    pub count_in: u8,
 }
 
 /// Tamaños de buffer ofrecidos en la ventana.
@@ -31,6 +38,7 @@ impl AudioPrefs {
         p.output = p.output.filter(|s| s.len() <= 200);
         p.input = p.input.filter(|s| s.len() <= 200);
         p.buffer = p.buffer.filter(|b| BUFFER_SIZES.contains(b));
+        p.count_in = p.count_in.min(2);
         p
     }
     pub fn save(&self) -> Result<(), String> {
@@ -91,6 +99,22 @@ struct Shared {
     looping: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    /// Metrónomo (sigue la posición de reproducción) y clics sueltos (cuenta previa).
+    met_on: AtomicBool,
+    met_bpm: AtomicU64,
+    /// Clics pedidos por la interfaz: cuántos normales y cuántos de acento se han pedido.
+    click_n: AtomicU32,
+    click_accent: AtomicU32,
+    /// Monitoreo de la entrada: cola (L, R) que llena la captura y vacía la salida.
+    mon: MonitorTap,
+}
+
+/// Puente entre la captura de entrada y la salida para oír lo que se graba.
+#[derive(Clone, Default)]
+pub struct MonitorTap {
+    pub on: Arc<AtomicBool>,
+    pub q: Arc<Mutex<std::collections::VecDeque<(f32, f32)>>>,
+    pub out_rate: Arc<AtomicU32>,
 }
 
 fn f64_load(a: &AtomicU64) -> f64 {
@@ -137,6 +161,7 @@ impl AudioEngine {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared::default());
         let rate = config.sample_rate().0;
+        shared.mon.out_rate.store(rate, Ordering::Relaxed);
         let channels = config.channels() as usize;
         let fmt = config.sample_format();
         let mut cfg: cpal::StreamConfig = config.into();
@@ -175,6 +200,26 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_metronome(&self, on: bool, bpm: f64) {
+        self.shared.met_on.store(on, Ordering::Relaxed);
+        f64_store(&self.shared.met_bpm, bpm.clamp(20.0, 400.0));
+    }
+    /// Un clic suelto (cuenta previa); `accent` = primer tiempo del compás.
+    pub fn click(&self, accent: bool) {
+        if accent { &self.shared.click_accent } else { &self.shared.click_n }.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn monitor_tap(&self) -> MonitorTap {
+        self.shared.mon.clone()
+    }
+    pub fn set_monitor(&self, on: bool) {
+        self.shared.mon.on.store(on, Ordering::Relaxed);
+        if !on {
+            if let Ok(mut q) = self.shared.mon.q.lock() {
+                q.clear();
+            }
+        }
+    }
+
     pub fn stop(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
     }
@@ -203,46 +248,84 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let dt = 1.0 / rate as f64;
+    // Estado del generador de clics (vive en el hilo de audio).
+    let (mut seen_n, mut seen_a, mut last_beat) = (0u32, 0u32, i64::MIN);
+    let (mut click_left, mut click_len, mut click_freq, mut click_phase) = (0usize, 1usize, 1000.0f32, 0.0f32);
     device
         .build_output_stream(
             cfg,
             move |data: &mut [T], _| {
-                let silence = T::from_sample(0.0f32);
                 let playing = shared.playing.load(Ordering::Relaxed);
                 let guard = if playing { shared.buf.try_lock().ok() } else { None };
-                let Some(guard) = guard else {
-                    data.iter_mut().for_each(|s| *s = silence);
-                    return;
-                };
-                let Some(buf) = guard.as_ref() else {
-                    data.iter_mut().for_each(|s| *s = silence);
-                    return;
-                };
+                let buf = guard.as_ref().and_then(|g| g.as_ref());
                 let mut pos = f64_load(&shared.pos);
                 let ls = f64_load(&shared.loop_start);
                 let le = f64_load(&shared.loop_end);
                 let looping = shared.looping.load(Ordering::Relaxed);
-                let total = buf.l.len() as f64 / buf.sr as f64;
+                let total = buf.map(|b| b.l.len() as f64 / b.sr as f64).unwrap_or(0.0);
                 let end = if looping && le > ls { le } else { total };
+                let met = shared.met_on.load(Ordering::Relaxed);
+                let bpm = f64_load(&shared.met_bpm).max(20.0);
+                let mut mon = if shared.mon.on.load(Ordering::Relaxed) { shared.mon.q.try_lock().ok() } else { None };
+                let (nn, na) = (shared.click_n.load(Ordering::Relaxed), shared.click_accent.load(Ordering::Relaxed));
+                if buf.is_none() {
+                    last_beat = i64::MIN;
+                }
                 let mut pk_l = f32::from_bits(shared.peak_l.load(Ordering::Relaxed));
                 let mut pk_r = f32::from_bits(shared.peak_r.load(Ordering::Relaxed));
                 let mut stopped = false;
+                let mut start_click = |accent: bool, left: &mut usize, len: &mut usize, freq: &mut f32, ph: &mut f32| {
+                    *freq = if accent { 1500.0 } else { 1000.0 };
+                    *len = (rate as f64 * 0.03) as usize;
+                    *left = *len;
+                    *ph = 0.0;
+                };
+                if nn != seen_n || na != seen_a {
+                    start_click(na != seen_a, &mut click_left, &mut click_len, &mut click_freq, &mut click_phase);
+                    (seen_n, seen_a) = (nn, na);
+                }
                 for frame in data.chunks_mut(channels) {
-                    if pos >= end {
-                        if looping {
-                            pos = if le > ls { ls } else { 0.0 };
-                        } else {
-                            stopped = true;
+                    let (mut l, mut r) = (0.0f32, 0.0f32);
+                    if let Some(buf) = buf {
+                        if pos >= end && !stopped {
+                            if looping {
+                                pos = if le > ls { ls } else { 0.0 };
+                            } else {
+                                stopped = true;
+                            }
+                        }
+                        if !stopped {
+                            let i = (pos * buf.sr as f64) as usize;
+                            if i < buf.l.len() {
+                                l = buf.l[i] * buf.gain;
+                                r = buf.r[i] * buf.gain;
+                            }
+                            if met {
+                                let beat = (pos * bpm / 60.0).floor() as i64;
+                                if beat != last_beat {
+                                    // Al arrancar a mitad de un tiempo no suena; sí si se arranca justo sobre él.
+                                    if last_beat != i64::MIN || (pos * bpm / 60.0).fract() < 0.03 {
+                                        start_click(beat.rem_euclid(4) == 0, &mut click_left, &mut click_len, &mut click_freq, &mut click_phase);
+                                    }
+                                    last_beat = beat;
+                                }
+                            }
+                            pos += dt;
                         }
                     }
-                    let (mut l, mut r) = (0.0, 0.0);
-                    if !stopped {
-                        let i = (pos * buf.sr as f64) as usize;
-                        if i < buf.l.len() {
-                            l = buf.l[i] * buf.gain;
-                            r = buf.r[i] * buf.gain;
+                    if let Some(q) = mon.as_mut() {
+                        if let Some((ml, mr)) = q.pop_front() {
+                            l += ml;
+                            r += mr;
                         }
-                        pos += dt;
+                    }
+                    if click_left > 0 {
+                        let env = click_left as f32 / click_len as f32;
+                        let v = (click_phase * std::f32::consts::TAU).sin() * env * 0.5;
+                        click_phase = (click_phase + click_freq / rate as f32).fract();
+                        click_left -= 1;
+                        l += v;
+                        r += v;
                     }
                     pk_l = pk_l.max(l.abs());
                     pk_r = pk_r.max(r.abs());
@@ -256,7 +339,9 @@ where
                         *s = T::from_sample(v.clamp(-1.0, 1.0));
                     }
                 }
-                f64_store(&shared.pos, pos.min(end));
+                if buf.is_some() {
+                    f64_store(&shared.pos, pos.min(end));
+                }
                 shared.peak_l.store(pk_l.to_bits(), Ordering::Relaxed);
                 shared.peak_r.store(pk_r.to_bits(), Ordering::Relaxed);
                 if stopped {

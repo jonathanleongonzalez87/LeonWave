@@ -55,6 +55,9 @@ pub struct LeonWaveApp {
     recorder: Option<crate::core::record::Recorder>,
     /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
     rec_file: Option<u32>,
+    /// Cuenta previa: 0 = no, 1 = sonando, 2 = terminada; y cuándo toca el próximo clic.
+    count_state: u8,
+    count_next: f64,
     rec_flush: f64,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
     audio_prefs: AudioPrefs,
@@ -135,6 +138,9 @@ impl LeonWaveApp {
         }
         log.push(LogKind::Info, format!("Salida de audio: {} ({} Hz)", audio.device_name, audio.device_rate));
         let mut ctx = AppContext::default();
+        ctx.metronome = audio_prefs.metronome;
+        ctx.monitor = audio_prefs.monitor;
+        ctx.count_in = audio_prefs.count_in;
         ctx.mode = workspaces[active_ws].mode;
         if ctx.mode == EditMode::NonDestructive {
             ctx.playhead = 0.18 * Project::demo_session_len();
@@ -161,6 +167,8 @@ impl LeonWaveApp {
             audio,
             recorder: None,
             rec_file: None,
+            count_state: 0,
+            count_next: 0.0,
             rec_flush: 0.0,
             audio_prefs,
             audio_win: None,
@@ -717,12 +725,54 @@ impl LeonWaveApp {
 
     /// Grabación: abre la captura al activar Grabar y, al detener, inserta la toma (un paso de deshacer).
     fn record_tick(&mut self, now: f64) {
+        // Metrónomo y monitoreo siguen a los botones; se guardan en las preferencias al cambiar.
+        self.audio.set_metronome(self.ctx.metronome, self.project.tempo as f64);
+        self.audio.set_monitor(self.ctx.monitor);
+        let (m, mo, ci) = (self.ctx.metronome, self.ctx.monitor, self.ctx.count_in);
+        if self.persist && (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) != (m, mo, ci) {
+            (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) = (m, mo, ci);
+            let _ = self.audio_prefs.save();
+        }
         if !self.persist {
             return;
         }
+        // Cuenta previa: clics al tempo de la sesión antes de empezar a grabar.
+        if self.ctx.recording && self.recorder.is_none() && self.count_state != 2 {
+            if self.count_state == 0 && self.ctx.count_in > 0 {
+                self.count_state = 1;
+                self.ctx.counting = self.ctx.count_in as u32 * 4;
+                self.count_next = now;
+            } else if self.count_state == 0 {
+                self.count_state = 2;
+            }
+            if self.count_state == 1 {
+                if now >= self.count_next {
+                    if self.ctx.counting > 0 {
+                        let idx = self.ctx.count_in as u32 * 4 - self.ctx.counting;
+                        self.audio.click(idx % 4 == 0);
+                        self.ctx.counting -= 1;
+                    } else {
+                        self.count_state = 2;
+                    }
+                    self.count_next += 60.0 / self.project.tempo.max(20.0) as f64;
+                }
+                if self.count_state == 1 {
+                    return;
+                }
+            }
+        }
+        if !self.ctx.recording {
+            self.count_state = 0;
+            self.ctx.counting = 0;
+        }
         if self.ctx.recording && self.recorder.is_none() {
-            match crate::core::record::Recorder::start(&self.audio_prefs) {
+            self.count_state = 0;
+            match crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap())) {
                 Ok(r) => {
+                    if self.ctx.mode == EditMode::NonDestructive {
+                        // En la Multipista se oye el resto de la sesión mientras se graba.
+                        self.ctx.playing = true;
+                    }
                     self.ctx.rec_start = self.ctx.playhead;
                     if self.ctx.mode == EditMode::Destructive {
                         // Como en Audition: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
@@ -1781,8 +1831,20 @@ impl LeonWaveApp {
             if tbtn(ui, Icon::Loop, "Bucle de reproducción (L)", 36.0, false, self.ctx.looping) {
                 self.requests.push(inv("core.transport.loop"));
             }
+            for (label, tip, on, op) in [("Metr.", "Metrónomo (Ctrl+Shift+M): clic al tempo de la sesión al reproducir", self.ctx.metronome, "core.transport.metronome"), ("Monitor", "Oír la entrada mientras grabas (usa audífonos para evitar acople)", self.ctx.monitor, "core.transport.monitor")] {
+                if theme::button(ui, label, on).on_hover_text(tip).clicked() {
+                    self.requests.push(inv(op));
+                }
+            }
+            let ci_label = if self.ctx.count_in == 0 { "Cuenta: no".to_string() } else { format!("Cuenta: {} c.", self.ctx.count_in) };
+            if theme::button(ui, &ci_label, self.ctx.count_in > 0).on_hover_text("Cuenta previa: compases de clic antes de grabar (clic para cambiar 0 / 1 / 2)").clicked() {
+                self.requests.push(inv("core.transport.count_in"));
+            }
             if tbtn(ui, Icon::Record, "Grabar (Shift+R): graba en la pista armada (R)", 36.0, false, self.ctx.recording) {
                 self.requests.push(inv("core.transport.record"));
+            }
+            if self.ctx.counting > 0 {
+                ui.label(RichText::new(format!("Cuenta previa… {}", self.ctx.counting)).size(11.0).color(theme::RED));
             }
             if let Some((secs, pl, pr)) = self.ctx.rec_info {
                 let db = |v: f32| if v > 1e-5 { 20.0 * v.log10() } else { -99.0 };
