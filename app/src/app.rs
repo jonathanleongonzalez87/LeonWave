@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::addons::host::AddonHost;
 use crate::api::{AddonAction, Invocation, OpCx, Owner, Request};
-use crate::core::audio::{AudioEngine, PlayBuf};
+use crate::core::audio::{AudioEngine, AudioPrefs, DeviceList, PlayBuf};
 use crate::core::caches::Caches;
 use crate::core::context::{AppContext, EditMode, Tool};
 use crate::core::dsp::{self, fmt_time};
@@ -52,6 +52,9 @@ pub struct LeonWaveApp {
     /// Varios archivos soltados: se pregunta si van en una pista o en pistas separadas.
     drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
+    /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
+    audio_prefs: AudioPrefs,
+    audio_win: Option<(DeviceList, AudioPrefs, String)>,
     mix_dirty: bool,
     last_mix_build: f64,
     was_playing: bool,
@@ -121,7 +124,11 @@ impl LeonWaveApp {
             None => (workspaces::presets(), 0),
         };
         let active_ws = start_ws.filter(|i| *i < workspaces.len()).unwrap_or(active_ws);
-        let audio = if persist { AudioEngine::new() } else { AudioEngine::disabled() };
+        let audio_prefs = if persist { AudioPrefs::load() } else { AudioPrefs::default() };
+        let (audio, audio_err) = if persist { AudioEngine::with_prefs(&audio_prefs) } else { (AudioEngine::disabled(), None) };
+        if let Some(e) = audio_err {
+            log.push(LogKind::Warn, format!("Dispositivo de audio elegido no disponible, se usa el del sistema: {e}"));
+        }
         log.push(LogKind::Info, format!("Salida de audio: {} ({} Hz)", audio.device_name, audio.device_rate));
         let mut ctx = AppContext::default();
         ctx.mode = workspaces[active_ws].mode;
@@ -148,6 +155,8 @@ impl LeonWaveApp {
             toast_t: (0.0, 0.0),
             drop_ask: None,
             audio,
+            audio_prefs,
+            audio_win: None,
             mix_dirty: true,
             last_mix_build: 0.0,
             was_playing: false,
@@ -613,6 +622,92 @@ impl LeonWaveApp {
 
     /// Reemplaza la sesión actual: contexto, historial y cachés vuelven a empezar.
     /// Cuadro «Renombrar clip» (F2): Enter acepta, Esc cancela.
+    /// Ventana «Dispositivos de audio»: salida, entrada y buffer. Aplicar reabre la salida y guarda.
+    fn audio_window(&mut self, ctx: &egui::Context) {
+        let Some((list, draft, msg)) = self.audio_win.as_mut() else { return };
+        let (mut apply, mut close, mut refresh) = (false, false, false);
+        let mut open = true;
+        let combo = |ui: &mut egui::Ui, id: &str, cur: &mut Option<String>, items: &[String], default: &Option<String>| {
+            let label = match cur {
+                Some(n) if items.contains(n) => n.clone(),
+                Some(n) => format!("{n} (desconectado)"),
+                None => format!("Predeterminado del sistema{}", default.as_ref().map(|d| format!(" · {d}")).unwrap_or_default()),
+            };
+            egui::ComboBox::from_id_salt(id).width(360.0).selected_text(label).show_ui(ui, |ui| {
+                ui.selectable_value(cur, None, "Predeterminado del sistema");
+                for n in items {
+                    ui.selectable_value(cur, Some(n.clone()), n);
+                }
+            });
+        };
+        egui::Window::new("Dispositivos de audio").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("Salida (reproducción)");
+            combo(ui, "aud-out", &mut draft.output, &list.outputs, &list.default_output);
+            ui.add_space(6.0);
+            ui.label("Entrada (grabación)");
+            combo(ui, "aud-in", &mut draft.input, &list.inputs, &list.default_input);
+            match crate::core::audio::input_info(draft.input.as_deref()) {
+                Ok((n, ch, sr)) => ui.label(RichText::new(format!("{n}: {ch} canal(es), {sr} Hz")).size(10.5).color(theme::GRAY300)),
+                Err(e) => ui.label(RichText::new(format!("Entrada no disponible: {e}")).size(10.5).color(theme::GRAY300)),
+            };
+            ui.add_space(6.0);
+            ui.label("Tamaño de buffer de salida (menor = menos latencia, más riesgo de cortes)");
+            let cur = draft.buffer.map(|b| format!("{b} muestras")).unwrap_or_else(|| "Automático".into());
+            egui::ComboBox::from_id_salt("aud-buf").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                ui.selectable_value(&mut draft.buffer, None, "Automático");
+                for b in crate::core::audio::BUFFER_SIZES {
+                    ui.selectable_value(&mut draft.buffer, Some(b), format!("{b} muestras"));
+                }
+            });
+            if !msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(msg.as_str()).size(10.5).color(theme::CREAM));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Aplicar", true).clicked() {
+                    apply = true;
+                }
+                if theme::button(ui, "Actualizar lista", false).clicked() {
+                    refresh = true;
+                }
+                if theme::button(ui, "Cerrar", false).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if refresh {
+            *list = crate::core::audio::list_devices();
+        }
+        if apply {
+            let d = draft.clone();
+            self.ctx.playing = false;
+            self.audio.stop();
+            let (engine, err) = AudioEngine::with_prefs(&d);
+            self.audio = engine;
+            self.mix_dirty = true;
+            let text = match &err {
+                Some(e) => format!("No se pudo usar el dispositivo elegido ({e}); se usa el del sistema."),
+                None => format!("Salida activa: {} ({} Hz)", self.audio.device_name, self.audio.device_rate),
+            };
+            if err.is_none() {
+                self.audio_prefs = d;
+                if self.persist {
+                    if let Err(e) = self.audio_prefs.save() {
+                        self.log.push(LogKind::Warn, format!("No se pudieron guardar las preferencias de audio: {e}"));
+                    }
+                }
+            }
+            if let Some((_, _, m)) = self.audio_win.as_mut() {
+                *m = text.clone();
+            }
+            self.log.push(LogKind::Info, text);
+        }
+        if close || !open {
+            self.audio_win = None;
+        }
+    }
+
     fn rename_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.ctx.renaming else { return };
         if self.rename_buf.0 != id {
@@ -1336,6 +1431,11 @@ impl LeonWaveApp {
                 }
             });
             ui.menu_button(RichText::new("Transporte").size(11.5).color(theme::GRAY300), |ui| {
+                if ui.button("Dispositivos de audio…").on_hover_text("Elige la salida y la entrada de audio y el tamaño de buffer").clicked() {
+                    self.audio_win = Some((crate::core::audio::list_devices(), self.audio_prefs.clone(), String::new()));
+                    ui.close_menu();
+                }
+                ui.separator();
                 for id in ["core.transport.play", "core.transport.stop", "core.transport.to_start", "core.transport.loop", "core.transport.record"] {
                     self.op_item(ui, id, None);
                 }
@@ -1684,6 +1784,7 @@ impl eframe::App for LeonWaveApp {
 
         self.video_import_tick(ctx, now);
         self.rename_window(ctx);
+        self.audio_window(ctx);
 
         let mut actions = vec![];
         let mut faults = vec![];

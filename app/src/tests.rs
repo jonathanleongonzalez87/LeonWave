@@ -918,3 +918,18 @@ fn soltar_audio_en_pista_existente_y_crear_pistas_nuevas() {
     call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
     assert!(p.session_len() >= 60.0, "sesión {}", p.session_len());
 }
+
+#[test]
+fn preferencias_de_audio_ida_y_vuelta_y_motor_sin_dispositivo() {
+    use crate::core::audio::{AudioEngine, AudioPrefs};
+    let p = AudioPrefs { output: Some("Altavoces".into()), input: None, buffer: Some(256) };
+    let t = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<AudioPrefs>(&t).unwrap(), p);
+    // Un archivo viejo o incompleto carga con valores por defecto.
+    assert_eq!(serde_json::from_str::<AudioPrefs>("{}").unwrap(), AudioPrefs::default());
+    // Un dispositivo que no existe no rompe: el motor se abre igual (o queda sin sonido) y se informa el motivo.
+    let (_e, err) = AudioEngine::with_prefs(&AudioPrefs { output: Some("no-existe-xyz".into()), ..Default::default() });
+    assert!(err.is_some());
+    // Listar dispositivos no debe fallar aunque no haya ninguno.
+    let _ = crate::core::audio::list_devices();
+}

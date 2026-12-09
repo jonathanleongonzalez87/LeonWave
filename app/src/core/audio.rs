@@ -6,6 +6,74 @@ use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+/// Preferencias de dispositivos (se guardan en `%APPDATA%\LeonWaveudio.json`). `None` = el del sistema.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AudioPrefs {
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    /// Tamaño de buffer de salida en muestras (`None` = el del dispositivo).
+    #[serde(default)]
+    pub buffer: Option<u32>,
+}
+
+/// Tamaños de buffer ofrecidos en la ventana.
+pub const BUFFER_SIZES: [u32; 6] = [64, 128, 256, 512, 1024, 2048];
+
+impl AudioPrefs {
+    fn path() -> std::path::PathBuf {
+        crate::workspaces::config_dir().join("audio.json")
+    }
+    pub fn load() -> Self {
+        let mut p: Self = std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // Datos de un archivo externo: nombres acotados y buffer permitido.
+        p.output = p.output.filter(|s| s.len() <= 200);
+        p.input = p.input.filter(|s| s.len() <= 200);
+        p.buffer = p.buffer.filter(|b| BUFFER_SIZES.contains(b));
+        p
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let _ = std::fs::create_dir_all(crate::workspaces::config_dir());
+        std::fs::write(Self::path(), serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+}
+
+/// Dispositivos disponibles: (salidas, entradas, salida por defecto, entrada por defecto).
+pub struct DeviceList {
+    pub outputs: Vec<String>,
+    pub inputs: Vec<String>,
+    pub default_output: Option<String>,
+    pub default_input: Option<String>,
+}
+
+pub fn list_devices() -> DeviceList {
+    let host = cpal::default_host();
+    let names = |it: Result<Vec<cpal::Device>, String>| -> Vec<String> {
+        let mut v: Vec<String> = it.unwrap_or_default().iter().filter_map(|d| d.name().ok()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    DeviceList {
+        outputs: names(host.output_devices().map(|i| i.collect()).map_err(|e| e.to_string())),
+        inputs: names(host.input_devices().map(|i| i.collect()).map_err(|e| e.to_string())),
+        default_output: host.default_output_device().and_then(|d| d.name().ok()),
+        default_input: host.default_input_device().and_then(|d| d.name().ok()),
+    }
+}
+
+/// Datos de un dispositivo de entrada: (canales, frecuencia). Para mostrar en la ventana.
+pub fn input_info(name: Option<&str>) -> Result<(String, u16, u32), String> {
+    let host = cpal::default_host();
+    let dev = match name {
+        Some(n) => host.input_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| x == n).unwrap_or(false)).ok_or("el dispositivo ya no está conectado")?,
+        None => host.default_input_device().ok_or("no hay dispositivo de entrada")?,
+    };
+    let c = dev.default_input_config().map_err(|e| e.to_string())?;
+    Ok((dev.name().unwrap_or_default(), c.channels(), c.sample_rate().0))
+}
+
 pub struct PlayBuf {
     pub l: Arc<Vec<f32>>,
     pub r: Arc<Vec<f32>>,
@@ -45,21 +113,36 @@ impl AudioEngine {
     }
 
     pub fn new() -> Self {
-        match Self::try_new() {
-            Ok(e) => e,
-            Err(_) => Self::disabled(),
+        Self::with_prefs(&AudioPrefs::load()).0
+    }
+
+    /// Abre la salida elegida (o la del sistema). Si falla, devuelve el motor sin sonido y el motivo.
+    pub fn with_prefs(prefs: &AudioPrefs) -> (Self, Option<String>) {
+        match Self::try_new(prefs) {
+            Ok(e) => (e, None),
+            Err(e) => match Self::try_new(&AudioPrefs::default()) {
+                // El dispositivo elegido falló: se vuelve al del sistema y se avisa.
+                Ok(sys) if prefs.output.is_some() || prefs.buffer.is_some() => (sys, Some(e)),
+                _ => (Self::disabled(), Some(e)),
+            },
         }
     }
 
-    fn try_new() -> Result<Self, String> {
+    fn try_new(prefs: &AudioPrefs) -> Result<Self, String> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("sin dispositivo")?;
+        let device = match &prefs.output {
+            Some(n) => host.output_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| &x == n).unwrap_or(false)).ok_or_else(|| format!("'{n}' ya no está conectado"))?,
+            None => host.default_output_device().ok_or("sin dispositivo")?,
+        };
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared::default());
         let rate = config.sample_rate().0;
         let channels = config.channels() as usize;
         let fmt = config.sample_format();
-        let cfg: cpal::StreamConfig = config.into();
+        let mut cfg: cpal::StreamConfig = config.into();
+        if let Some(b) = prefs.buffer {
+            cfg.buffer_size = cpal::BufferSize::Fixed(b);
+        }
         let stream = match fmt {
             cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels)?,
             cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels)?,
