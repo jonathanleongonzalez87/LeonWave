@@ -90,9 +90,22 @@ impl Addon for EnvModule {
         }).category("Envolventes"))?;
 
         // V / P: mostrar u ocultar la envolvente de la pista seleccionada.
-        for (id, label, kind, key) in [("view_vol", "Envolvente de volumen de la pista", EnvKind::Vol, "V"), ("view_pan", "Envolvente de paneo de la pista", EnvKind::Pan, "P")] {
+        for (id, label, kind, key) in [("view_vol", "Envolvente de volumen (clip o pista)", EnvKind::Vol, "V"), ("view_pan", "Envolvente de paneo (clip o pista)", EnvKind::Pan, "P")] {
             r.operator(op(id, label, move |cx, _| {
-                let t = cx.ctx.selected_track.ok_or("Selecciona una pista primero")?;
+                // Con clips seleccionados la envolvente es de cada clip; si no, de la pista.
+                let clips = cx.ctx.selected_ids();
+                if !clips.is_empty() {
+                    let all_on = clips.iter().all(|c| cx.ctx.clip_env_view.get(c) == Some(&kind));
+                    for c in clips {
+                        if all_on {
+                            cx.ctx.clip_env_view.remove(&c);
+                        } else {
+                            cx.ctx.clip_env_view.insert(c, kind);
+                        }
+                    }
+                    return Ok(String::new());
+                }
+                let t = cx.ctx.selected_track.ok_or("Selecciona un clip o una pista primero")?;
                 if cx.ctx.track_env_view.get(&t) == Some(&kind) {
                     cx.ctx.track_env_view.remove(&t);
                 } else {

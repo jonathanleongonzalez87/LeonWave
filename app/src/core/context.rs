@@ -48,7 +48,7 @@ pub struct AppContext {
     /// Clip cuyo nombre se está editando (F2).
     pub renaming: Option<u32>,
     /// Envolvente de clips a la vista (botones del Multipista) y envolvente visible por pista (V / P).
-    pub clip_env_view: Option<EnvKind>,
+    pub clip_env_view: HashMap<u32, EnvKind>,
     pub track_env_view: HashMap<u32, EnvKind>,
     pub mode: EditMode,
     pub tool: Tool,
@@ -105,7 +105,7 @@ impl Default for AppContext {
             multi: BTreeSet::new(),
             clipboard: vec![],
             renaming: None,
-            clip_env_view: None,
+            clip_env_view: HashMap::new(),
             track_env_view: HashMap::new(),
             mode: EditMode::Destructive,
             tool: Tool::Select,

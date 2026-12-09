@@ -308,7 +308,7 @@ fn draw_clip(p: &egui::Painter, cx: &mut EditorCx, r: Rect, c: &Clip, t: &Track,
             let a = f.to_index(t0);
             let b = f.to_index(t1).max(a + 1);
             let (mn, mx) = peaks.range(f, false, a, b);
-            let env = dsp::clip_env(c, (x / w) as f64 * c.len);
+            let env = dsp::clip_gain_at(c, (x / w) as f64 * c.len);
             let h = (mx.abs().max(mn.abs()) * env).min(1.0) * amp;
             pb.line_segment([pos2(body.min.x + x, cy - h), pos2(body.min.x + x, cy + h.max(0.5))], Stroke::new(1.2, theme::with_a(col, 0.85)));
             x += 2.0;
@@ -356,8 +356,14 @@ impl Editor for MultitrackEditor {
             cx.invoke("core.video.add_lane", json!({}));
         }
         for (label, kind, tip) in [("Paneo clips", crate::core::context::EnvKind::Pan, "Muestra y edita la envolvente de paneo de los clips (nodos)"), ("Volumen clips", crate::core::context::EnvKind::Vol, "Muestra y edita la envolvente de volumen de los clips (nodos)")] {
-            if theme::button(&mut hui, label, cx.ctx.clip_env_view == Some(kind)).on_hover_text(tip).clicked() {
-                cx.ctx.clip_env_view = if cx.ctx.clip_env_view == Some(kind) { None } else { Some(kind) };
+            if theme::button(&mut hui, label, cx.ctx.clip_env_view.values().any(|k| *k == kind)).on_hover_text(tip).clicked() {
+                let on = cx.ctx.clip_env_view.values().any(|k| *k == kind);
+                cx.ctx.clip_env_view.clear();
+                if !on {
+                    for c in project.tracks.iter().flat_map(|t| t.clips.iter()) {
+                        cx.ctx.clip_env_view.insert(c.id, kind);
+                    }
+                }
             }
         }
         if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
@@ -652,8 +658,9 @@ impl Editor for MultitrackEditor {
             if let Some(kind) = cx.ctx.track_env_view.get(&t.id).copied() {
                 let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&t.vol_env, t.vol) } else { (&t.pan_env, t.pan) };
                 env_layer(ui, cx, &pl, area_y.intersect(lanes), env, "track", t.id, kind, session, &|tt| tm.x(tt), &|x| tm.t(x), rest);
-            } else if let Some(kind) = cx.ctx.clip_env_view {
+            } else if !cx.ctx.clip_env_view.is_empty() {
                 for c in &t.clips {
+                    let Some(kind) = cx.ctx.clip_env_view.get(&c.id).copied() else { continue };
                     let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
                     if x1 < lanes.min.x || x0 > lanes.max.x {
                         continue;
