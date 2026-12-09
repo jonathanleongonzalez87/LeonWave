@@ -115,15 +115,22 @@ pub fn short_id(id: &str) -> &str {
     id.rsplit('.').next().unwrap_or(id)
 }
 
-/// Alt+N de un editor del núcleo según su posición en los grupos (1..9).
-pub fn panel_key(short: &str) -> Option<usize> {
-    PANEL_GROUPS.iter().flat_map(|(_, ids)| ids.iter()).position(|s| *s == short).map(|i| i + 1).filter(|k| *k <= 9)
-}
-
-/// Editor del núcleo para Alt+`key`.
-pub fn panel_for_key(registry: &crate::core::registry::Registry, key: usize) -> Option<String> {
-    let short = PANEL_GROUPS.iter().flat_map(|(_, ids)| ids.iter()).nth(key.checked_sub(1)?)?;
-    registry.editors.iter().find(|e| matches!(e.owner, Owner::Core(_)) && short_id(&e.id) == *short).map(|e| e.id.clone())
+/// Ícono de un editor en el selector de paneles.
+pub fn panel_icon(id: &str, core: bool) -> Icon {
+    if !core {
+        return if id.contains("spectrum") { Icon::Spectrum } else { Icon::Puzzle };
+    }
+    match short_id(id) {
+        "waveform" => Icon::Wave,
+        "multitrack" => Icon::Tracks,
+        "files" => Icon::Folder,
+        "mixer" => Icon::Mixer,
+        "effects" => Icon::Rack,
+        "video" => Icon::Film,
+        "inspector" => Icon::Info,
+        "console" => Icon::Terminal,
+        _ => Icon::Puzzle,
+    }
 }
 
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
@@ -170,22 +177,29 @@ fn draw_area(ui: &mut egui::Ui, rect: Rect, area: &mut Area, env: &mut Env, maxi
                 let cur = def.as_ref().map(|d| d.id.as_str());
                 let mut column = |ui: &mut egui::Ui, title: &str, items: Vec<(&crate::core::registry::EditorDef, Option<usize>)>| {
                     ui.vertical(|ui| {
-                        ui.set_min_width(190.0);
-                        ui.label(RichText::new(title).size(11.0).color(theme::GRAY300));
-                        ui.add_space(2.0);
-                        for (e, key) in items {
-                            let mut b = egui::Button::new(e.label.as_str()).selected(cur == Some(e.id.as_str())).min_size(vec2(180.0, 0.0));
-                            if let Some(k) = key {
-                                b = b.shortcut_text(format!("Alt+{k}"));
+                        ui.set_min_width(180.0);
+                        ui.label(RichText::new(title.to_uppercase()).size(9.5).color(theme::GRAY300));
+                        ui.add_space(4.0);
+                        for (e, _) in items {
+                            // Fila plana: ícono + nombre, sin recuadro; se resalta al pasar el ratón o si es el panel actual.
+                            let (rect, resp) = ui.allocate_exact_size(vec2(180.0, 24.0), Sense::click());
+                            let on = cur == Some(e.id.as_str());
+                            if on {
+                                ui.painter().rect_filled(rect, CornerRadius::same(4), theme::orange_a(0.85));
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(4), theme::GRAPHITE700);
                             }
-                            if ui.add(b).clicked() {
+                            let col = if on { theme::CARBON } else if resp.hovered() { theme::CREAM } else { theme::GRAY300 };
+                            theme::paint_icon(ui.painter(), Rect::from_center_size(pos2(rect.min.x + 14.0, rect.center().y), vec2(16.0, 16.0)), panel_icon(&e.id, matches!(e.owner, Owner::Core(_))), col);
+                            ui.painter().text(pos2(rect.min.x + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, &e.label, egui::FontId::proportional(12.0), if on { theme::CARBON } else { theme::CREAM });
+                            if resp.clicked() {
                                 env.actions.push(AreaAction::SetEditor(area.id, e.id.clone()));
                             }
                         }
                     });
                 };
                 for (title, ids) in PANEL_GROUPS {
-                    let items: Vec<_> = ids.iter().filter_map(|short| env.registry.editors.iter().find(|e| matches!(e.owner, Owner::Core(_)) && short_id(&e.id) == *short).map(|e| (e, panel_key(short)))).collect();
+                    let items: Vec<_> = ids.iter().filter_map(|short| env.registry.editors.iter().find(|e| matches!(e.owner, Owner::Core(_)) && short_id(&e.id) == *short).map(|e| (e, None::<usize>))).collect();
                     if !items.is_empty() {
                         column(ui, title, items);
                         ui.separator();

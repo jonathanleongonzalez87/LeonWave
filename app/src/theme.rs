@@ -152,6 +152,13 @@ pub enum Icon {
     Plus,
     Logo,
     Puzzle,
+    Folder,
+    Mixer,
+    Rack,
+    Film,
+    Info,
+    Terminal,
+    Spectrum,
 }
 
 fn map(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -320,6 +327,40 @@ pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Plus => {
             line(p, r, &[(12., 5.), (12., 19.)], s);
             line(p, r, &[(5., 12.), (19., 12.)], s);
+        }
+        Icon::Folder => closed(p, r, &[(2., 6.), (9., 6.), (11., 9.), (22., 9.), (22., 20.), (2., 20.)], s),
+        Icon::Mixer => {
+            for (x, y) in [(6., 14.), (12., 8.), (18., 16.)] {
+                line(p, r, &[(x, 3.), (x, 21.)], s);
+                fill(p, r, &[(x - 3., y - 1.5), (x + 3., y - 1.5), (x + 3., y + 1.5), (x - 3., y + 1.5)], c);
+            }
+        }
+        Icon::Rack => {
+            for y in [4., 10., 16.] {
+                closed(p, r, &[(3., y), (21., y), (21., y + 4.), (3., y + 4.)], s);
+                circle(p, r, 7., y + 2., 0.9, s);
+                line(p, r, &[(12., y + 2.), (18., y + 2.)], s);
+            }
+        }
+        Icon::Film => {
+            closed(p, r, &[(3., 5.), (21., 5.), (21., 19.), (3., 19.)], s);
+            fill(p, r, &[(10., 8.5), (16., 12.), (10., 15.5)], c);
+        }
+        Icon::Info => {
+            circle(p, r, 12., 12., 9., s);
+            line(p, r, &[(12., 11.), (12., 17.)], s);
+            fill(p, r, &[(11., 7.), (13., 7.), (13., 9.), (11., 9.)], c);
+        }
+        Icon::Terminal => {
+            closed(p, r, &[(2., 4.), (22., 4.), (22., 20.), (2., 20.)], s);
+            line(p, r, &[(6., 9.), (10., 12.), (6., 15.)], s);
+            line(p, r, &[(12., 16.), (17., 16.)], s);
+        }
+        Icon::Spectrum => {
+            for (i, h) in [6., 12., 17., 9., 14., 5.].into_iter().enumerate() {
+                let x = 4. + i as f32 * 3.2;
+                line(p, r, &[(x, 21.), (x, 21. - h)], Stroke::new(2.2, c));
+            }
         }
         Icon::Puzzle => {
             closed(p, r, &[(4., 8.), (9., 8.), (9., 5.), (13., 5.), (13., 8.), (18., 8.), (18., 12.), (21., 12.), (21., 16.), (18., 16.), (18., 20.), (4., 20.)], s);
