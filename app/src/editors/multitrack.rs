@@ -600,23 +600,6 @@ impl Editor for MultitrackEditor {
                 let sel = sel_set.contains(&c.id);
                 draw_clip(&pl, cx, r, c, t, sel, audible);
             }
-            // Envolventes: de la pista (V / P) o de los clips (botones de la cabecera).
-            let area_y = Rect::from_min_max(pos2(lr.min.x, lr.min.y + 6.0), pos2(lr.max.x, lr.max.y - 6.0));
-            if let Some(kind) = cx.ctx.track_env_view.get(&t.id).copied() {
-                let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&t.vol_env, t.vol) } else { (&t.pan_env, t.pan) };
-                env_layer(ui, cx, &pl, area_y.intersect(lanes), env, "track", t.id, kind, session, &|tt| tm.x(tt), &|x| tm.t(x), rest);
-            } else if let Some(kind) = cx.ctx.clip_env_view {
-                for c in &t.clips {
-                    let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
-                    if x1 < lanes.min.x || x0 > lanes.max.x {
-                        continue;
-                    }
-                    let body = Rect::from_min_max(pos2(x0, lr.min.y + 22.0), pos2(x1.max(x0 + 4.0), lr.max.y - 8.0));
-                    let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&c.vol_env, 1.0) } else { (&c.pan_env, 0.0) };
-                    let start = c.start;
-                    env_layer(ui, cx, &pl, body.intersect(lanes), env, "clip", c.id, kind, c.len, &|tt| tm.x(start + tt), &|x| tm.t(x) - start, rest);
-                }
-            }
             // Interacción del carril
             let lresp = ui.interact(lr.intersect(lanes), ui.id().with(("lane", t.id)), Sense::click_and_drag());
             let hit = |pp: Pos2| t.clips.iter().rev().find(|c| pp.x >= tm.x(c.start) && pp.x <= tm.x(c.end()) && pp.y >= lr.min.y + 6.0 && pp.y <= lr.max.y - 6.0).cloned();
@@ -663,6 +646,23 @@ impl Editor for MultitrackEditor {
             }
             if lresp.drag_stopped() {
                 drag = None;
+            }
+            // Envolventes: de la pista (V / P) o de los clips (botones de la cabecera).
+            let area_y = Rect::from_min_max(pos2(lr.min.x, lr.min.y + 6.0), pos2(lr.max.x, lr.max.y - 6.0));
+            if let Some(kind) = cx.ctx.track_env_view.get(&t.id).copied() {
+                let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&t.vol_env, t.vol) } else { (&t.pan_env, t.pan) };
+                env_layer(ui, cx, &pl, area_y.intersect(lanes), env, "track", t.id, kind, session, &|tt| tm.x(tt), &|x| tm.t(x), rest);
+            } else if let Some(kind) = cx.ctx.clip_env_view {
+                for c in &t.clips {
+                    let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
+                    if x1 < lanes.min.x || x0 > lanes.max.x {
+                        continue;
+                    }
+                    let body = Rect::from_min_max(pos2(x0, lr.min.y + 22.0), pos2(x1.max(x0 + 4.0), lr.max.y - 8.0));
+                    let (env, rest) = if kind == crate::core::context::EnvKind::Vol { (&c.vol_env, 1.0) } else { (&c.pan_env, 0.0) };
+                    let start = c.start;
+                    env_layer(ui, cx, &pl, body.intersect(lanes), env, "clip", c.id, kind, c.len, &|tt| tm.x(start + tt), &|x| tm.t(x) - start, rest);
+                }
             }
         }
 
