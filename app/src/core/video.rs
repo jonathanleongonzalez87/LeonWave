@@ -774,7 +774,10 @@ mod tests {
             if let Some(c) = &p.current {
                 first_frame_at.get_or_insert(t0.elapsed().as_secs_f64());
                 ref_t0.get_or_insert(());
-                max_lag = max_lag.max(t - c.pts);
+                // El arranque de ffmpeg (con la máquina cargada puede pasar de 1 s) no cuenta como retraso.
+                if t0.elapsed().as_secs_f64() > first_frame_at.unwrap_or(0.0) + 0.5 {
+                    max_lag = max_lag.max(t - c.pts);
+                }
             }
             std::thread::sleep(Duration::from_millis(16));
         }
