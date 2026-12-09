@@ -44,6 +44,8 @@ pub struct LeonWaveApp {
     hovered_area: Option<(u32, String)>,
     last_timeline_area: Option<u32>,
     requests: Vec<Request>,
+    /// Texto del cuadro «Renombrar clip» (id del clip, texto).
+    rename_buf: (u32, String),
     toast: Option<(String, f64)>,
     /// Cuándo apareció el aviso y cuándo cambió su texto por última vez (para animarlo).
     toast_t: (f64, f64),
@@ -141,6 +143,7 @@ impl LeonWaveApp {
             hovered_area: None,
             last_timeline_area: None,
             requests: vec![],
+            rename_buf: (0, String::new()),
             toast: None,
             toast_t: (0.0, 0.0),
             drop_ask: None,
@@ -328,6 +331,10 @@ impl LeonWaveApp {
             if self.project.clip(t, c).is_none() {
                 self.ctx.selected_clip = None;
             }
+        }
+        if !self.ctx.multi.is_empty() {
+            let alive: std::collections::BTreeSet<u32> = self.project.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).chain(self.project.video_clips.iter().map(|v| v.id)).collect();
+            self.ctx.multi.retain(|id| alive.contains(id));
         }
         if let Some(f) = self.project.file(self.ctx.active_file) {
             let d = f.duration();
@@ -605,6 +612,47 @@ impl LeonWaveApp {
     }
 
     /// Reemplaza la sesión actual: contexto, historial y cachés vuelven a empezar.
+    /// Cuadro «Renombrar clip» (F2): Enter acepta, Esc cancela.
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.ctx.renaming else { return };
+        if self.rename_buf.0 != id {
+            let cur = self.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).map(|c| c.title.clone()).or_else(|| self.project.video_clips.iter().find(|v| v.id == id).map(|v| v.title.clone()));
+            let Some(cur) = cur else {
+                self.ctx.renaming = None;
+                return;
+            };
+            self.rename_buf = (id, cur);
+        }
+        let (mut accept, mut cancel) = (false, false);
+        egui::Window::new("Renombrar clip").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.rename_buf.1).desired_width(260.0).char_limit(120));
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                accept = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Aceptar", true).clicked() {
+                    accept = true;
+                }
+                if theme::button(ui, "Cancelar", false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if accept {
+            let title = self.rename_buf.1.clone();
+            self.requests.push(Request::Invoke(Invocation { op: "core.edit.rename".into(), args: json!({"id": id, "title": title}), coalesce: None }));
+        }
+        if accept || cancel {
+            self.ctx.renaming = None;
+        }
+    }
+
     /// Importación de video en segundo plano: aplica lo que terminó (un paso deshacible por video),
     /// lanza el siguiente de la cola y dibuja el progreso con su botón de cancelar.
     fn video_import_tick(&mut self, ctx: &egui::Context, now: f64) {
@@ -1120,6 +1168,19 @@ impl LeonWaveApp {
                 self.set_workspace(k, now);
             }
         }
+        // Portapapeles de clips (Multipista): egui entrega Ctrl+C / X / V como eventos, no como teclas.
+        if !files {
+            let (copy, cut, paste) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.events.iter().any(|e| matches!(e, egui::Event::Cut)), i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))));
+            for (hit, op) in [(copy, "core.edit.copy"), (cut, "core.edit.cut"), (paste, "core.edit.paste")] {
+                if hit {
+                    self.requests.push(Request::Invoke(Invocation { op: op.into(), args: json!({}), coalesce: None }));
+                }
+            }
+            // Supr quita los clips seleccionados (en Edición de Onda sigue borrando la selección de tiempo).
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Delete)) {
+                self.requests.push(Request::Invoke(Invocation { op: "core.edit.delete_selection".into(), args: json!({}), coalesce: None }));
+            }
+        }
         let mut binds = self.registry.keymap.clone();
         binds.sort_by_key(|b| std::cmp::Reverse(b.shortcut.ctrl as u8 + b.shortcut.shift as u8 + b.shortcut.alt as u8));
         for b in binds {
@@ -1618,6 +1679,7 @@ impl eframe::App for LeonWaveApp {
         }
 
         self.video_import_tick(ctx, now);
+        self.rename_window(ctx);
 
         let mut actions = vec![];
         let mut faults = vec![];

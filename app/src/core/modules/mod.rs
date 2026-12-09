@@ -2,6 +2,7 @@
 //! `Owner::Core`. Un addon promovido termina aquí: se lista en `core_modules()` y su
 //! `legacy` id queda como alias (ver ARCHITECTURE.md, "Promoción").
 
+pub mod edit;
 pub mod multitrack;
 pub mod transport;
 pub mod video;
@@ -19,6 +20,7 @@ pub fn core_modules() -> Vec<(String, Arc<dyn Addon>)> {
         ("wave".into(), Arc::new(wave::WaveModule)),
         ("mt".into(), Arc::new(multitrack::MultitrackModule)),
         ("video".into(), Arc::new(video::VideoModule)),
+        ("edit".into(), Arc::new(edit::EditModule)),
         ("editors".into(), Arc::new(crate::editors::CoreEditors)),
     ]
 }

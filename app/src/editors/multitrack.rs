@@ -62,6 +62,17 @@ fn thumbs_for(ui: &egui::Ui, c: &VideoClip) -> Thumbs {
     st
 }
 
+/// Ctrl+clic: añade o quita un clip de la selección múltiple (la selección principal pasa a ella).
+fn toggle_multi(cx: &mut EditorCx, id: u32) {
+    let mut set = cx.ctx.selected_ids();
+    if !set.remove(&id) {
+        set.insert(id);
+    }
+    cx.ctx.selected_clip = None;
+    cx.ctx.selected_video_clip = None;
+    cx.ctx.multi = set;
+}
+
 fn draw_video_clip(p: &egui::Painter, ui: &egui::Ui, r: Rect, c: &VideoClip, selected: bool) {
     let col = theme::SKY;
     p.rect_filled(r, CornerRadius::same(6), theme::with_a(theme::SURFACE, 0.92));
@@ -332,7 +343,7 @@ impl Editor for MultitrackEditor {
                 }
                 let lr = lane_rect(c.lane.min(nlanes - 1));
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 4.0), pos2(x1.max(x0 + 4.0), lr.max.y - 4.0));
-                draw_video_clip(&pl, ui, r, c, cx.ctx.selected_video_clip == Some(c.id));
+                draw_video_clip(&pl, ui, r, c, cx.ctx.selected_video_clip == Some(c.id) || cx.ctx.multi.contains(&c.id));
             }
             let lane_at = |y: f32| (nlanes as i32 - 1 - ((y - vy) / VIDEO_H).floor() as i32).clamp(0, nlanes as i32 - 1) as u32;
             let vresp = ui.interact(vlr.intersect(lanes), ui.id().with("video-lane"), Sense::click_and_drag());
@@ -372,8 +383,13 @@ impl Editor for MultitrackEditor {
                             cx.ctx.selected_video_clip = Some(c.id);
                             cx.invoke("core.video.split", json!({"clip": c.id, "time": tm.t(pp.x)}));
                         }
-                        Some((c, _)) => cx.ctx.selected_video_clip = Some(c.id),
+                        Some((c, _)) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, c.id),
+                        Some((c, _)) => {
+                            cx.ctx.multi.clear();
+                            cx.ctx.selected_video_clip = Some(c.id);
+                        }
                         None => {
+                            cx.ctx.multi.clear();
                             cx.ctx.selected_video_clip = None;
                             cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);
                         }
@@ -448,7 +464,7 @@ impl Editor for MultitrackEditor {
                     continue;
                 }
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
-                let sel = cx.ctx.selected_clip == Some((t.id, c.id));
+                let sel = cx.ctx.selected_clip == Some((t.id, c.id)) || cx.ctx.multi.contains(&c.id);
                 draw_clip(&pl, cx, r, c, t, sel, audible);
             }
             // Interacción del carril
@@ -476,11 +492,14 @@ impl Editor for MultitrackEditor {
                         Some(c) if cx.ctx.tool == Tool::Razor => {
                             cx.invoke("core.mt.split", json!({"track": t.id, "clip": c.id, "time": tm.t(pp.x)}));
                         }
+                        Some(c) if ui.input(|i| i.modifiers.command) => toggle_multi(cx, c.id),
                         Some(c) => {
+                            cx.ctx.multi.clear();
                             cx.ctx.selected_clip = Some((t.id, c.id));
                             cx.ctx.selected_track = Some(t.id);
                         }
                         None => {
+                            cx.ctx.multi.clear();
                             cx.ctx.selected_track = Some(t.id);
                             cx.ctx.selected_clip = None;
                             cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);

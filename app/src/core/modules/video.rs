@@ -236,7 +236,7 @@ impl Addon for VideoModule {
             }
             cx.project.video_lanes = cx.project.lane_count() + 1;
             Ok(format!("Pista de video V{} creada", cx.project.video_lanes))
-        }).category("Video"))?;
+        }).category("Video").shortcut("Ctrl+Shift+Q"))?;
 
         r.operator(op("remove_lane", "Quitar pista de video vacía", |cx, _a| {
             let n = cx.project.lane_count();

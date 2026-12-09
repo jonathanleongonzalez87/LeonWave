@@ -184,6 +184,76 @@ fn video_cuchilla_pistas_y_recorte() {
 }
 
 #[test]
+fn edicion_seleccion_copiar_pegar_y_renombrar() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    let ids: Vec<u32> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+    assert!(!ids.is_empty());
+    // Sin selección, nada que copiar ni borrar.
+    assert!(call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.edit.delete_selection", json!({})).is_err());
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    assert_eq!(c.selected_ids().len(), ids.len());
+    // Copiar y pegar en el cabezal: se duplican con ids nuevos y quedan seleccionados.
+    call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 20.0;
+    let n0: usize = p.tracks.iter().map(|t| t.clips.len()).sum();
+    call(&reg, &mut p, &mut c, "core.edit.paste", json!({})).unwrap();
+    let n1: usize = p.tracks.iter().map(|t| t.clips.len()).sum();
+    assert_eq!(n1, n0 * 2);
+    assert_eq!(c.multi.len(), n0);
+    assert!(c.multi.iter().all(|id| !ids.contains(id)));
+    let first = p.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.id > 0 && !ids.contains(&c.id)).map(|c| c.start).fold(f64::MAX, f64::min);
+    assert!((first - 20.0).abs() < 1e-9, "{first}");
+    // Cortar la selección pegada y volver a pegarla.
+    call(&reg, &mut p, &mut c, "core.edit.cut", json!({})).unwrap();
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), n0);
+    // Renombrar.
+    call(&reg, &mut p, &mut c, "core.edit.rename", json!({"id": ids[0], "title": "  Nuevo nombre "})).unwrap();
+    assert_eq!(p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ids[0]).unwrap().title, "Nuevo nombre");
+    assert!(call(&reg, &mut p, &mut c, "core.edit.rename", json!({"id": ids[0], "title": "   "})).is_err());
+    // Mute / solo de la pista seleccionada.
+    let tid = p.tracks[0].id;
+    c.selected_track = Some(tid);
+    call(&reg, &mut p, &mut c, "core.edit.track_mute", json!({})).unwrap();
+    assert!(p.tracks[0].mute);
+    call(&reg, &mut p, &mut c, "core.edit.track_solo", json!({})).unwrap();
+    assert!(p.tracks[0].solo);
+    // Deseleccionar y quitar.
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    call(&reg, &mut p, &mut c, "core.edit.delete_selection", json!({})).unwrap();
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 0);
+    // Ctrl+A en Edición de Onda selecciona todo el archivo.
+    c.mode = crate::core::context::EditMode::Destructive;
+    c.active_file = p.files[0].id;
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    assert!((c.selection.1 - p.files[0].duration()).abs() < 1e-9);
+}
+
+#[test]
+fn pegar_video_enlaza_con_su_audio_pegado() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    let ac = p.tracks[0].clips[0].id;
+    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: p.tracks[0].clips[0].start, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 1 });
+    c.multi = [ac, 901].into_iter().collect();
+    call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 30.0;
+    call(&reg, &mut p, &mut c, "core.edit.paste", json!({})).unwrap();
+    assert_eq!(p.video_clips.len(), 2);
+    let v = &p.video_clips[1];
+    assert_eq!((v.lane, v.start), (1, 30.0));
+    let new_audio = v.audio_clip.expect("enlazado al audio pegado");
+    assert_ne!(new_audio, ac);
+    assert!(p.tracks.iter().flat_map(|t| t.clips.iter()).any(|c| c.id == new_audio && (c.start - 30.0).abs() < 1e-9));
+}
+
+#[test]
 fn video_importar_mover_guardar_y_quitar() {
     let (reg, _h, _l) = setup();
     let mut p = small_project();

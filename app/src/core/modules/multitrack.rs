@@ -70,7 +70,7 @@ impl Addon for MultitrackModule {
             cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
-        }).category("Multipista").shortcut("Ctrl+Shift+N"))?;
+        }).category("Multipista").shortcut("Ctrl+Q"))?;
 
         r.operator(op("drop_audio", "Soltar audio en la sesión", |cx, a| {
             // Fuentes: rutas de disco (se leen) y/o medios que ya están en la sesión.

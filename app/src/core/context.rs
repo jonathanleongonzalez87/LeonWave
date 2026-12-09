@@ -2,7 +2,7 @@
 //! selección, el cabezal y el transporte. No entra en el deshacer (como en un DAW real,
 //! deshacer no mueve el cabezal), pero los operadores lo leen y pueden ajustarlo.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -34,6 +34,12 @@ pub struct AppContext {
     pub selected_clip: Option<(u32, u32)>,
     /// Clip de la pista de video seleccionado.
     pub selected_video_clip: Option<u32>,
+    /// Selección múltiple (ids de clips de audio y de video), junto con la selección principal.
+    pub multi: BTreeSet<u32>,
+    /// Portapapeles de clips (copiar / cortar / pegar).
+    pub clipboard: Vec<ClipItem>,
+    /// Clip cuyo nombre se está editando (F2).
+    pub renaming: Option<u32>,
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
@@ -48,6 +54,22 @@ pub struct AppContext {
     pub saved: HashMap<u32, u64>,
     /// Qué se sabe del archivo de origen de cada medio (canales, avisos, fecha en disco).
     pub src: HashMap<u32, SrcInfo>,
+}
+
+/// Un clip copiado: de audio (con su pista de origen) o de video.
+#[derive(Clone, Debug)]
+pub enum ClipItem {
+    Audio { track: u32, clip: super::project::Clip },
+    Video { clip: super::project::VideoClip },
+}
+
+impl ClipItem {
+    pub fn start(&self) -> f64 {
+        match self {
+            ClipItem::Audio { clip, .. } => clip.start,
+            ClipItem::Video { clip } => clip.start,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +92,9 @@ impl Default for AppContext {
             selected_track: None,
             selected_clip: None,
             selected_video_clip: None,
+            multi: BTreeSet::new(),
+            clipboard: vec![],
+            renaming: None,
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,
@@ -96,6 +121,13 @@ impl AppContext {
             Some(v) => *v != f.version,
             None => f.dirty,
         }
+    }
+    /// Todos los clips seleccionados (la selección principal y la múltiple).
+    pub fn selected_ids(&self) -> BTreeSet<u32> {
+        let mut s = self.multi.clone();
+        s.extend(self.selected_clip.map(|(_, c)| c));
+        s.extend(self.selected_video_clip);
+        s
     }
     pub fn has_selection(&self) -> bool {
         (self.selection.1 - self.selection.0).abs() > 0.0005
