@@ -32,7 +32,8 @@ impl Addon for TransportModule {
             Ok(if cx.ctx.looping { "Bucle activado" } else { "Bucle desactivado" }.into())
         }).ui_only().category("Transporte").shortcut("L"))?;
         r.operator(op("record", "Grabar", |cx, _| {
-            if !cx.ctx.recording && !cx.project.tracks.iter().any(|t| t.arm) {
+            // Edición de Onda no usa pistas: graba sobre un archivo. Solo la Multipista pide una pista armada.
+            if !cx.ctx.recording && cx.ctx.mode == crate::core::context::EditMode::NonDestructive && !cx.project.tracks.iter().any(|t| t.arm) {
                 return Err("Arma una pista para grabar (botón R de la pista)".into());
             }
             cx.ctx.recording = !cx.ctx.recording;
