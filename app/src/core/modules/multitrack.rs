@@ -82,6 +82,17 @@ impl Addon for MultitrackModule {
                 return Err("demasiados archivos en la sesión".into());
             }
             let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
+            let mut take = take;
+            // Punch: la toma termina en el punto de salida y reemplaza lo que había en el rango.
+            let punch = cx.ctx.punch_end.take().map(|end| (cx.ctx.rec_start, end));
+            if let Some((s, e)) = punch {
+                let keep = (((e - s).max(0.0)) * take.rate as f64) as usize;
+                take.l.truncate(keep);
+                take.r.truncate(keep);
+                if take.l.len() < take.rate as usize / 20 {
+                    return Err("La toma del punch es demasiado corta; se descartó".into());
+                }
+            }
             let n = cx.project.files.len() + 1;
             let fid = cx.project.alloc_id();
             let color = PALETTE[cx.project.files.len() % PALETTE.len()];
@@ -93,7 +104,11 @@ impl Addon for MultitrackModule {
             let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
             cx.project.bars = cx.project.bars.max(need.min(1024));
             let cid = cx.project.alloc_id();
+            let extra = cx.project.alloc_id();
             let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
+            if let Some((s, e)) = punch {
+                punch_cut(tr, s, s + dur.min(e - s), extra);
+            }
             tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             cx.ctx.selected_clip = Some((tid, cid));
             Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }))
@@ -391,4 +406,39 @@ impl Addon for MultitrackModule {
         }).category("Efectos"))?;
         Ok(())
     }
+}
+
+/// Quita de la pista lo que hay en [s, e): recorta, parte o elimina los clips que lo cruzan (el audio original no se toca).
+/// `new_id` es el id para la mitad derecha si un clip queda partido en dos.
+pub fn punch_cut(t: &mut Track, s: f64, e: f64, new_id: u32) {
+    let mut out: Vec<Clip> = vec![];
+    for c in t.clips.drain(..) {
+        if c.end() <= s || c.start >= e {
+            out.push(c);
+            continue;
+        }
+        if c.start < s {
+            let mut left = c.clone();
+            left.len = s - c.start;
+            left.fade_out = 0.0;
+            left.vol_env = c.vol_env.split(s - c.start).0;
+            left.pan_env = c.pan_env.split(s - c.start).0;
+            out.push(left);
+        }
+        if c.end() > e {
+            let mut right = c.clone();
+            if c.start < s {
+                right.id = new_id;
+            }
+            let cut = (e - c.start).max(0.0);
+            right.start = e.max(c.start);
+            right.offset = c.offset + cut.max(0.0);
+            right.len = c.end() - right.start;
+            right.fade_in = 0.0;
+            right.vol_env = c.vol_env.split(cut).1;
+            right.pan_env = c.pan_env.split(cut).1;
+            out.push(right);
+        }
+    }
+    t.clips = out;
 }

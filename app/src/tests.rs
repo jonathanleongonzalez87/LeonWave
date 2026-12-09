@@ -1049,3 +1049,36 @@ fn metronomo_monitor_y_cuenta_previa_son_operadores_sin_deshacer() {
     e.set_monitor(true);
     e.click(true);
 }
+
+#[test]
+fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
+    use crate::core::project::{Clip, Env};
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    // Sin selección el punch no deja grabar; en Edición de Onda tampoco.
+    p.tracks.iter_mut().for_each(|t| t.arm = false);
+    let tid = p.tracks[0].id;
+    let fid = p.files[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.punch", json!({})).unwrap();
+    c.selection = (0.0, 0.0);
+    assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
+    // Un clip de 0 a 10 s; punch de 4 a 6 s: queda partido en dos y entra la toma en medio.
+    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default() }];
+    c.selection = (4.0, 6.0);
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    c.recording = false;
+    c.rec_start = 4.0;
+    c.punch_end = Some(6.0);
+    let long: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: long.clone(), r: long, truncated: false });
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let mut cl: Vec<(f64, f64, f64)> = p.tracks[0].clips.iter().map(|x| (x.start, x.len, x.offset)).collect();
+    cl.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(cl.len(), 3, "{cl:?}");
+    assert!((cl[0].0 - 0.0).abs() < 1e-9 && (cl[0].1 - 4.0).abs() < 1e-9);
+    assert!((cl[1].0 - 4.0).abs() < 1e-9 && (cl[1].1 - 2.0).abs() < 0.01, "la toma se recorta al punto de salida: {cl:?}");
+    assert!((cl[2].0 - 6.0).abs() < 1e-9 && (cl[2].1 - 4.0).abs() < 1e-9 && (cl[2].2 - 6.0).abs() < 1e-9);
+}

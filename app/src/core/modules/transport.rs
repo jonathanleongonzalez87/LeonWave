@@ -39,6 +39,14 @@ impl Addon for TransportModule {
         }).ui_only().category("Transporte").shortcut("L"))?;
         r.operator(op("record", "Grabar", |cx, _| {
             // Edición de Onda no usa pistas: graba sobre un archivo. Solo la Multipista pide una pista armada.
+            if !cx.ctx.recording && cx.ctx.punch {
+                if cx.ctx.mode != crate::core::context::EditMode::NonDestructive {
+                    return Err("El punch in/out se usa en la Multipista (apágalo para grabar en Edición de Onda)".into());
+                }
+                if !cx.ctx.has_selection() {
+                    return Err("Punch: marca con el ratón el rango de tiempo donde se grabará".into());
+                }
+            }
             if !cx.ctx.recording && cx.ctx.mode == crate::core::context::EditMode::NonDestructive && !cx.project.tracks.iter().any(|t| t.arm) {
                 return Err("Arma una pista para grabar (botón R de la pista)".into());
             }
@@ -52,6 +60,10 @@ impl Addon for TransportModule {
         r.operator(op("monitor", "Monitoreo de entrada", |cx, _| {
             cx.ctx.monitor = !cx.ctx.monitor;
             Ok(if cx.ctx.monitor { "Monitoreo activado: oyes la entrada al grabar (usa audífonos para evitar acople)" } else { "Monitoreo desactivado" }.into())
+        }).ui_only().category("Transporte"))?;
+        r.operator(op("punch", "Punch in/out (grabar solo en la selección)", |cx, _| {
+            cx.ctx.punch = !cx.ctx.punch;
+            Ok(if cx.ctx.punch { "Punch activado: se graba solo dentro de la selección de tiempo" } else { "Punch desactivado" }.into())
         }).ui_only().category("Transporte"))?;
         r.operator(op("count_in", "Cuenta previa (0, 1 o 2 compases)", |cx, _| {
             cx.ctx.count_in = (cx.ctx.count_in + 1) % 3;

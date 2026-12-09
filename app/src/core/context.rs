@@ -44,6 +44,9 @@ pub struct AppContext {
     pub monitor: bool,
     pub count_in: u8,
     pub counting: u32,
+    /// Punch in/out: graba solo dentro de la selección de tiempo (Multipista). `punch_end` = fin del rango de la toma en curso.
+    pub punch: bool,
+    pub punch_end: Option<f64>,
     pub take: Option<crate::core::record::Take>,
     pub rec_info: Option<(f64, f32, f32)>,
     /// Onda en vivo de la toma (resumen compartido con la captura).
@@ -116,6 +119,8 @@ impl Default for AppContext {
             monitor: false,
             count_in: 0,
             counting: 0,
+            punch: false,
+            punch_end: None,
             take: None,
             rec_info: None,
             rec_rate: 48_000,

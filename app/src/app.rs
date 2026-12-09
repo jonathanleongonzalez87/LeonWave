@@ -57,6 +57,8 @@ pub struct LeonWaveApp {
     rec_file: Option<u32>,
     /// Cuenta previa: 0 = no, 1 = sonando, 2 = terminada; y cuándo toca el próximo clic.
     count_state: u8,
+    /// Punch: 0 = libre, 1 = reproduciendo hasta el punto de entrada, 2 = grabando dentro del rango.
+    punch_state: u8,
     count_next: f64,
     rec_flush: f64,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
@@ -105,6 +107,9 @@ struct Splash {
     hold: bool,
 }
 
+
+/// Segundos que suena la sesión antes del punto de entrada del punch.
+const PUNCH_PREROLL: f64 = 2.0;
 
 impl LeonWaveApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool, video: Option<PathBuf>) -> Self {
@@ -168,6 +173,7 @@ impl LeonWaveApp {
             recorder: None,
             rec_file: None,
             count_state: 0,
+            punch_state: 0,
             count_next: 0.0,
             rec_flush: 0.0,
             audio_prefs,
@@ -765,6 +771,26 @@ impl LeonWaveApp {
             self.count_state = 0;
             self.ctx.counting = 0;
         }
+        if !self.ctx.recording {
+            self.punch_state = 0;
+        }
+        if self.ctx.recording && self.recorder.is_none() && self.ctx.punch && self.ctx.mode == EditMode::NonDestructive {
+            let (s, _) = self.ctx.sel_sorted();
+            if self.punch_state == 0 {
+                // Se arranca unos segundos antes del punto de entrada para oír el contexto.
+                self.ctx.playhead = (s - PUNCH_PREROLL).max(0.0);
+                self.ctx.playing = true;
+                self.punch_state = 1;
+                return;
+            }
+            if !self.ctx.playing {
+                self.ctx.recording = false;
+                return;
+            }
+            if self.ctx.playhead < s {
+                return;
+            }
+        }
         if self.ctx.recording && self.recorder.is_none() {
             self.count_state = 0;
             match crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap())) {
@@ -774,6 +800,10 @@ impl LeonWaveApp {
                         self.ctx.playing = true;
                     }
                     self.ctx.rec_start = self.ctx.playhead;
+                    if self.punch_state == 1 {
+                        self.punch_state = 2;
+                        self.ctx.punch_end = Some(self.ctx.sel_sorted().1);
+                    }
                     if self.ctx.mode == EditMode::Destructive {
                         // Como en Audition: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
                         let empty = self.project.file(self.ctx.active_file).map(|f| f.len() == 0).unwrap_or(false);
@@ -826,6 +856,9 @@ impl LeonWaveApp {
                     }
                     self.ctx.playhead = f.duration();
                 }
+            }
+            if self.punch_state == 2 && self.ctx.punch_end.map(|e| self.ctx.playhead >= e).unwrap_or(false) {
+                self.ctx.recording = false;
             }
             if r.is_full() || r.failed() {
                 if r.failed() {
@@ -1837,6 +1870,9 @@ impl LeonWaveApp {
                 }
             }
             let ci_label = if self.ctx.count_in == 0 { "Cuenta: no".to_string() } else { format!("Cuenta: {} c.", self.ctx.count_in) };
+            if theme::button(ui, "Punch", self.ctx.punch).on_hover_text("Punch in/out: graba solo dentro de la selección de tiempo (marca el rango con el ratón)").clicked() {
+                self.requests.push(inv("core.transport.punch"));
+            }
             if theme::button(ui, &ci_label, self.ctx.count_in > 0).on_hover_text("Cuenta previa: compases de clic antes de grabar (clic para cambiar 0 / 1 / 2)").clicked() {
                 self.requests.push(inv("core.transport.count_in"));
             }
