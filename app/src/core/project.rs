@@ -37,6 +37,8 @@ pub struct AudioFile {
     pub version: u64,
     pub dirty: bool,
     pub markers: Vec<Marker>,
+    /// Si el archivo solo creció al final desde `(versión, largo)`, los picos se pueden completar sin recalcular todo.
+    pub grow: Option<(u64, usize)>,
 }
 
 impl AudioFile {
@@ -47,7 +49,7 @@ impl AudioFile {
             Some(r) => Arc::new(r),
             None => l.clone(),
         };
-        Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![] }
+        Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![], grow: None }
     }
     pub fn len(&self) -> usize {
         self.l.len()
@@ -58,8 +60,17 @@ impl AudioFile {
     pub fn to_index(&self, t: f64) -> usize {
         ((t.max(0.0) * self.sample_rate as f64) as usize).min(self.len())
     }
+    /// Añade audio al final (grabación en vivo). Conserva el origen del crecimiento para completar los picos.
+    pub fn append(&mut self, l: &[f32], r: &[f32]) {
+        let from = self.grow.unwrap_or((self.version, self.len()));
+        let (fl, fr) = self.channels_mut();
+        fl.extend_from_slice(l);
+        fr.extend_from_slice(r);
+        self.grow = Some(from);
+    }
     /// Acceso mutable a los dos canales; marca la versión nueva y "modificado".
     pub fn channels_mut(&mut self) -> (&mut Vec<f32>, &mut Vec<f32>) {
+        self.grow = None;
         self.version = next_version();
         self.dirty = true;
         if !self.stereo {

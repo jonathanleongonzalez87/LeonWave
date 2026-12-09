@@ -18,7 +18,9 @@ impl Caches {
     pub fn peaks(&mut self, f: &AudioFile) -> &Peaks {
         let e = self.peaks.entry(f.id).or_default();
         if e.version != f.version || e.min_l.is_empty() && f.len() > 0 {
-            *e = Peaks::build(f);
+            if e.version == f.version || e.min_l.is_empty() || !e.extend(f) {
+                *e = Peaks::build(f);
+            }
         }
         e
     }

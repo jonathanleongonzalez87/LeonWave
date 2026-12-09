@@ -981,9 +981,15 @@ fn nuevo_audio_crea_archivo_vacio_donde_se_escribe_la_grabacion() {
     let mut caches = crate::core::caches::Caches::default();
     let _ = caches.peaks(p.file(id).unwrap());
     let f = p.file_mut(id).unwrap();
-    let (l, r) = f.channels_mut();
-    l.extend(std::iter::repeat(0.25f32).take(44_100));
-    r.extend(std::iter::repeat(0.25f32).take(44_100));
+    let chunk: Vec<f32> = (0..22_050).map(|i| (i as f32 * 0.01).sin() * 0.25 + 0.25).collect();
+    f.append(&chunk, &chunk);
+    let _ = caches.peaks(p.file(id).unwrap());
+    let f = p.file_mut(id).unwrap();
+    f.append(&chunk, &chunk);
+    // Los picos completados poco a poco son idénticos a recalcularlos de cero.
+    let inc = caches.peaks(p.file(id).unwrap()).clone();
+    let full = crate::core::dsp::Peaks::build(p.file(id).unwrap());
+    assert_eq!((inc.min_l.clone(), inc.max_r.clone()), (full.min_l.clone(), full.max_r.clone()));
     assert!((p.file(id).unwrap().duration() - 1.0).abs() < 1e-9);
     let pk = caches.peaks(p.file(id).unwrap());
     assert!(pk.max_l.iter().any(|v| *v > 0.2));

@@ -175,6 +175,8 @@ pub fn replace(f: &mut AudioFile, a: usize, b: usize, data_l: &[f32], data_r: &[
 #[derive(Clone, Default)]
 pub struct Peaks {
     pub version: u64,
+    /// Muestras cubiertas (para completar sin recalcular cuando el archivo solo crece).
+    pub len: usize,
     pub min_l: Vec<f32>,
     pub max_l: Vec<f32>,
     pub min_r: Vec<f32>,
@@ -182,9 +184,40 @@ pub struct Peaks {
 }
 
 impl Peaks {
+    /// Completa los picos de un archivo que solo creció al final (`f.grow`). Devuelve false si no aplica.
+    pub fn extend(&mut self, f: &AudioFile) -> bool {
+        let Some((ver, old_len)) = f.grow else { return false };
+        if ver != self.version || old_len != self.len || f.len() < old_len {
+            return false;
+        }
+        let first = old_len / PEAK_BLOCK;
+        for v in [&mut self.min_l, &mut self.max_l, &mut self.min_r, &mut self.max_r] {
+            v.truncate(first);
+        }
+        let blocks = f.len().div_ceil(PEAK_BLOCK);
+        for b in first..blocks {
+            let s = b * PEAK_BLOCK;
+            let e = (s + PEAK_BLOCK).min(f.len());
+            let (mut a, mut z, mut c, mut d) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            for i in s..e {
+                a = a.min(f.l[i]);
+                z = z.max(f.l[i]);
+                c = c.min(f.r[i]);
+                d = d.max(f.r[i]);
+            }
+            self.min_l.push(a);
+            self.max_l.push(z);
+            self.min_r.push(c);
+            self.max_r.push(d);
+        }
+        self.version = f.version;
+        self.len = f.len();
+        true
+    }
+
     pub fn build(f: &AudioFile) -> Peaks {
         let blocks = f.len().div_ceil(PEAK_BLOCK);
-        let mut p = Peaks { version: f.version, min_l: Vec::with_capacity(blocks), max_l: Vec::with_capacity(blocks), min_r: Vec::with_capacity(blocks), max_r: Vec::with_capacity(blocks) };
+        let mut p = Peaks { version: f.version, len: f.len(), min_l: Vec::with_capacity(blocks), max_l: Vec::with_capacity(blocks), min_r: Vec::with_capacity(blocks), max_r: Vec::with_capacity(blocks) };
         for b in 0..blocks {
             let s = b * PEAK_BLOCK;
             let e = (s + PEAK_BLOCK).min(f.len());

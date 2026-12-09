@@ -768,9 +768,7 @@ impl LeonWaveApp {
                 }
                 if let Some(f) = self.project.file_mut(id) {
                     if l.len() <= room {
-                        let (fl, fr) = f.channels_mut();
-                        fl.extend_from_slice(&l);
-                        fr.extend_from_slice(&rr);
+                        f.append(&l, &rr);
                     }
                     self.ctx.playhead = f.duration();
                 }
@@ -794,9 +792,7 @@ impl LeonWaveApp {
                 self.ctx.rec_info = None;
                 self.ctx.rec_wave = None;
                 if let Some(f) = self.project.file_mut(id) {
-                    let (fl, fr) = f.channels_mut();
-                    fl.extend_from_slice(&take.l);
-                    fr.extend_from_slice(&take.r);
+                    f.append(&take.l, &take.r);
                     self.ctx.playhead = f.duration();
                     self.ctx.selection = (0.0, 0.0);
                     let msg = format!("Grabación lista: «{}» ({:.1} s){}", f.name, f.duration(), if take.truncated { " · cortada en el tope de 10 min" } else { "" });
@@ -2017,6 +2013,10 @@ impl eframe::App for LeonWaveApp {
 
         if self.ctx.playing || self.meters.master[0] > 1e-4 || self.meters.master[1] > 1e-4 {
             ctx.request_repaint();
+        }
+        // Grabando: la onda y el tiempo se redibujan ~30 veces por segundo aunque no haya movimiento del ratón.
+        if self.recorder.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         // Con cambios sin guardar, cerrar la ventana nunca cierra directo: solo la respuesta del aviso.
