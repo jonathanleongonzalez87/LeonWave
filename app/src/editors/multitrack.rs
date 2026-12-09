@@ -9,13 +9,100 @@ use super::waveform::pill_at;
 use crate::api::{Editor, EditorCx, Request};
 use crate::core::context::Tool;
 use crate::core::dsp::{self, fmt_db, fader_db};
-use crate::core::project::{Clip, Track};
+use crate::core::project::{Clip, Track, VideoClip};
+use crate::core::video::VideoInfo;
+use eframe::egui::Color32;
 use crate::theme;
 
 pub struct MultitrackEditor;
 
 pub const TRACK_H: f32 = 80.0;
 pub const HEADER_W: f32 = 210.0;
+
+pub const VIDEO_H: f32 = 64.0;
+const THUMBS: u32 = 24;
+
+/// Miniaturas de un video: se generan en un hilo (ffmpeg externo) y se suben a texturas en la interfaz.
+#[derive(Default)]
+struct ThumbState {
+    started: bool,
+    result: Option<Result<Vec<crate::core::video::Frame>, String>>,
+    textures: Vec<egui::TextureHandle>,
+    failed: bool,
+}
+
+type Thumbs = std::sync::Arc<std::sync::Mutex<ThumbState>>;
+
+fn thumbs_for(ui: &egui::Ui, c: &VideoClip) -> Thumbs {
+    let id = egui::Id::new(("video-thumbs", &c.path));
+    let st: Thumbs = ui.ctx().data_mut(|d| d.get_temp_mut_or_insert_with::<Thumbs>(id, Default::default).clone());
+    {
+        let mut s = st.lock().unwrap();
+        if !s.started {
+            s.started = true;
+            let (st2, path, info) = (st.clone(), c.path.clone(), VideoInfo { path: std::path::PathBuf::from(&c.path), width: c.width, height: c.height, fps: c.fps, duration: c.src_len, codec: c.codec.clone(), has_audio: false });
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let r = crate::core::video::find_tools().and_then(|t| crate::core::video::thumbnails(&t, std::path::Path::new(&path), &info, THUMBS, 48));
+                st2.lock().unwrap().result = Some(r);
+                ctx.request_repaint();
+            });
+        }
+        // Sube a textura lo que ya llegó (una sola vez).
+        if let Some(r) = s.result.take() {
+            match r {
+                Ok(frames) => {
+                    let texs: Vec<_> = frames.iter().enumerate().map(|(i, f)| ui.ctx().load_texture(format!("vthumb-{}-{i}", c.id), egui::ColorImage::from_rgba_unmultiplied([f.w, f.h], &f.rgba), egui::TextureOptions::LINEAR)).collect();
+                    s.textures = texs;
+                }
+                Err(_) => s.failed = true,
+            }
+        }
+    }
+    st
+}
+
+fn draw_video_clip(p: &egui::Painter, ui: &egui::Ui, r: Rect, c: &VideoClip, selected: bool) {
+    let col = theme::SKY;
+    p.rect_filled(r, CornerRadius::same(6), theme::with_a(theme::SURFACE, 0.92));
+    let head = Rect::from_min_max(r.min, pos2(r.max.x, (r.min.y + 15.0).min(r.max.y)));
+    p.rect_filled(head, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, col);
+    let pt = p.with_clip_rect(head.shrink2(vec2(6.0, 0.0)).intersect(p.clip_rect()));
+    pt.text(pos2(head.min.x + 7.0, head.center().y), Align2::LEFT_CENTER, &c.title, FontId::proportional(10.0), theme::GRAPHITE900);
+    if r.width() > 110.0 {
+        pt.text(pos2(head.max.x - 7.0, head.center().y), Align2::RIGHT_CENTER, format!("VIDEO {}×{}", c.width, c.height), FontId::proportional(9.0), theme::with_a(theme::GRAPHITE900, 0.75));
+    }
+    let body = Rect::from_min_max(pos2(r.min.x + 3.0, head.max.y + 2.0), pos2(r.max.x - 3.0, r.max.y - 3.0));
+    let pb = p.with_clip_rect(body.intersect(p.clip_rect()));
+    let th = thumbs_for(ui, c);
+    let s = th.lock().unwrap();
+    if s.textures.is_empty() {
+        pb.text(body.center(), Align2::CENTER_CENTER, if s.failed { "sin miniaturas" } else { "miniaturas…" }, FontId::proportional(9.5), theme::GRAY300);
+    } else {
+        let aspect = c.width as f32 / c.height.max(1) as f32;
+        let tw = (body.height() * aspect).max(8.0);
+        let w = body.width().max(1.0);
+        let n = s.textures.len();
+        let mut x = 0.0f32;
+        while x < w {
+            // Instante del video que corresponde a este trozo del clip.
+            let src_t = c.offset + (x / w) as f64 * c.len;
+            let idx = ((src_t / c.src_len.max(1e-6)) * n as f64).floor().clamp(0.0, n as f64 - 1.0) as usize;
+            let width = tw.min(w - x);
+            let tile = Rect::from_min_size(pos2(body.min.x + x, body.min.y), vec2(width, body.height()));
+            pb.image(s.textures[idx].id(), tile, Rect::from_min_max(pos2(0.0, 0.0), pos2(width / tw, 1.0)), Color32::WHITE);
+            x += tw;
+        }
+    }
+    p.rect_stroke(r, CornerRadius::same(6), Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { theme::CREAM } else { col }), StrokeKind::Inside);
+}
+
+#[derive(Clone, Default)]
+struct VideoDrag {
+    clip: u32,
+    grab: f64,
+    key: String,
+}
 
 #[derive(Clone, Default)]
 struct ClipDrag {
@@ -131,6 +218,11 @@ impl Editor for MultitrackEditor {
         if theme::button(&mut hui, "+ Nuevo Clip", true).on_hover_text("Inserta el archivo activo en la pista seleccionada, en el cabezal").clicked() {
             cx.invoke("core.mt.add_clip", json!({}));
         }
+        if theme::button(&mut hui, "+ Video", false).on_hover_text("Importa un video a la línea de tiempo (con su audio)").clicked() {
+            if let Some(pth) = rfd::FileDialog::new().add_filter("Video", &crate::core::video::VIDEO_EXTS).pick_file() {
+                cx.invoke("core.video.open", json!({"path": pth.to_string_lossy(), "start": cx.ctx.playhead}));
+            }
+        }
         if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
             cx.invoke("core.mt.add_track", json!({}));
         }
@@ -182,7 +274,8 @@ impl Editor for MultitrackEditor {
 
         // ---- Desplazamiento vertical ----
         let yid = ui.id().with("mt-yscroll");
-        let content_h = project.tracks.len() as f32 * TRACK_H;
+        let vh = if project.video_clips.is_empty() { 0.0 } else { VIDEO_H };
+        let content_h = vh + project.tracks.len() as f32 * TRACK_H;
         let max_y = (content_h - left.height()).max(0.0);
         let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
 
@@ -198,9 +291,78 @@ impl Editor for MultitrackEditor {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let any_solo = project.any_solo();
         let mut row_rects: Vec<(u32, Rect)> = vec![];
+        let vdrag_id = ui.id().with("mt-video-drag");
+        let mut vdrag: Option<VideoDrag> = ui.ctx().data(|d| d.get_temp(vdrag_id));
+
+        // ---- Pista de video (arriba de las pistas de audio) ----
+        if vh > 0.0 {
+            let vy = body_top - yscroll;
+            let vhr = Rect::from_min_size(pos2(left.min.x, vy), vec2(left.width() - 1.0, vh));
+            let vlr = Rect::from_min_max(pos2(lanes.min.x, vy), pos2(lanes.max.x, vy + vh));
+            ph.rect_filled(vhr, CornerRadius::ZERO, theme::CARBON);
+            ph.line_segment([pos2(vhr.min.x, vhr.max.y - 0.5), pos2(vhr.max.x, vhr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            ph.circle_filled(pos2(vhr.min.x + 14.0, vhr.min.y + 16.0), 5.0, theme::SKY);
+            ph.text(pos2(vhr.min.x + 26.0, vhr.min.y + 16.0), Align2::LEFT_CENTER, format!("VIDEO ({})", project.video_clips.len()), FontId::proportional(12.0), theme::CREAM);
+            ph.text(pos2(vhr.min.x + 12.0, vhr.max.y - 14.0), Align2::LEFT_CENTER, "Mover un clip mueve su audio", FontId::proportional(9.5), theme::GRAY300);
+            pl.rect_filled(vlr, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.4));
+            pl.line_segment([pos2(vlr.min.x, vlr.max.y - 0.5), pos2(vlr.max.x, vlr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            for c in &project.video_clips {
+                let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
+                if x1 < lanes.min.x || x0 > lanes.max.x {
+                    continue;
+                }
+                let r = Rect::from_min_max(pos2(x0, vlr.min.y + 4.0), pos2(x1.max(x0 + 4.0), vlr.max.y - 4.0));
+                draw_video_clip(&pl, ui, r, c, cx.ctx.selected_video_clip == Some(c.id));
+            }
+            let vresp = ui.interact(vlr.intersect(lanes), ui.id().with("video-lane"), Sense::click_and_drag());
+            let vhit = |pp: Pos2| project.video_clips.iter().rev().find(|c| pp.x >= tm.x(c.start) && pp.x <= tm.x(c.end()) && pp.y >= vlr.min.y + 4.0 && pp.y <= vlr.max.y - 4.0).cloned();
+            if vresp.hovered() {
+                if let Some(pp) = pointer {
+                    if vhit(pp).is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Delete)) && cx.ctx.selected_video_clip.is_some() {
+                    cx.invoke("core.video.remove_clip", json!({}));
+                }
+            }
+            if vresp.drag_started() {
+                if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+                    if let Some(c) = vhit(o) {
+                        cx.ctx.selected_video_clip = Some(c.id);
+                        vdrag = Some(VideoDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("vmove-{}-{:.3}", c.id, ui.input(|i| i.time)) });
+                    }
+                }
+            }
+            if vresp.clicked() {
+                if let Some(pp) = vresp.interact_pointer_pos() {
+                    match vhit(pp) {
+                        Some(c) => cx.ctx.selected_video_clip = Some(c.id),
+                        None => {
+                            cx.ctx.selected_video_clip = None;
+                            cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);
+                        }
+                    }
+                }
+            }
+            if vresp.drag_stopped() {
+                vdrag = None;
+            }
+        }
+        if let (Some(d), Some(pp)) = (&vdrag, pointer) {
+            if ui.input(|i| i.pointer.primary_down()) {
+                cx.invoke_coalesced("core.video.move_clip", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab}), d.key.clone());
+            } else {
+                vdrag = None;
+            }
+        }
+        ui.ctx().data_mut(|dd| match &vdrag {
+            Some(d) => dd.insert_temp(vdrag_id, d.clone()),
+            None => dd.remove::<VideoDrag>(vdrag_id),
+        });
 
         for (ti, t) in project.tracks.iter().enumerate() {
-            let y = body_top + ti as f32 * TRACK_H - yscroll;
+            let y = body_top + vh + ti as f32 * TRACK_H - yscroll;
             let hr = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 1.0, TRACK_H));
             let lr = Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + TRACK_H));
             row_rects.push((t.id, lr));
@@ -352,7 +514,13 @@ impl Editor for MultitrackEditor {
                             let files = dctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
                             let paths: Vec<std::path::PathBuf> = files.into_iter().filter_map(|f| f.path).collect();
                             if !paths.is_empty() {
-                                cx.requests.push(Request::DropAudio { paths, track: target, time });
+                                let (vids, auds): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::core::video::is_video(p));
+                                for v in vids {
+                                    cx.invoke("core.video.open", json!({"path": v.to_string_lossy(), "start": time}));
+                                }
+                                if !auds.is_empty() {
+                                    cx.requests.push(Request::DropAudio { paths: auds, track: target, time });
+                                }
                             }
                         }
                     }

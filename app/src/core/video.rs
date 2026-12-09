@@ -106,6 +106,7 @@ pub struct VideoInfo {
     pub fps: f64,
     pub duration: f64,
     pub codec: String,
+    pub has_audio: bool,
 }
 
 impl VideoInfo {
@@ -139,7 +140,7 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<VideoInfo, String> {
     }
     let fps = st["avg_frame_rate"].as_str().and_then(parse_rate).or_else(|| st["r_frame_rate"].as_str().and_then(parse_rate)).ok_or("no se pudo leer la tasa de cuadros")?;
     let dur = st["duration"].as_str().or_else(|| v["format"]["duration"].as_str()).and_then(|d| d.parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0).ok_or("no se pudo leer la duración")?;
-    Ok(VideoInfo { path: path.to_path_buf(), width: w, height: h, fps, duration: dur, codec: st["codec_name"].as_str().unwrap_or("?").to_string() })
+    Ok(VideoInfo { path: path.to_path_buf(), width: w, height: h, fps, duration: dur, codec: st["codec_name"].as_str().unwrap_or("?").to_string(), has_audio: v["streams"].as_array().map(|a| a.iter().any(|s| s["codec_type"] == "audio")).unwrap_or(false) })
 }
 
 /// Ejecuta un proceso y devuelve su salida, con tope de tamaño y de tiempo.
@@ -201,6 +202,104 @@ pub struct Frame {
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
+}
+
+/// Tope de memoria del audio extraído de un video (floats estéreo): igual que el presupuesto del proyecto.
+const MAX_EXTRACT_FRAMES: u64 = 300_000_000;
+
+/// Extrae el audio de un video como estéreo f32 a `rate` Hz, con ffmpeg externo.
+/// Límites: tamaño según la duración declarada (más un margen) y tiempo máximo proporcional.
+pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let path = validate_path(path)?;
+    let max_frames = (((duration + 2.0) * rate as f64) as u64).min(MAX_EXTRACT_FRAMES);
+    let max_bytes = max_frames * 8; // 2 canales × f32
+    let mut c = command(&tools.ffmpeg);
+    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-i"]).arg(&path);
+    c.args(["-vn", "-sn", "-dn", "-ac", "2", "-ar"]).arg(rate.to_string()).args(["-f", "f32le", "-"]);
+    let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
+    let mut out = child.stdout.take().ok_or("sin salida")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut out).take(max_bytes).read_to_end(&mut buf);
+        buf
+    });
+    let limit = Duration::from_secs_f64((duration * 3.0).clamp(30.0, 3600.0));
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let buf = reader.join().unwrap_or_default();
+                if !st.success() && buf.is_empty() {
+                    return Err("ffmpeg no pudo extraer el audio".into());
+                }
+                let n = buf.len() / 8;
+                if n == 0 {
+                    return Err("el video no tiene audio".into());
+                }
+                let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                for f in buf.chunks_exact(8) {
+                    let a = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+                    let b = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                    l.push(if a.is_finite() { a } else { 0.0 });
+                    r.push(if b.is_finite() { b } else { 0.0 });
+                }
+                return Ok((l, r));
+            }
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("la extracción de audio tardó demasiado y se canceló".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Miniaturas repartidas a lo largo de todo el video, para dibujar el clip en la línea de tiempo.
+pub fn thumbnails(tools: &Tools, path: &Path, info: &VideoInfo, count: u32, height: u32) -> Result<Vec<Frame>, String> {
+    let path = validate_path(path)?;
+    let count = count.clamp(1, 64);
+    let h = height.clamp(16, 128) & !1;
+    let w = ((h as u64 * info.width as u64 / info.height.max(1) as u64) as u32).clamp(16, 512) & !1;
+    let mut c = command(&tools.ffmpeg);
+    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-i"]).arg(&path);
+    // Un cuadro cada duración/count segundos.
+    c.args(["-an", "-sn", "-dn", "-vf"]).arg(format!("fps={count}/{:.4},scale={w}:{h}:flags=fast_bilinear", info.duration.max(0.1))).arg("-frames:v").arg(count.to_string());
+    c.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+    let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
+    let mut out = child.stdout.take().ok_or("sin salida")?;
+    let frame_bytes = w as usize * h as usize * 4;
+    let reader = std::thread::spawn(move || {
+        let mut frames = vec![];
+        for i in 0..count {
+            let mut buf = vec![0u8; frame_bytes];
+            if out.read_exact(&mut buf).is_err() {
+                break;
+            }
+            frames.push(Frame { pts: i as f64, w: w as usize, h: h as usize, rgba: buf });
+        }
+        frames
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() > Duration::from_secs(60) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let frames = reader.join().unwrap_or_default();
+    if frames.is_empty() {
+        Err("no se pudieron generar las miniaturas".into())
+    } else {
+        Ok(frames)
+    }
 }
 
 /// Una ejecución de ffmpeg que entrega cuadros RGBA a la tasa del video desde `start`.

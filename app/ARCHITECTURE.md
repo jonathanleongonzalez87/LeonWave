@@ -175,3 +175,7 @@ interfaz al abrir un video (tope de 10 s); la caché de proxies no tiene límite
 (debe seguir el skill `borrado-seguro`); un MP4 que en realidad es una lista de reproducción podría
 referenciar otros archivos locales (mitigado por `-protocol_whitelist file`, no eliminado).
 
+
+### Video en la línea de tiempo (#44)
+- `Project::video_clips` (pista de video, guardada en `.lwx` con `#[serde(default)]`, validada al abrir). `core.video.open` importa: ffprobe + `extract_audio` (ffmpeg, estéreo f32 a la tasa de sesión, tope de memoria y de tiempo) → medio + pista de audio nuevos, enlazados por `audio_clip`. `move_clip` mueve video y audio juntos. Miniaturas con ffmpeg en un hilo.
+- Pendiente: recortar/dividir clips de video, ruta del video si se mueve/borra el archivo (hoy muestra error).

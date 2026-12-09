@@ -1,52 +1,106 @@
-//! Video de referencia: abrir, cerrar, avanzar por cuadro y desfase. El video vive en
-//! `ext["core.video"]` ({path, offset}): se guarda con la sesión y el archivo original nunca se toca.
+//! Video en la línea de tiempo: importar (pista de video + audio enlazado), quitar, mover y
+//! avanzar por cuadro. Los clips de video viven en `Project::video_clips`; el archivo original
+//! nunca se toca y el audio se extrae con ffmpeg externo a un medio normal de la sesión.
 
-use serde_json::{json, Value};
-
-use super::{f, s};
+use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, Registrar, Stage, API_VERSION};
+use crate::core::audio_io::PROJECT_FRAMES_BUDGET;
+use crate::core::project::{AudioFile, Clip, Track, VideoClip, PALETTE, SESSION_RATE};
 use crate::core::video;
 
 pub struct VideoModule;
 
-pub const KEY: &str = "core.video";
-
-/// Ruta y desfase del video de la sesión, si hay.
-pub fn current(ext: &std::collections::BTreeMap<String, Value>) -> Option<(String, f64)> {
-    let v = ext.get(KEY)?;
-    // El desfase viene de un archivo de sesión: se acota igual que en `set_offset`.
-    let off = v.get("offset").and_then(|o| o.as_f64()).filter(|o| o.is_finite() && o.abs() <= 24.0 * 3600.0).unwrap_or(0.0);
-    Some((v.get("path")?.as_str()?.to_string(), off))
-}
-
 impl Addon for VideoModule {
     fn manifest(&self) -> AddonManifest {
-        AddonManifest { id: "video".into(), name: "Video de referencia".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Video de referencia para sonorizar: abrir, reproducir con el cabezal y avanzar por cuadro (ffmpeg externo).".into(), permissions: vec![], stage: Stage::Core }
+        AddonManifest { id: "video".into(), name: "Video en la línea de tiempo".into(), version: "1.1.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Pista de video con su audio enlazado, reproducida con el cabezal (ffmpeg externo).".into(), permissions: vec![], stage: Stage::Core }
     }
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
-        r.operator(op("open", "Abrir video de referencia", |cx, a| {
+        r.operator(op("open", "Importar video a la línea de tiempo", |cx, a| {
             let path = s(a, "path").ok_or("falta la ruta del video")?;
             let tools = video::find_tools()?;
             let info = video::probe(&tools, std::path::Path::new(path))?;
-            let offset = cx.project.ext.get(KEY).and_then(|v| v.get("offset")).and_then(|o| o.as_f64()).unwrap_or(0.0);
-            cx.project.ext.insert(KEY.into(), json!({"path": info.path.to_string_lossy(), "offset": offset}));
-            Ok(format!("Video abierto: {}×{} a {:.3} fps, {:.1} s ({})", info.width, info.height, info.fps, info.duration, info.codec))
-        }).category("Video").desc("Abre un MP4/MOV/MKV como referencia. Usa ffmpeg/ffprobe externos; el archivo no se modifica."))?;
+            // Primer video: al inicio. Los siguientes: en el cabezal (o donde se indique).
+            let first = cx.project.video_clips.is_empty();
+            let mut start = f(a, "start").unwrap_or(if first { 0.0 } else { cx.ctx.playhead }).max(0.0);
+            if cx.ctx.snap && !first {
+                start = super::multitrack::snap_time(cx.project.session_len(), start);
+            }
+            let stem: String = std::path::Path::new(&info.path).file_stem().and_then(|n| n.to_str()).unwrap_or("Video").chars().take(24).collect();
 
-        r.operator(op("close", "Quitar el video de referencia", |cx, _| {
-            cx.project.ext.remove(KEY).ok_or("no hay video abierto")?;
-            Ok("Video quitado de la sesión".into())
+            // La sesión crece para que el video entre completo.
+            let need = ((start + info.duration) / cx.project.bar_len()).ceil() as u32;
+            cx.project.bars = cx.project.bars.max(need.min(1024));
+
+            // Audio del video: medio nuevo + pista nueva + clip alineado al video.
+            let mut audio_clip = None;
+            let mut audio_note = String::new();
+            if info.has_audio {
+                match video::extract_audio(&tools, &info.path, info.duration, SESSION_RATE) {
+                    Ok((l, r)) if cx.project.loaded_frames() + l.len() > PROJECT_FRAMES_BUDGET => {
+                        let _ = r;
+                        audio_note = " · el audio no entró: no hay memoria suficiente".into();
+                    }
+                    Ok((l, r)) => {
+                        let fid = cx.project.alloc_id();
+                        let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+                        let file = AudioFile::new(fid, &format!("{stem} (audio).wav"), color, SESSION_RATE, l, Some(r));
+                        let dur = file.duration();
+                        cx.project.files.push(file);
+                        let tid = cx.project.alloc_id();
+                        let cid = cx.project.alloc_id();
+                        let len = dur.min(cx.project.session_len() - start).max(0.1);
+                        cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 }] });
+                        cx.ctx.selected_track = Some(tid);
+                        audio_clip = Some(cid);
+                    }
+                    Err(e) => audio_note = format!(" · sin audio: {e}"),
+                }
+            } else {
+                audio_note = " · el video no tiene audio".into();
+            }
+
+            let id = cx.project.alloc_id();
+            cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip });
+            cx.ctx.selected_video_clip = Some(id);
+            Ok(format!("Video importado en {start:.2} s: {}×{} a {:.3} fps, {:.1} s ({}){audio_note}", info.width, info.height, info.fps, info.duration, info.codec))
+        }).category("Video").desc("Importa un MP4/MOV/MKV a la pista de video y extrae su audio a una pista nueva, enlazados. Usa ffmpeg externo; el archivo no se modifica."))?;
+
+        r.operator(op("remove_clip", "Quitar clip de video", |cx, a| {
+            let id = u(a, "clip").or(cx.ctx.selected_video_clip).ok_or("selecciona un clip de video")?;
+            let i = cx.project.video_clips.iter().position(|c| c.id == id).ok_or("el clip de video ya no existe")?;
+            let c = cx.project.video_clips.remove(i);
+            if cx.ctx.selected_video_clip == Some(id) {
+                cx.ctx.selected_video_clip = None;
+            }
+            Ok(format!("Clip de video «{}» quitado (su audio sigue en la sesión)", c.title))
         }).category("Video"))?;
 
-        r.operator(op("set_offset", "Desfase del video", |cx, a| {
-            let off = f(a, "seconds").ok_or("falta el desfase en segundos")?;
-            if !off.is_finite() || off.abs() > 24.0 * 3600.0 {
-                return Err("desfase fuera de rango".into());
+        r.operator(op("move_clip", "Mover clip de video", |cx, a| {
+            let id = u(a, "clip").or(cx.ctx.selected_video_clip).ok_or("selecciona un clip de video")?;
+            let session = cx.project.session_len();
+            let mut new_start = f(a, "start").ok_or("falta el inicio")?;
+            if !new_start.is_finite() {
+                return Err("inicio inválido".into());
             }
-            let v = cx.project.ext.get_mut(KEY).ok_or("no hay video abierto")?;
-            v["offset"] = json!(off);
-            Ok(format!("Desfase del video: {off:+.3} s"))
-        }).category("Video").desc("Segundos que el video empieza después (+) o antes (−) que la sesión."))?;
+            if cx.ctx.snap {
+                new_start = super::multitrack::snap_time(session, new_start);
+            }
+            let c = cx.project.video_clips.iter_mut().find(|c| c.id == id).ok_or("el clip de video ya no existe")?;
+            new_start = new_start.clamp(0.0, (session - c.len).max(0.0));
+            let delta = new_start - c.start;
+            c.start = new_start;
+            let linked = c.audio_clip;
+            // El audio enlazado se mueve lo mismo, para que sigan sincronizados.
+            if let Some(ac) = linked {
+                for t in cx.project.tracks.iter_mut() {
+                    if let Some(a) = t.clips.iter_mut().find(|c| c.id == ac) {
+                        a.start = (a.start + delta).max(0.0);
+                    }
+                }
+            }
+            cx.ctx.selected_video_clip = Some(id);
+            Ok("Video movido junto con su audio".into())
+        }).category("Video"))?;
 
         r.operator(op("step", "Avanzar / retroceder cuadros", |cx, a| {
             let n = f(a, "frames").ok_or("faltan los cuadros")?.round();

@@ -103,6 +103,35 @@ impl Clip {
     }
 }
 
+/// Clip de la pista de video: un trozo de un video del disco colocado en la línea de tiempo.
+/// Los datos del video (tasa, tamaño, duración) se guardan para no tener que volver a leerlo al abrir.
+#[derive(Clone, Debug)]
+pub struct VideoClip {
+    pub id: u32,
+    pub title: String,
+    /// Ruta del video original (nunca se modifica).
+    pub path: String,
+    /// Inicio en la sesión (segundos).
+    pub start: f64,
+    /// Desde qué punto del video se muestra (segundos).
+    pub offset: f64,
+    pub len: f64,
+    /// Duración total del video fuente.
+    pub src_len: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    /// Clip de audio (id) extraído de este video: se mueve junto con él.
+    pub audio_clip: Option<u32>,
+}
+
+impl VideoClip {
+    pub fn end(&self) -> f64 {
+        self.start + self.len
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: u32,
@@ -144,6 +173,8 @@ pub struct Project {
     pub fx_slots: Vec<FxSlot>,
     pub tempo: f32,
     pub bars: u32,
+    /// Pista de video de la sesión (clips de video colocados en el tiempo).
+    pub video_clips: Vec<VideoClip>,
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
@@ -168,6 +199,10 @@ impl Project {
     /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
     pub fn loaded_frames(&self) -> usize {
         self.files.iter().map(|f| f.len()).sum()
+    }
+    /// Clip de video que se ve en el instante `t` de la sesión (el de arriba si se solapan).
+    pub fn video_clip_at(&self, t: f64) -> Option<&VideoClip> {
+        self.video_clips.iter().rev().find(|c| t >= c.start && t < c.end())
     }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
@@ -210,6 +245,7 @@ impl Project {
             ],
             tempo: 120.0,
             bars: 16,
+            video_clips: vec![],
             ext: BTreeMap::new(),
             next_id: 100,
         }
@@ -247,6 +283,7 @@ impl Project {
             ],
             tempo: 92.0,
             bars: 16,
+            video_clips: vec![],
             ext: BTreeMap::new(),
             next_id: 100,
         };

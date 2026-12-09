@@ -42,32 +42,59 @@ fn normalize_hits_target_and_undo_restores() {
 }
 
 #[test]
-fn video_abrir_guardar_y_quitar() {
+fn video_importar_mover_guardar_y_quitar() {
     let (reg, _h, _l) = setup();
     let mut p = small_project();
     let mut c = AppContext::default();
-    // Rutas inválidas: no existe, no es video, UNC.
+    // Rutas inválidas: no existe, UNC, sin ruta.
     assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": "no_existe.mp4"})).is_err());
-    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": r"\servidor\share.mp4"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": r"\\servidor\share\a.mp4"})).is_err());
     assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({})).is_err());
-    assert!(call(&reg, &mut p, &mut c, "core.video.close", json!({})).is_err());
-    // Con ffmpeg real (se salta si no está): abrir, desfase, guardar y reabrir la sesión.
+    assert!(call(&reg, &mut p, &mut c, "core.video.remove_clip", json!({})).is_err());
+    assert!(p.video_clips.is_empty());
+    // Con ffmpeg real (se salta si no está): importar un video con audio.
     if let Ok(tools) = crate::core::video::find_tools() {
         let d = std::env::temp_dir().join("lw_video_ops");
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("v.mp4");
-        let ok = std::process::Command::new(&tools.ffmpeg).args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=2", "-pix_fmt", "yuv420p"]).arg(&f).status().map(|s| s.success()).unwrap_or(false);
+        let ok = std::process::Command::new(&tools.ffmpeg).args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-pix_fmt", "yuv420p", "-shortest"]).arg(&f).status().map(|s| s.success()).unwrap_or(false);
         assert!(ok);
-        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
-        call(&reg, &mut p, &mut c, "core.video.set_offset", json!({"seconds": 1.5})).unwrap();
-        assert!(call(&reg, &mut p, &mut c, "core.video.set_offset", json!({"seconds": 1e12})).is_err());
+        let (tracks0, files0) = (p.tracks.len(), p.files.len());
+        c.snap = false;
+        let msg = call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        assert!(msg.contains("320×180"), "{msg}");
+        // Pista de video + audio extraído en una pista nueva, alineado.
+        assert_eq!(p.video_clips.len(), 1);
+        assert_eq!((p.tracks.len(), p.files.len()), (tracks0 + 1, files0 + 1));
+        let vc = p.video_clips[0].clone();
+        assert_eq!((vc.start, vc.width, vc.height), (0.0, 320, 180));
+        assert!((vc.len - 2.0).abs() < 0.2 && (vc.fps - 30.0).abs() < 0.01);
+        let ac = vc.audio_clip.expect("audio enlazado");
+        let find_audio = |p: &Project| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).cloned().unwrap();
+        let a0 = find_audio(&p);
+        assert_eq!(a0.start, vc.start);
+        let af = p.file(a0.file).unwrap();
+        assert!((af.duration() - 2.0).abs() < 0.2 && af.l.iter().any(|v| v.abs() > 0.05), "el audio extraído está vacío");
+        // Mover el video mueve su audio lo mismo.
+        call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": vc.id, "start": 3.0})).unwrap();
+        assert_eq!(p.video_clips[0].start, 3.0);
+        assert!((find_audio(&p).start - 3.0).abs() < 1e-9);
+        assert!(p.video_clip_at(3.5).is_some() && p.video_clip_at(2.0).is_none() && p.video_clip_at(5.5).is_none());
+        // Guardar y reabrir conserva todo.
         let path = tmp_path("video.lwx");
         crate::core::session::save(&path, &p).unwrap();
         let q = crate::core::session::load(&path).unwrap();
-        let (vp, off) = crate::core::modules::video::current(&q.ext).unwrap();
-        assert!(vp.ends_with("v.mp4") && (off - 1.5).abs() < 1e-9);
-        call(&reg, &mut p, &mut c, "core.video.close", json!({})).unwrap();
-        assert!(crate::core::modules::video::current(&p.ext).is_none());
+        assert_eq!(q.video_clips.len(), 1);
+        assert_eq!((q.video_clips[0].start, q.video_clips[0].audio_clip), (3.0, Some(ac)));
+        assert!(q.video_clips[0].path.ends_with("v.mp4"));
+        // Un segundo video va al cabezal.
+        c.playhead = 10.0;
+        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        assert_eq!(p.video_clips.len(), 2);
+        assert_eq!(p.video_clips[1].start, 10.0);
+        // Quitar el clip.
+        call(&reg, &mut p, &mut c, "core.video.remove_clip", json!({"clip": vc.id})).unwrap();
+        assert_eq!(p.video_clips.len(), 1);
     }
     // Avance por cuadro: alinea al cuadro y no baja de cero.
     c.playhead = 1.0;
@@ -76,6 +103,23 @@ fn video_abrir_guardar_y_quitar() {
     call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": -100, "fps": 25.0})).unwrap();
     assert_eq!(c.playhead, 0.0);
     assert!(call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": 1, "fps": 0.0})).is_err());
+}
+
+#[test]
+fn sesion_rechaza_clips_de_video_invalidos() {
+    let mut p = small_project();
+    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None });
+    let path = tmp_path("vclip_ok.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    assert!(crate::core::session::load(&path).is_ok());
+    p.video_clips[0].fps = 0.0;
+    let bad = tmp_path("vclip_bad.lwx");
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
+    p.video_clips[0].fps = 25.0;
+    p.video_clips[0].width = 100_000;
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
 }
 
 #[test]

@@ -32,6 +32,8 @@ pub struct AppContext {
     pub recording: bool,
     pub selected_track: Option<u32>,
     pub selected_clip: Option<(u32, u32)>,
+    /// Clip de la pista de video seleccionado.
+    pub selected_video_clip: Option<u32>,
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
@@ -65,6 +67,7 @@ impl Default for AppContext {
             recording: false,
             selected_track: None,
             selected_clip: None,
+            selected_video_clip: None,
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,
