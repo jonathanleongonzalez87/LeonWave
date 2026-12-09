@@ -255,11 +255,19 @@ impl Editor for MultitrackEditor {
         // ---- Geometría ----
         let ruler_y = head.max.y;
         let body_top = ruler_y + 22.0;
-        let left = Rect::from_min_max(pos2(full.min.x, body_top), pos2((full.min.x + HEADER_W).min(full.max.x), full.max.y - 10.0));
-        let lanes = Rect::from_min_max(pos2(left.max.x, body_top), pos2(full.max.x, full.max.y - 10.0));
+        let sb_h = 16.0;
+        let vb_w = 14.0;
+        let left = Rect::from_min_max(pos2(full.min.x, body_top), pos2((full.min.x + HEADER_W).min(full.max.x), full.max.y - sb_h));
+        let lanes = Rect::from_min_max(pos2(left.max.x, body_top), pos2(full.max.x - vb_w, full.max.y - sb_h));
         let ruler = Rect::from_min_max(pos2(lanes.min.x, ruler_y), pos2(lanes.max.x, body_top));
-        let sbar = Rect::from_min_max(pos2(lanes.min.x, full.max.y - 10.0), full.max);
+        let sbar = Rect::from_min_max(pos2(lanes.min.x, full.max.y - sb_h), pos2(lanes.max.x, full.max.y));
+        let vbar_r = Rect::from_min_max(pos2(full.max.x - vb_w, body_top), pos2(full.max.x, full.max.y - sb_h));
         let tm = TimeMap::new(lanes, cx.view, session);
+        // Altura de pistas (zoom vertical), que se conserva mientras la ventana está abierta.
+        let vz_id = ui.id().with("mt-vzoom");
+        let mut vz: f32 = ui.ctx().data(|d| d.get_temp(vz_id)).unwrap_or(1.0f32).clamp(timeline::VZOOM_MIN, timeline::VZOOM_MAX);
+        let th = TRACK_H * vz;
+        let vlh = VIDEO_H * vz;
 
         // Regla por compases
         let corner = Rect::from_min_max(pos2(full.min.x, ruler_y), pos2(left.max.x, body_top));
@@ -298,8 +306,8 @@ impl Editor for MultitrackEditor {
 
         // ---- Desplazamiento vertical ----
         let yid = ui.id().with("mt-yscroll");
-        let vh = project.lane_count() as f32 * VIDEO_H;
-        let content_h = vh + project.tracks.len() as f32 * TRACK_H;
+        let vh = project.lane_count() as f32 * vlh;
+        let content_h = vh + project.tracks.len() as f32 * th;
         let max_y = (content_h - left.height()).max(0.0);
         let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
 
@@ -326,8 +334,8 @@ impl Editor for MultitrackEditor {
             let vy = body_top - yscroll;
             let vlr = Rect::from_min_max(pos2(lanes.min.x, vy), pos2(lanes.max.x, vy + vh));
             let lane_rect = |l: u32| {
-                let y = vy + (nlanes - 1 - l) as f32 * VIDEO_H;
-                Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + VIDEO_H))
+                let y = vy + (nlanes - 1 - l) as f32 * vlh;
+                Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + vlh))
             };
             for l in 0..nlanes {
                 let lr = lane_rect(l);
@@ -352,7 +360,7 @@ impl Editor for MultitrackEditor {
                 let r = Rect::from_min_max(pos2(x0, lr.min.y + 4.0), pos2(x1.max(x0 + 4.0), lr.max.y - 4.0));
                 draw_video_clip(&pl, ui, r, c, sel_set.contains(&c.id));
             }
-            let lane_at = |y: f32| (nlanes as i32 - 1 - ((y - vy) / VIDEO_H).floor() as i32).clamp(0, nlanes as i32 - 1) as u32;
+            let lane_at = |y: f32| (nlanes as i32 - 1 - ((y - vy) / vlh).floor() as i32).clamp(0, nlanes as i32 - 1) as u32;
             let vresp = ui.interact(vlr.intersect(lanes), ui.id().with("video-lane"), Sense::click_and_drag());
             // Clip bajo el puntero y, si está a menos de 7 px de un borde, cuál.
             let vhit = |pp: Pos2| {
@@ -428,9 +436,9 @@ impl Editor for MultitrackEditor {
         });
 
         for (ti, t) in project.tracks.iter().enumerate() {
-            let y = body_top + vh + ti as f32 * TRACK_H - yscroll;
-            let hr = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 1.0, TRACK_H));
-            let lr = Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + TRACK_H));
+            let y = body_top + vh + ti as f32 * th - yscroll;
+            let hr = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 1.0, th));
+            let lr = Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + th));
             row_rects.push((t.id, lr));
             if hr.max.y < left.min.y || hr.min.y > left.max.y {
                 continue;
@@ -441,7 +449,7 @@ impl Editor for MultitrackEditor {
             ph.rect_filled(hr, CornerRadius::ZERO, if selected_track { theme::with_a(theme::SURFACE, 0.9) } else { theme::CARBON });
             ph.line_segment([pos2(hr.min.x, hr.max.y - 0.5), pos2(hr.max.x, hr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
             if selected_track {
-                ph.rect_filled(Rect::from_min_size(hr.min, vec2(3.0, TRACK_H)), CornerRadius::ZERO, theme::ORANGE);
+                ph.rect_filled(Rect::from_min_size(hr.min, vec2(3.0, th)), CornerRadius::ZERO, theme::ORANGE);
             }
             let hresp = ui.interact(hr, ui.id().with(("trk-head", t.id)), Sense::click());
             if hresp.clicked() {
@@ -570,7 +578,7 @@ impl Editor for MultitrackEditor {
                             Some(id) => row_rects.iter().find(|(t, _)| *t == id).map(|(_, r)| r.intersect(lanes)).unwrap_or(lanes),
                             None => {
                                 let y0 = row_rects.last().map(|(_, r)| r.max.y).unwrap_or(lanes.min.y).max(lanes.min.y);
-                                Rect::from_min_size(pos2(lanes.min.x, y0), vec2(lanes.width(), TRACK_H)).intersect(lanes)
+                                Rect::from_min_size(pos2(lanes.min.x, y0), vec2(lanes.width(), th)).intersect(lanes)
                             }
                         };
                         pl.rect_filled(zone, CornerRadius::ZERO, theme::orange_a(if target.is_some() { 0.14 } else { 0.08 }));
@@ -610,23 +618,61 @@ impl Editor for MultitrackEditor {
             p.add(Shape::convex_polygon(vec![pos2(px, ruler.min.y + 2.0), pos2(px + 6.0, ruler.min.y + 8.0), pos2(px, ruler.min.y + 14.0), pos2(px - 6.0, ruler.min.y + 8.0)], theme::ORANGE, Stroke::NONE));
         }
 
-        // Rueda: vertical (pistas), Shift = tiempo, Ctrl = zoom
+        // Navegación como en Vegas: rueda = zoom en el puntero, Ctrl+rueda = vertical, Mayús+rueda = horizontal,
+        // flechas arriba/abajo = zoom, Ctrl+Mayús+flechas = altura de pistas, \ = centrar en el cabezal,
+        // botón central arrastrando = desplazar.
         let area_resp = ui.interact(Rect::from_min_max(left.min, lanes.max), ui.id().with("mt-wheel"), Sense::hover());
+        let anchor_play = if cx.ctx.playhead >= tm.start && cx.ctx.playhead <= tm.start + tm.visible { cx.ctx.playhead } else { tm.start + tm.visible / 2.0 };
         if area_resp.hovered() {
-            let (sd, ctrl, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl, i.modifiers.shift));
-            if ctrl || shift || max_y <= 0.0 {
-                let lane_resp = ui.interact(lanes, ui.id().with("mt-wheel-lanes"), Sense::hover());
-                timeline::wheel(ui, &lane_resp, cx.view, &tm, session);
+            let (sd, raw, ctrl, shift, zd) = ui.input(|i| (i.smooth_scroll_delta, i.raw_scroll_delta, i.modifiers.command, i.modifiers.shift, i.zoom_delta()));
+            let mouse_t = ui.input(|i| i.pointer.hover_pos()).filter(|pp| lanes.contains(*pp)).map(|pp| tm.t(pp.x)).unwrap_or(anchor_play);
+            if ctrl && raw.y != 0.0 {
+                yscroll = (yscroll - raw.y).clamp(0.0, max_y);
+            } else if shift && (sd.y != 0.0 || sd.x != 0.0) {
+                let d = if sd.x != 0.0 { sd.x } else { sd.y };
+                cx.view.scroll -= (d / lanes.width().max(1.0)) as f64 * tm.visible;
+            } else if sd.x != 0.0 && sd.y == 0.0 {
+                cx.view.scroll -= (sd.x / lanes.width().max(1.0)) as f64 * tm.visible;
             } else if sd.y != 0.0 {
-                yscroll = (yscroll - sd.y).clamp(0.0, max_y);
+                timeline::zoom_at(cx.view, timeline::ZOOM_STEP.powf(sd.y / 40.0), mouse_t, &tm, session);
+            } else if zd != 1.0 {
+                timeline::zoom_at(cx.view, zd, mouse_t, &tm, session);
+            }
+            if !ui.ctx().wants_keyboard_input() {
+                use egui::{Key, Modifiers};
+                let (up, down) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown)));
+                let (cup, cdown) = ui.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::ArrowUp), i.consume_key(Modifiers::COMMAND, Key::ArrowDown)));
+                let (vup, vdown) = ui.input_mut(|i| (i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowUp), i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::ArrowDown)));
+                if up || down || cup || cdown {
+                    let f = if cup || cdown { timeline::ZOOM_STEP * timeline::ZOOM_STEP } else { timeline::ZOOM_STEP };
+                    timeline::zoom_at(cx.view, if up || cup { f } else { 1.0 / f }, anchor_play, &tm, session);
+                }
+                if vup || vdown {
+                    vz = (vz * if vup { 1.2 } else { 1.0 / 1.2 }).clamp(timeline::VZOOM_MIN, timeline::VZOOM_MAX);
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backslash)) {
+                    cx.view.scroll = (cx.ctx.playhead - tm.visible / 2.0).max(0.0);
+                }
+            }
+            if ui.input(|i| i.pointer.middle_down()) {
+                let d = ui.input(|i| i.pointer.delta());
+                cx.view.scroll -= (d.x / lanes.width().max(1.0)) as f64 * tm.visible;
+                yscroll = (yscroll - d.y).clamp(0.0, max_y);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }
         if cx.ctx.playing && cx.view.zoom > 1.0 && (cx.ctx.playhead > tm.start + tm.visible || cx.ctx.playhead < tm.start) {
             cx.view.scroll = (cx.ctx.playhead - tm.visible * 0.1).max(0.0);
         }
-        ui.ctx().data_mut(|d| d.insert_temp(yid, yscroll));
+        // Barras de desplazamiento con botones (como Vegas) y zoom.
+        timeline::vbar(ui, vbar_r, &mut yscroll, content_h, left.height(), ui.id().with("mt-vbar"));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(yid, yscroll);
+        });
         let corner2 = Rect::from_min_max(pos2(full.min.x, sbar.min.y), pos2(left.max.x, full.max.y));
-        p.rect_filled(corner2, CornerRadius::ZERO, theme::CARBON);
-        timeline::scrollbar(ui, sbar, cx.view, session, ui.id().with("mt-sbar"));
+        timeline::zoom_buttons(ui, corner2, cx.view, &tm, session, anchor_play, &mut vz);
+        ui.ctx().data_mut(|d| d.insert_temp(vz_id, vz));
+        p.rect_filled(Rect::from_min_max(pos2(vbar_r.min.x, sbar.min.y), full.max), CornerRadius::ZERO, theme::CARBON);
+        timeline::hbar(ui, sbar, cx.view, session, ui.id().with("mt-sbar"));
     }
 }
