@@ -34,14 +34,15 @@ pub fn snap_time(session: f64, t: f64) -> f64 {
     (t / step).round() * step
 }
 
-fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> bool {
+/// Divide un clip de audio en `at`; devuelve el id de la parte derecha.
+pub(super) fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> Option<u32> {
     let margin = SPLIT_MARGIN_FRAC * cx.project.session_len();
     let new_id = cx.project.alloc_id();
-    let Some(t) = cx.project.track_mut(track) else { return false };
-    let Some(idx) = t.clips.iter().position(|c| c.id == clip) else { return false };
+    let t = cx.project.track_mut(track)?;
+    let idx = t.clips.iter().position(|c| c.id == clip)?;
     let c = t.clips[idx].clone();
     if at <= c.start + margin || at >= c.end() - margin {
-        return false;
+        return None;
     }
     let left_len = at - c.start;
     let mut right = c.clone();
@@ -54,7 +55,7 @@ fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> bool {
     t.clips[idx].len = left_len;
     t.clips[idx].fade_out = 0.0;
     t.clips.insert(idx + 1, right);
-    true
+    Some(new_id)
 }
 
 impl Addon for MultitrackModule {
@@ -200,9 +201,27 @@ impl Addon for MultitrackModule {
                 (Some(t), Some(c)) => vec![(t, c)],
                 _ => cx.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.id, c.id))).collect(),
             };
+            let all = u(a, "clip").is_none();
             let mut n = 0;
+            // Mapa audio dividido -> su parte derecha, para dividir también el video enlazado.
+            let mut done: Vec<(u32, u32)> = vec![];
             for (t, c) in targets {
-                if split_clip(cx, t, c, at) {
+                if let Some(new_id) = split_clip(cx, t, c, at) {
+                    n += 1;
+                    done.push((c, new_id));
+                }
+            }
+            let vids: Vec<(u32, Option<u32>)> = cx.project.video_clips.iter().filter(|v| at > v.start && at < v.end()).filter_map(|v| match v.audio_clip.and_then(|ac| done.iter().find(|d| d.0 == ac)) {
+                Some(d) => Some((v.id, Some(d.1))),
+                None if all => Some((v.id, None)),
+                None => None,
+            }).collect();
+            for (vid, right_audio) in vids {
+                let mode = match right_audio {
+                    Some(id) => super::video::AudioSplit::Done(id),
+                    None => super::video::AudioSplit::Do,
+                };
+                if super::video::split_video(cx, vid, at, mode) {
                     n += 1;
                 }
             }

@@ -124,7 +124,12 @@ pub struct VideoClip {
     pub codec: String,
     /// Clip de audio (id) extraído de este video: se mueve junto con él.
     pub audio_clip: Option<u32>,
+    /// Pista (carril) de video, desde 0 (V1). En reproducción manda la más alta.
+    pub lane: u32,
 }
+
+/// Máximo de pistas de video.
+pub const MAX_VIDEO_LANES: u32 = 8;
 
 impl VideoClip {
     pub fn end(&self) -> f64 {
@@ -175,6 +180,8 @@ pub struct Project {
     pub bars: u32,
     /// Pista de video de la sesión (clips de video colocados en el tiempo).
     pub video_clips: Vec<VideoClip>,
+    /// Pistas de video creadas (mínimo; las ocupadas siempre cuentan).
+    pub video_lanes: u32,
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
@@ -202,7 +209,14 @@ impl Project {
     }
     /// Clip de video que se ve en el instante `t` de la sesión (el de arriba si se solapan).
     pub fn video_clip_at(&self, t: f64) -> Option<&VideoClip> {
-        self.video_clips.iter().rev().find(|c| t >= c.start && t < c.end())
+        self.video_clips.iter().filter(|c| t >= c.start && t < c.end()).max_by_key(|c| c.lane)
+    }
+    /// Cuántas pistas de video se muestran: las creadas o las que tengan clips.
+    pub fn lane_count(&self) -> u32 {
+        if self.video_clips.is_empty() && self.video_lanes == 0 {
+            return 0;
+        }
+        self.video_lanes.max(self.video_clips.iter().map(|c| c.lane + 1).max().unwrap_or(1)).clamp(1, MAX_VIDEO_LANES)
     }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
@@ -246,6 +260,7 @@ impl Project {
             tempo: 120.0,
             bars: 16,
             video_clips: vec![],
+            video_lanes: 0,
             ext: BTreeMap::new(),
             next_id: 100,
         }
@@ -284,6 +299,7 @@ impl Project {
             tempo: 92.0,
             bars: 16,
             video_clips: vec![],
+            video_lanes: 0,
             ext: BTreeMap::new(),
             next_id: 100,
         };

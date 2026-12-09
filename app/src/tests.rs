@@ -120,6 +120,70 @@ fn video_importar_en_cola_aplica_un_paso_y_se_cancela() {
 }
 
 #[test]
+fn video_cuchilla_pistas_y_recorte() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.snap = false;
+    let Some(f) = make_test_video("ed.mp4", 4, true) else { return };
+    let open = |reg: &Registry, p: &mut Project, c: &mut AppContext, start: f64| {
+        call(reg, p, c, "core.video.open", json!({"path": f.to_string_lossy(), "start": start})).unwrap();
+        drain_video_import(reg, p, c).remove(0).unwrap();
+    };
+    open(&reg, &mut p, &mut c, 0.0);
+    assert_eq!((p.lane_count(), p.video_clips[0].lane), (1, 0));
+    // Un segundo video que se solapa va a otra pista, y el de arriba manda.
+    open(&reg, &mut p, &mut c, 1.0);
+    assert_eq!((p.lane_count(), p.video_clips[1].lane), (2, 1));
+    assert_eq!(p.video_clip_at(2.0).unwrap().id, p.video_clips[1].id);
+    assert_eq!(p.video_clip_at(0.5).unwrap().id, p.video_clips[0].id);
+    // Cuchilla del Multipista en t=2: divide ambos videos y sus audios enlazados.
+    let (tracks0, vids0) = (p.tracks.len(), p.video_clips.len());
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": 2.0})).unwrap();
+    assert_eq!(p.video_clips.len(), vids0 + 2);
+    assert_eq!(p.tracks.len(), tracks0);
+    let find_audio = |p: &Project, id: u32| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).cloned();
+    for v in p.video_clips.clone() {
+        let a = find_audio(&p, v.audio_clip.expect("audio enlazado en cada parte"));
+        let a = a.expect("el audio enlazado existe");
+        assert!((a.start - v.start).abs() < 1e-9 && (a.len - v.len).abs() < 1e-9 && (a.offset - v.offset).abs() < 1e-9, "{v:?} vs {a:?}");
+    }
+    // Cuchilla solo de video en un clip.
+    let target = p.video_clips.iter().find(|v| v.start < 3.0 && v.end() > 3.0 && v.lane == 1).unwrap().id;
+    call(&reg, &mut p, &mut c, "core.video.split", json!({"clip": target, "time": 3.0})).unwrap();
+    assert_eq!(p.video_clips.len(), vids0 + 3);
+    assert!(call(&reg, &mut p, &mut c, "core.video.split", json!({"time": 50.0})).is_err());
+    // Recorte del borde inicial: el audio enlazado sigue igual de alineado.
+    let v = p.video_clips.iter().find(|v| v.start == 0.0).unwrap().clone();
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": v.id, "edge": "end", "time": 1.5})).unwrap();
+    let v2 = p.video_clips.iter().find(|x| x.id == v.id).unwrap().clone();
+    assert!((v2.len - 1.5).abs() < 1e-9);
+    assert!((find_audio(&p, v2.audio_clip.unwrap()).unwrap().len - 1.5).abs() < 1e-9);
+    let r = p.video_clips.iter().find(|x| x.lane == 1 && x.start >= 3.0).unwrap().clone();
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": r.id, "edge": "start", "time": r.start + 0.4})).unwrap();
+    let r2 = p.video_clips.iter().find(|x| x.id == r.id).unwrap().clone();
+    assert!((r2.start - r.start - 0.4).abs() < 1e-9 && (r2.offset - r.offset - 0.4).abs() < 1e-9 && (r2.end() - r.end()).abs() < 1e-9);
+    let a2 = find_audio(&p, r2.audio_clip.unwrap()).unwrap();
+    assert!((a2.start - r2.start).abs() < 1e-9 && (a2.offset - r2.offset).abs() < 1e-9);
+    // No se puede alargar más allá del video fuente.
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": v.id, "edge": "end", "time": 99.0})).unwrap();
+    let v3 = p.video_clips.iter().find(|x| x.id == v.id).unwrap();
+    assert!(v3.offset + v3.len <= v3.src_len + 1e-9);
+    // Mover a otra pista y guardar/abrir conserva carriles.
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": v.id, "start": 0.0, "lane": 2})).unwrap();
+    assert_eq!(p.lane_count(), 3);
+    let path = tmp_path("video_lanes.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!((q.lane_count(), q.video_clips.iter().find(|x| x.id == v.id).unwrap().lane), (3, 2));
+    // Pistas vacías: añadir y quitar solo la última vacía.
+    call(&reg, &mut p, &mut c, "core.video.add_lane", json!({})).unwrap();
+    assert_eq!(p.lane_count(), 4);
+    call(&reg, &mut p, &mut c, "core.video.remove_lane", json!({})).unwrap();
+    assert!(call(&reg, &mut p, &mut c, "core.video.remove_lane", json!({})).is_err());
+}
+
+#[test]
 fn video_importar_mover_guardar_y_quitar() {
     let (reg, _h, _l) = setup();
     let mut p = small_project();
@@ -188,7 +252,7 @@ fn video_importar_mover_guardar_y_quitar() {
 #[test]
 fn sesion_rechaza_clips_de_video_invalidos() {
     let mut p = small_project();
-    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None });
+    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None, lane: 0 });
     let path = tmp_path("vclip_ok.lwx");
     crate::core::session::save(&path, &p).unwrap();
     assert!(crate::core::session::load(&path).is_ok());

@@ -5,10 +5,46 @@
 use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, Registrar, Stage, API_VERSION};
 use crate::core::audio_io::PROJECT_FRAMES_BUDGET;
-use crate::core::project::{AudioFile, Clip, Track, VideoClip, PALETTE, SESSION_RATE};
+use crate::core::project::{AudioFile, Clip, Track, VideoClip, MAX_VIDEO_LANES, PALETTE, SESSION_RATE};
 use crate::core::video;
 
 pub struct VideoModule;
+
+pub(super) enum AudioSplit {
+    /// Dividir también el audio enlazado.
+    Do,
+    /// El audio ya se dividió: esta es su parte derecha.
+    Done(u32),
+}
+
+/// Divide un clip de video en `at` (segundos de la sesión) junto con su audio enlazado.
+pub(super) fn split_video(cx: &mut crate::api::OpCx, vid: u32, at: f64, audio: AudioSplit) -> bool {
+    let Some(i) = cx.project.video_clips.iter().position(|c| c.id == vid) else { return false };
+    let c = cx.project.video_clips[i].clone();
+    let min = (1.0 / c.fps).max(0.01);
+    if at <= c.start + min || at >= c.end() - min || cx.project.video_clips.len() >= 4096 {
+        return false;
+    }
+    let right_audio = match (audio, c.audio_clip) {
+        (AudioSplit::Done(id), _) => Some(id),
+        (AudioSplit::Do, Some(ac)) => {
+            let track = cx.project.tracks.iter().find(|t| t.clips.iter().any(|x| x.id == ac)).map(|t| t.id);
+            track.and_then(|t| super::multitrack::split_clip(cx, t, ac, at))
+        }
+        _ => None,
+    };
+    let left = at - c.start;
+    let mut right = c.clone();
+    right.id = cx.project.alloc_id();
+    right.title = format!("{} (Parte 2)", c.title.trim_end_matches(" (Parte 2)"));
+    right.start = at;
+    right.offset = c.offset + left;
+    right.len = c.len - left;
+    right.audio_clip = right_audio;
+    cx.project.video_clips[i].len = left;
+    cx.project.video_clips.insert(i + 1, right);
+    true
+}
 
 impl Addon for VideoModule {
     fn manifest(&self) -> AddonManifest {
@@ -67,8 +103,17 @@ impl Addon for VideoModule {
                 }
             }
 
+            // Pista de video: la más baja donde no se solape con otro clip; si no hay, se crea una.
+            let end = start + info.duration;
+            let lane = (0..cx.project.lane_count().max(1)).find(|l| !cx.project.video_clips.iter().any(|c| c.lane == *l && c.start < end && c.end() > start));
+            let lane = match lane {
+                Some(l) => l,
+                None if cx.project.lane_count() < MAX_VIDEO_LANES => cx.project.lane_count(),
+                None => return Err("no hay lugar libre en las pistas de video".into()),
+            };
+            cx.project.video_lanes = cx.project.video_lanes.max(lane + 1);
             let id = cx.project.alloc_id();
-            cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip });
+            cx.project.video_clips.push(VideoClip { id, title: stem, path: info.path.to_string_lossy().to_string(), start, offset: 0.0, len: info.duration, src_len: info.duration, fps: info.fps, width: info.width, height: info.height, codec: info.codec.clone(), audio_clip, lane });
             cx.ctx.selected_video_clip = Some(id);
             Ok(format!("Video importado en {start:.2} s: {}×{} a {:.3} fps, {:.1} s ({}){audio_note}", info.width, info.height, info.fps, info.duration, info.codec))
         }).category("Video"))?;
@@ -98,7 +143,14 @@ impl Addon for VideoModule {
             if cx.ctx.snap {
                 new_start = super::multitrack::snap_time(session, new_start);
             }
+            let new_lane = u(a, "lane").map(|l| l.min(MAX_VIDEO_LANES - 1));
+            if let Some(l) = new_lane {
+                cx.project.video_lanes = cx.project.video_lanes.max(l + 1);
+            }
             let c = cx.project.video_clips.iter_mut().find(|c| c.id == id).ok_or("el clip de video ya no existe")?;
+            if let Some(l) = new_lane {
+                c.lane = l;
+            }
             new_start = new_start.clamp(0.0, (session - c.len).max(0.0));
             let delta = new_start - c.start;
             c.start = new_start;
@@ -113,6 +165,86 @@ impl Addon for VideoModule {
             }
             cx.ctx.selected_video_clip = Some(id);
             Ok("Video movido junto con su audio".into())
+        }).category("Video"))?;
+
+        r.operator(op("split", "Dividir video en el cabezal", |cx, a| {
+            let at = f(a, "time").filter(|v| v.is_finite()).unwrap_or(cx.ctx.playhead);
+            let ids: Vec<u32> = match u(a, "clip") {
+                Some(c) => vec![c],
+                None => cx.project.video_clips.iter().filter(|c| at > c.start && at < c.end()).map(|c| c.id).collect(),
+            };
+            let n = ids.into_iter().filter(|id| split_video(cx, *id, at, AudioSplit::Do)).count();
+            if n == 0 {
+                return Err("Coloca el cabezal sobre un clip de video para dividirlo".into());
+            }
+            Ok(format!("Cuchilla: {n} clip(s) de video dividido(s) con su audio"))
+        }).category("Video"))?;
+
+        // Recorta el borde de un clip de video (y el de su audio enlazado, igual).
+        r.operator(op("trim", "Recortar clip de video", |cx, a| {
+            let id = u(a, "clip").or(cx.ctx.selected_video_clip).ok_or("selecciona un clip de video")?;
+            let edge = s(a, "edge").ok_or("falta el borde")?;
+            let mut time = f(a, "time").filter(|v| v.is_finite()).ok_or("falta el tiempo")?;
+            if cx.ctx.snap {
+                time = super::multitrack::snap_time(cx.project.session_len(), time);
+            }
+            let v = cx.project.video_clips.iter().find(|c| c.id == id).ok_or("el clip de video ya no existe")?.clone();
+            let min = (1.0 / v.fps).max(0.05);
+            let ac = v.audio_clip;
+            let audio = ac.and_then(|ac| cx.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).cloned());
+            let afile_len = audio.as_ref().and_then(|c| cx.project.file(c.file)).map(|f| f.duration());
+            // delta = cuánto se mueve el borde (segundos).
+            let delta = match edge {
+                "start" => {
+                    let lo = (-v.offset.min(audio.as_ref().map(|c| c.offset).unwrap_or(f64::MAX))).max(-v.start);
+                    (time - v.start).clamp(lo, v.len - min)
+                }
+                "end" => {
+                    let max_len = (v.src_len - v.offset).min(afile_len.zip(audio.as_ref()).map(|(d, c)| d - c.offset).unwrap_or(f64::MAX));
+                    (time - v.start).clamp(min, max_len.max(min)) - v.len
+                }
+                _ => return Err("borde inválido".into()),
+            };
+            let apply = |start: &mut f64, offset: &mut f64, len: &mut f64| {
+                if edge == "start" {
+                    *start += delta;
+                    *offset += delta;
+                    *len -= delta;
+                } else {
+                    *len += delta;
+                }
+            };
+            if let Some(c) = cx.project.video_clips.iter_mut().find(|c| c.id == id) {
+                apply(&mut c.start, &mut c.offset, &mut c.len);
+            }
+            if let Some(ac) = ac {
+                for t in cx.project.tracks.iter_mut() {
+                    if let Some(c) = t.clips.iter_mut().find(|c| c.id == ac) {
+                        apply(&mut c.start, &mut c.offset, &mut c.len);
+                        c.fade_in = c.fade_in.min(c.len);
+                        c.fade_out = c.fade_out.min(c.len);
+                    }
+                }
+            }
+            cx.ctx.selected_video_clip = Some(id);
+            Ok("Video recortado junto con su audio".into())
+        }).category("Video"))?;
+
+        r.operator(op("add_lane", "Añadir pista de video", |cx, _a| {
+            if cx.project.lane_count() >= MAX_VIDEO_LANES {
+                return Err(format!("máximo {MAX_VIDEO_LANES} pistas de video"));
+            }
+            cx.project.video_lanes = cx.project.lane_count() + 1;
+            Ok(format!("Pista de video V{} creada", cx.project.video_lanes))
+        }).category("Video"))?;
+
+        r.operator(op("remove_lane", "Quitar pista de video vacía", |cx, _a| {
+            let n = cx.project.lane_count();
+            if n == 0 || cx.project.video_clips.iter().any(|c| c.lane == n - 1) {
+                return Err("la última pista de video tiene clips: quítalos o muévelos antes".into());
+            }
+            cx.project.video_lanes = n - 1;
+            Ok(format!("Pista de video V{n} quitada"))
         }).category("Video"))?;
 
         r.operator(op("step", "Avanzar / retroceder cuadros", |cx, a| {

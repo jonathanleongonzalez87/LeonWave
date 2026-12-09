@@ -105,6 +105,8 @@ struct VideoDrag {
     clip: u32,
     grab: f64,
     key: String,
+    /// Borde que se recorta ("start" / "end"); `None` = mover el clip.
+    edge: Option<&'static str>,
 }
 
 #[derive(Clone, Default)]
@@ -226,6 +228,9 @@ impl Editor for MultitrackEditor {
                 cx.invoke("core.video.open", json!({"path": pth.to_string_lossy(), "start": cx.ctx.playhead}));
             }
         }
+        if theme::button(&mut hui, "+ Pista Video", false).on_hover_text("Añade otra pista de video (la más alta se ve encima)").clicked() {
+            cx.invoke("core.video.add_lane", json!({}));
+        }
         if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
             cx.invoke("core.mt.add_track", json!({}));
         }
@@ -277,7 +282,7 @@ impl Editor for MultitrackEditor {
 
         // ---- Desplazamiento vertical ----
         let yid = ui.id().with("mt-yscroll");
-        let vh = if project.video_clips.is_empty() { 0.0 } else { VIDEO_H };
+        let vh = project.lane_count() as f32 * VIDEO_H;
         let content_h = vh + project.tracks.len() as f32 * TRACK_H;
         let max_y = (content_h - left.height()).max(0.0);
         let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
@@ -297,50 +302,77 @@ impl Editor for MultitrackEditor {
         let vdrag_id = ui.id().with("mt-video-drag");
         let mut vdrag: Option<VideoDrag> = ui.ctx().data(|d| d.get_temp(vdrag_id));
 
-        // ---- Pista de video (arriba de las pistas de audio) ----
+        // ---- Pistas de video (arriba de las de audio; V1 abajo, la más alta manda) ----
+        let nlanes = project.lane_count();
         if vh > 0.0 {
             let vy = body_top - yscroll;
-            let vhr = Rect::from_min_size(pos2(left.min.x, vy), vec2(left.width() - 1.0, vh));
             let vlr = Rect::from_min_max(pos2(lanes.min.x, vy), pos2(lanes.max.x, vy + vh));
-            ph.rect_filled(vhr, CornerRadius::ZERO, theme::CARBON);
-            ph.line_segment([pos2(vhr.min.x, vhr.max.y - 0.5), pos2(vhr.max.x, vhr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
-            ph.circle_filled(pos2(vhr.min.x + 14.0, vhr.min.y + 16.0), 5.0, theme::SKY);
-            ph.text(pos2(vhr.min.x + 26.0, vhr.min.y + 16.0), Align2::LEFT_CENTER, format!("VIDEO ({})", project.video_clips.len()), FontId::proportional(12.0), theme::CREAM);
-            ph.text(pos2(vhr.min.x + 12.0, vhr.max.y - 14.0), Align2::LEFT_CENTER, "Mover un clip mueve su audio", FontId::proportional(9.5), theme::GRAY300);
-            pl.rect_filled(vlr, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.4));
-            pl.line_segment([pos2(vlr.min.x, vlr.max.y - 0.5), pos2(vlr.max.x, vlr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            let lane_rect = |l: u32| {
+                let y = vy + (nlanes - 1 - l) as f32 * VIDEO_H;
+                Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + VIDEO_H))
+            };
+            for l in 0..nlanes {
+                let lr = lane_rect(l);
+                let hr = Rect::from_min_max(pos2(left.min.x, lr.min.y), pos2(left.max.x - 1.0, lr.max.y));
+                ph.rect_filled(hr, CornerRadius::ZERO, theme::CARBON);
+                ph.line_segment([pos2(hr.min.x, hr.max.y - 0.5), pos2(hr.max.x, hr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+                ph.circle_filled(pos2(hr.min.x + 14.0, hr.min.y + 16.0), 5.0, theme::SKY);
+                let n = project.video_clips.iter().filter(|c| c.lane == l).count();
+                ph.text(pos2(hr.min.x + 26.0, hr.min.y + 16.0), Align2::LEFT_CENTER, format!("Video V{} ({n})", l + 1), FontId::proportional(12.0), theme::CREAM);
+                if l == nlanes - 1 {
+                    ph.text(pos2(hr.min.x + 12.0, hr.max.y - 14.0), Align2::LEFT_CENTER, "Mover un clip mueve su audio", FontId::proportional(9.5), theme::GRAY300);
+                }
+                pl.rect_filled(lr, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.4));
+                pl.line_segment([pos2(lr.min.x, lr.max.y - 0.5), pos2(lr.max.x, lr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            }
             for c in &project.video_clips {
                 let (x0, x1) = (tm.x(c.start), tm.x(c.end()));
                 if x1 < lanes.min.x || x0 > lanes.max.x {
                     continue;
                 }
-                let r = Rect::from_min_max(pos2(x0, vlr.min.y + 4.0), pos2(x1.max(x0 + 4.0), vlr.max.y - 4.0));
+                let lr = lane_rect(c.lane.min(nlanes - 1));
+                let r = Rect::from_min_max(pos2(x0, lr.min.y + 4.0), pos2(x1.max(x0 + 4.0), lr.max.y - 4.0));
                 draw_video_clip(&pl, ui, r, c, cx.ctx.selected_video_clip == Some(c.id));
             }
+            let lane_at = |y: f32| (nlanes as i32 - 1 - ((y - vy) / VIDEO_H).floor() as i32).clamp(0, nlanes as i32 - 1) as u32;
             let vresp = ui.interact(vlr.intersect(lanes), ui.id().with("video-lane"), Sense::click_and_drag());
-            let vhit = |pp: Pos2| project.video_clips.iter().rev().find(|c| pp.x >= tm.x(c.start) && pp.x <= tm.x(c.end()) && pp.y >= vlr.min.y + 4.0 && pp.y <= vlr.max.y - 4.0).cloned();
+            // Clip bajo el puntero y, si está a menos de 7 px de un borde, cuál.
+            let vhit = |pp: Pos2| {
+                let l = lane_at(pp.y);
+                project.video_clips.iter().rev().find(|c| c.lane == l && pp.x >= tm.x(c.start) - 3.0 && pp.x <= tm.x(c.end()) + 3.0).cloned().map(|c| {
+                    let edge = if (pp.x - tm.x(c.start)).abs() < 7.0 { Some("start") } else if (pp.x - tm.x(c.end())).abs() < 7.0 { Some("end") } else { None };
+                    (c, edge)
+                })
+            };
+            let razor = cx.ctx.tool == Tool::Razor;
             if vresp.hovered() {
                 if let Some(pp) = pointer {
-                    if vhit(pp).is_some() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    match vhit(pp) {
+                        Some((_, Some(_))) if !razor => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+                        Some(_) => ui.ctx().set_cursor_icon(if razor { egui::CursorIcon::Crosshair } else { egui::CursorIcon::Grab }),
+                        None => {}
                     }
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Delete)) && cx.ctx.selected_video_clip.is_some() {
                     cx.invoke("core.video.remove_clip", json!({}));
                 }
             }
-            if vresp.drag_started() {
+            if vresp.drag_started() && !razor {
                 if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                    if let Some(c) = vhit(o) {
+                    if let Some((c, edge)) = vhit(o) {
                         cx.ctx.selected_video_clip = Some(c.id);
-                        vdrag = Some(VideoDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("vmove-{}-{:.3}", c.id, ui.input(|i| i.time)) });
+                        vdrag = Some(VideoDrag { clip: c.id, grab: tm.t(o.x) - c.start, key: format!("vmove-{}-{:.3}", c.id, ui.input(|i| i.time)), edge });
                     }
                 }
             }
             if vresp.clicked() {
                 if let Some(pp) = vresp.interact_pointer_pos() {
                     match vhit(pp) {
-                        Some(c) => cx.ctx.selected_video_clip = Some(c.id),
+                        Some((c, _)) if razor => {
+                            cx.ctx.selected_video_clip = Some(c.id);
+                            cx.invoke("core.video.split", json!({"clip": c.id, "time": tm.t(pp.x)}));
+                        }
+                        Some((c, _)) => cx.ctx.selected_video_clip = Some(c.id),
                         None => {
                             cx.ctx.selected_video_clip = None;
                             cx.ctx.playhead = tm.t(pp.x).clamp(0.0, session);
@@ -351,12 +383,15 @@ impl Editor for MultitrackEditor {
             if vresp.drag_stopped() {
                 vdrag = None;
             }
-        }
-        if let (Some(d), Some(pp)) = (&vdrag, pointer) {
-            if ui.input(|i| i.pointer.primary_down()) {
-                cx.invoke_coalesced("core.video.move_clip", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab}), d.key.clone());
-            } else {
-                vdrag = None;
+            if let (Some(d), Some(pp)) = (&vdrag, pointer) {
+                if ui.input(|i| i.pointer.primary_down()) {
+                    match d.edge {
+                        Some(e) => cx.invoke_coalesced("core.video.trim", json!({"clip": d.clip, "edge": e, "time": tm.t(pp.x)}), d.key.clone()),
+                        None => cx.invoke_coalesced("core.video.move_clip", json!({"clip": d.clip, "start": tm.t(pp.x) - d.grab, "lane": lane_at(pp.y)}), d.key.clone()),
+                    }
+                } else {
+                    vdrag = None;
+                }
             }
         }
         ui.ctx().data_mut(|dd| match &vdrag {
