@@ -1092,3 +1092,67 @@ fn menu_de_paneles_agrupa_todos_los_editores_del_nucleo() {
         assert!(PANEL_GROUPS.iter().any(|(_, ids)| ids.contains(&short_id(&e.id))), "falta en el menú: {}", e.id);
     }
 }
+
+#[test]
+fn kratos_corta_golpes_y_prepara_trozos_sin_clics() {
+    use crate::core::kratos::{detect_hits, prepare_slice, Loaded};
+    // 3 golpes de 0.2 s separados por 0.6 s de silencio → 3 regiones.
+    let rate = 48_000u32;
+    let mut l = vec![0.0f32; rate as usize * 3];
+    for k in 0..3 {
+        let s = (0.3 + k as f64 * 0.8) * rate as f64;
+        for i in 0..(0.2 * rate as f64) as usize {
+            l[s as usize + i] = (i as f32 * 0.3).sin() * 0.7;
+        }
+    }
+    let hits = detect_hits(&l, &l, rate);
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(hits[0].0 < 0.3 && hits[0].1 > 0.5 && hits[1].0 > hits[0].1 - 1e-9);
+    // Un sonido continuo o silencioso no se parte.
+    let tone: Vec<f32> = (0..rate as usize).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    assert_eq!(detect_hits(&tone, &tone, rate).len(), 1);
+    assert_eq!(detect_hits(&vec![0.0; 48_000], &vec![0.0; 48_000], rate).len(), 1);
+    // El trozo sale con fundidos cortos: empieza y termina en cero.
+    let loaded = Loaded { asset: 0, rate, l: std::sync::Arc::new(l.clone()), r: std::sync::Arc::new(l), hits, truncated: false, peaks: vec![] };
+    let (a, _b) = prepare_slice(&loaded, 0.3, 0.5);
+    assert!(a[0].abs() < 1e-6 && a[a.len() - 1].abs() < 1e-3 && a.iter().any(|v| v.abs() > 0.3));
+}
+
+#[test]
+fn kratos_indexa_una_carpeta_y_rechaza_rutas_de_red() {
+    use crate::core::kratos::{scan, validate_dir};
+    assert!(validate_dir(std::path::Path::new(r"\servidor\recurso")).is_err());
+    // Carpeta temporal con un WAV de 1 s dentro de una categoría.
+    let dir = std::env::temp_dir().join(format!("lw-kratos-{}", std::process::id()));
+    let sub = dir.join("Whooshes");
+    std::fs::create_dir_all(&sub).unwrap();
+    let samples: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+    crate::core::audio_io::write(&sub.join("Prueba.wav"), 24_000, &samples, &samples, true).unwrap();
+    let a = scan(&dir).unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].category.as_str(), a[0].name.as_str()), ("Whooshes", "Prueba"));
+    assert!((a[0].duration - 1.0).abs() < 0.05 && a[0].low_quality(), "{:?}", a[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn kratos_prueba_con_el_pack_real() {
+    let root = std::path::Path::new(r"C:\Users\leont\OneDrive\Documents\LeonWave\reference\SFX Pack");
+    let t = std::time::Instant::now();
+    let a = crate::core::kratos::scan(root).unwrap();
+    println!("{} archivos indexados en {:.2} s", a.len(), t.elapsed().as_secs_f64());
+    let mut cats: std::collections::BTreeMap<String, usize> = Default::default();
+    for x in &a {
+        *cats.entry(x.category.clone()).or_default() += 1;
+    }
+    println!("{cats:?}");
+    for name in ["Multiple Whooshes", "Foot Steps", "Body punches", "Boom Impact", "Deep Monster Growl"] {
+        if let Some(x) = a.iter().find(|x| x.name == name) {
+            let (d, _) = crate::core::audio_io::read_prefix(&x.path, 120.0).unwrap();
+            let r = d.r.clone().unwrap_or_else(|| d.l.clone());
+            let h = crate::core::kratos::detect_hits(&d.l, &r, d.sample_rate);
+            println!("{name}: {:.1} s → {} golpes", x.duration, h.len());
+        }
+    }
+}

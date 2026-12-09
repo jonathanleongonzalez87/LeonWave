@@ -159,6 +159,7 @@ pub enum Icon {
     Info,
     Terminal,
     Spectrum,
+    Bolt,
 }
 
 fn map(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -362,6 +363,7 @@ pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
                 line(p, r, &[(x, 21.), (x, 21. - h)], Stroke::new(2.2, c));
             }
         }
+        Icon::Bolt => closed(p, r, &[(13., 2.), (5., 13.), (11., 13.), (10., 22.), (19., 10.), (13., 10.)], s),
         Icon::Puzzle => {
             closed(p, r, &[(4., 8.), (9., 8.), (9., 5.), (13., 5.), (13., 8.), (18., 8.), (18., 12.), (21., 12.), (21., 16.), (18., 16.), (18., 20.), (4., 20.)], s);
         }

@@ -39,6 +39,8 @@ pub struct AppContext {
     pub recording: bool,
     /// Inicio (s) de la toma en curso, toma terminada pendiente de insertar, y estado para mostrar (segundos, picos).
     pub rec_start: f64,
+    /// Biblioteca y preescucha de Kratos.
+    pub kratos: crate::core::kratos::Kratos,
     /// Metrónomo, monitoreo y cuenta previa (compases); `counting` = clics restantes de la cuenta previa.
     pub metronome: bool,
     pub monitor: bool,
@@ -115,6 +117,7 @@ impl Default for AppContext {
             looping: false,
             recording: false,
             rec_start: 0.0,
+            kratos: Default::default(),
             metronome: false,
             monitor: false,
             count_in: 0,

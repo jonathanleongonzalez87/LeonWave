@@ -143,6 +143,9 @@ impl LeonWaveApp {
         }
         log.push(LogKind::Info, format!("Salida de audio: {} ({} Hz)", audio.device_name, audio.device_rate));
         let mut ctx = AppContext::default();
+        if persist {
+            ctx.kratos.init();
+        }
         ctx.metronome = audio_prefs.metronome;
         ctx.monitor = audio_prefs.monitor;
         ctx.count_in = audio_prefs.count_in;
@@ -726,6 +729,30 @@ impl LeonWaveApp {
         }
         if close || !open {
             self.audio_win = None;
+        }
+    }
+
+    /// Kratos: trae los resultados de los hilos y maneja la preescucha por el motor de audio.
+    fn kratos_tick(&mut self, ctx: &egui::Context) {
+        self.ctx.kratos.poll();
+        if self.ctx.kratos.take_stop_req() && !self.ctx.playing {
+            self.audio.stop();
+        }
+        if let Some((l, r, sr)) = self.ctx.kratos.take_play_req() {
+            // La preescucha corta la reproducción de la sesión (comparten salida).
+            self.ctx.playing = false;
+            self.was_playing = false;
+            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, 0.0), false);
+        }
+        if self.ctx.kratos.view(|v| v.preview().is_some()) {
+            if !self.audio.is_playing() {
+                self.ctx.kratos.set_preview_done();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if self.ctx.kratos.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -1996,6 +2023,7 @@ impl eframe::App for LeonWaveApp {
         }
 
         self.video_import_tick(ctx, now);
+        self.kratos_tick(ctx);
         self.rename_window(ctx);
         self.audio_window(ctx);
 

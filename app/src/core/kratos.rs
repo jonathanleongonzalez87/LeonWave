@@ -1,0 +1,499 @@
+//! Kratos — biblioteca de sonidos (fase 1, Issue #70). Todo sonido sale de muestras reales del usuario:
+//! aquí se indexa una carpeta, se cortan los golpes de los archivos compilados y se prepara la preescucha.
+//! Los originales nunca se modifican. El trabajo pesado corre en hilos; la interfaz solo consulta.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+use super::audio_io;
+
+/// Tope de archivos indexados y profundidad de carpetas (límites contra carpetas enormes o enlaces circulares).
+pub const MAX_ASSETS: usize = 5000;
+pub const MAX_DEPTH: usize = 4;
+/// Segundos máximos que se cargan de un archivo (los ambientes largos se leen por el inicio).
+pub const LOAD_MAX_SECS: f64 = 120.0;
+/// Bajo esta frecuencia el archivo se marca de calidad reducida (sin agudos).
+pub const LOW_RATE: u32 = 32_000;
+/// Licencia por defecto del pack de stock (anotada por el usuario).
+pub const DEFAULT_LICENSE: &str = "Pixabay · free stock";
+
+#[derive(Clone, Debug)]
+pub struct Asset {
+    pub path: PathBuf,
+    pub name: String,
+    pub category: String,
+    pub duration: f64,
+    pub rate: u32,
+    pub channels: u16,
+}
+
+impl Asset {
+    pub fn low_quality(&self) -> bool {
+        self.rate < LOW_RATE
+    }
+}
+
+/// Rechaza rutas de red (Windows enviaría credenciales NTLM al servidor) y de dispositivo.
+pub fn validate_dir(p: &Path) -> Result<PathBuf, String> {
+    let raw = p.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("no se admiten rutas de red (UNC)".into());
+    }
+    let canon = std::fs::canonicalize(p).map_err(|e| format!("no se pudo abrir la carpeta: {e}"))?;
+    let s = canon.to_string_lossy().to_string();
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() >= 2 && rest.as_bytes()[1] == b':' => rest.to_string(),
+        _ => s,
+    };
+    if s.starts_with(r"\\") {
+        return Err("no se admiten rutas de red (UNC)".into());
+    }
+    let out = PathBuf::from(s);
+    if !out.is_dir() {
+        return Err("no es una carpeta".into());
+    }
+    Ok(out)
+}
+
+/// Frecuencia, canales y duración leyendo solo las cabeceras de los paquetes (sin decodificar): rápido incluso en MP3 de 14 min.
+pub fn probe_audio(path: &Path) -> Result<(u32, u16, f64), String> {
+    use symphonia::core::codecs::CODEC_TYPE_NULL;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|_| "formato no reconocido".to_string())?;
+    let mut format = probed.format;
+    let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL).ok_or("sin pista de audio")?;
+    let (id, rate, channels, frames) = (track.id, track.codec_params.sample_rate, track.codec_params.channels.map(|c| c.count() as u16), track.codec_params.n_frames);
+    let rate = rate.ok_or("sin frecuencia de muestreo")?;
+    let frames = match frames {
+        Some(n) => n,
+        None => {
+            // Sin largo en la cabecera: se suman las duraciones de los paquetes, sin decodificar.
+            let mut sum = 0u64;
+            while let Ok(p) = format.next_packet() {
+                if p.track_id() == id {
+                    sum += p.dur;
+                }
+            }
+            sum
+        }
+    };
+    Ok((rate, channels.unwrap_or(2), frames as f64 / rate as f64))
+}
+
+fn scan_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Asset>) {
+    if depth > MAX_DEPTH || out.len() >= MAX_ASSETS {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let Ok(ft) = e.file_type() else { continue };
+        // Los enlaces simbólicos no se siguen (evita ciclos y salir de la carpeta elegida).
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = e.path();
+        if ft.is_dir() {
+            scan_into(root, &p, depth + 1, out);
+        } else if ft.is_file() && audio_io::is_openable(&p) {
+            if out.len() >= MAX_ASSETS {
+                return;
+            }
+            let Ok((rate, channels, duration)) = probe_audio(&p) else { continue };
+            if duration <= 0.0 {
+                continue;
+            }
+            let rel = p.strip_prefix(root).unwrap_or(&p);
+            let category = rel.components().next().filter(|_| rel.components().count() > 1).map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_else(|| "General".into());
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            out.push(Asset { path: p, name, category, duration, rate, channels });
+        }
+    }
+}
+
+/// Indexa una carpeta (recursivo, con topes). Orden estable por categoría y nombre.
+pub fn scan(root: &Path) -> Result<Vec<Asset>, String> {
+    let root = validate_dir(root)?;
+    let mut out = vec![];
+    scan_into(&root, &root, 0, &mut out);
+    out.sort_by(|a, b| a.category.to_lowercase().cmp(&b.category.to_lowercase()).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+/// Corta un audio en golpes individuales por silencio: devuelve rangos (inicio, fin) en segundos.
+/// Si no hay silencios claros devuelve el archivo entero. Máx. 256 golpes.
+pub fn detect_hits(l: &[f32], r: &[f32], rate: u32) -> Vec<(f64, f64)> {
+    let n = l.len().min(r.len());
+    let dur = n as f64 / rate as f64;
+    let whole = vec![(0.0, dur)];
+    let w = ((rate as f64 * 0.01) as usize).max(1);
+    if n < w * 4 {
+        return whole;
+    }
+    let env: Vec<f32> = (0..n / w)
+        .map(|i| {
+            let s = &l[i * w..(i + 1) * w];
+            let t = &r[i * w..(i + 1) * w];
+            ((s.iter().zip(t).map(|(a, b)| ((a + b) * 0.5).powi(2)).sum::<f32>()) / w as f32).sqrt()
+        })
+        .collect();
+    let peak = env.iter().cloned().fold(0.0f32, f32::max);
+    if peak < 1e-4 {
+        return whole;
+    }
+    let mut sorted = env.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[sorted.len() / 10];
+    // Umbral: sobre el ruido de fondo y al menos -30 dB bajo el pico, sin pasar de la mitad del pico.
+    let thr = (floor * 3.0).max(peak * 0.03).min(peak * 0.5);
+    let wsec = w as f64 / rate as f64;
+    let mut regions: Vec<(usize, usize)> = vec![];
+    let mut i = 0;
+    while i < env.len() {
+        if env[i] >= thr {
+            let s = i;
+            while i < env.len() && env[i] >= thr {
+                i += 1;
+            }
+            regions.push((s, i));
+        } else {
+            i += 1;
+        }
+    }
+    // Se unen regiones separadas por menos de 150 ms y se descartan las menores de 50 ms.
+    let gap = (0.15 / wsec) as usize;
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (s, e) in regions {
+        match merged.last_mut() {
+            Some(last) if s.saturating_sub(last.1) < gap => last.1 = e,
+            _ => merged.push((s, e)),
+        }
+    }
+    merged.retain(|(s, e)| (e - s) as f64 * wsec >= 0.05);
+    if merged.len() <= 1 {
+        return whole;
+    }
+    merged.truncate(256);
+    let mut out: Vec<(f64, f64)> = vec![];
+    for (k, (s, e)) in merged.iter().enumerate() {
+        let start = (*s as f64 * wsec - 0.015).max(0.0);
+        let mut end = (*e as f64 * wsec + 0.12).min(dur);
+        if let Some((ns, _)) = merged.get(k + 1) {
+            end = end.min(*ns as f64 * wsec - 0.005).max(start + 0.02);
+        }
+        let start = out.last().map(|(_, pe)| start.max(*pe)).unwrap_or(start);
+        if end > start {
+            out.push((start, end));
+        }
+    }
+    if out.len() <= 1 {
+        whole
+    } else {
+        out
+    }
+}
+
+/// Un archivo cargado para trabajar: audio (estéreo), golpes detectados y resumen para dibujar.
+pub struct Loaded {
+    pub asset: usize,
+    pub rate: u32,
+    pub l: Arc<Vec<f32>>,
+    pub r: Arc<Vec<f32>>,
+    pub hits: Vec<(f64, f64)>,
+    pub truncated: bool,
+    /// (mínimo, máximo) por columna para dibujar la onda completa.
+    pub peaks: Vec<(f32, f32)>,
+}
+
+pub const PEAK_COLS: usize = 1200;
+
+fn load(asset: usize, path: &Path) -> Result<Loaded, String> {
+    let (d, truncated) = audio_io::read_prefix(path, LOAD_MAX_SECS)?;
+    let rate = d.sample_rate;
+    let l = d.l;
+    let r = d.r.unwrap_or_else(|| l.clone());
+    let hits = detect_hits(&l, &r, rate);
+    let n = l.len();
+    let peaks = (0..PEAK_COLS)
+        .map(|c| {
+            let (a, b) = (c * n / PEAK_COLS, ((c + 1) * n / PEAK_COLS).max(c * n / PEAK_COLS + 1).min(n));
+            l[a..b].iter().zip(&r[a..b]).fold((0.0f32, 0.0f32), |(mn, mx), (x, y)| {
+                let m = (x + y) * 0.5;
+                (mn.min(m), mx.max(m))
+            })
+        })
+        .collect();
+    Ok(Loaded { asset, rate, l: Arc::new(l), r: Arc::new(r), hits, truncated, peaks })
+}
+
+/// Prepara un trozo para sonar: copia con fundidos cortos (sin clics al empezar ni terminar).
+pub fn prepare_slice(loaded: &Loaded, start: f64, end: f64) -> (Vec<f32>, Vec<f32>) {
+    let rate = loaded.rate as f64;
+    let n = loaded.l.len().min(loaded.r.len());
+    let a = ((start.max(0.0) * rate) as usize).min(n);
+    let b = ((end.max(start) * rate) as usize).min(n);
+    let mut l = loaded.l[a..b].to_vec();
+    let mut r = loaded.r[a..b].to_vec();
+    let fade = ((rate * 0.008) as usize).min(l.len() / 2);
+    for i in 0..fade {
+        let g = i as f32 / fade as f32;
+        l[i] *= g;
+        r[i] *= g;
+        let j = l.len() - 1 - i;
+        l[j] *= g;
+        r[j] *= g;
+    }
+    (l, r)
+}
+
+#[derive(Default)]
+struct Inner {
+    root: Option<PathBuf>,
+    assets: Vec<Asset>,
+    scan_rx: Option<Receiver<Result<Vec<Asset>, String>>>,
+    scan_error: Option<String>,
+    load_rx: Option<(usize, Receiver<Result<Loaded, String>>)>,
+    load_error: Option<String>,
+    loaded: Option<Arc<Loaded>>,
+    selected: Option<usize>,
+    query: String,
+    category: Option<String>,
+    /// Orden de sonar pendiente (la toma la aplicación y la manda al motor de audio).
+    play_req: Option<(Vec<f32>, Vec<f32>, u32)>,
+    stop_req: bool,
+    /// Posición de la preescucha en el archivo (segundos) para dibujar el cursor.
+    preview: Option<(f64, f64)>,
+}
+
+/// Estado compartido de Kratos (se clona barato: es un `Arc`).
+#[derive(Clone, Default)]
+pub struct Kratos(Arc<Mutex<Inner>>);
+
+impl std::fmt::Debug for Kratos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kratos")
+    }
+}
+
+/// Dónde está la carpeta de ajustes de Kratos.
+fn config_path() -> PathBuf {
+    crate::workspaces::config_dir().join("kratos.json")
+}
+
+/// Busca `reference/SFX Pack` subiendo desde el ejecutable (útil en desarrollo).
+fn find_default_root() -> Option<PathBuf> {
+    let mut dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for _ in 0..9 {
+        let cand = dir.join("reference").join("SFX Pack");
+        if cand.is_dir() {
+            return Some(cand);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+impl Kratos {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Carga la carpeta guardada (o busca la del pack) y empieza a indexar.
+    pub fn init(&self) {
+        let saved: Option<PathBuf> = std::fs::read_to_string(config_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v.get("root").and_then(|r| r.as_str().map(PathBuf::from)));
+        if let Some(root) = saved.filter(|p| p.is_dir()).or_else(find_default_root) {
+            let _ = self.set_root(&root, false);
+        }
+    }
+
+    pub fn set_root(&self, root: &Path, save: bool) -> Result<(), String> {
+        let root = validate_dir(root)?;
+        if save {
+            let _ = std::fs::create_dir_all(crate::workspaces::config_dir());
+            let _ = std::fs::write(config_path(), serde_json::json!({"root": root.to_string_lossy()}).to_string());
+        }
+        let mut g = self.lock();
+        g.root = Some(root);
+        g.selected = None;
+        g.loaded = None;
+        drop(g);
+        self.rescan();
+        Ok(())
+    }
+
+    pub fn rescan(&self) {
+        let mut g = self.lock();
+        let Some(root) = g.root.clone() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan(&root));
+        });
+        g.scan_rx = Some(rx);
+        g.scan_error = None;
+    }
+
+    /// Trae los resultados de los hilos (se llama cada cuadro).
+    pub fn poll(&self) {
+        let mut g = self.lock();
+        if let Some(rx) = &g.scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(a)) => {
+                    g.assets = a;
+                    g.scan_rx = None;
+                }
+                Ok(Err(e)) => {
+                    g.scan_error = Some(e);
+                    g.scan_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => g.scan_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((id, rx)) = &g.load_rx {
+            let id = *id;
+            match rx.try_recv() {
+                Ok(Ok(l)) => {
+                    if g.selected == Some(id) {
+                        g.loaded = Some(Arc::new(l));
+                    }
+                    g.load_rx = None;
+                }
+                Ok(Err(e)) => {
+                    g.load_error = Some(e);
+                    g.load_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => g.load_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        let g = self.lock();
+        g.scan_rx.is_some() || g.load_rx.is_some()
+    }
+
+    /// Selecciona un archivo y lo carga en un hilo.
+    pub fn select(&self, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        g.selected = Some(idx);
+        g.loaded = None;
+        g.load_error = None;
+        g.stop_req = true;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path));
+        });
+        g.load_rx = Some((idx, rx));
+    }
+
+    /// Pide sonar un trozo del archivo cargado.
+    pub fn preview(&self, start: f64, end: f64) -> Result<(), String> {
+        let mut g = self.lock();
+        let loaded = g.loaded.clone().ok_or("El archivo todavía se está cargando")?;
+        let (l, r) = prepare_slice(&loaded, start, end);
+        if l.is_empty() {
+            return Err("El trozo está vacío".into());
+        }
+        g.play_req = Some((l, r, loaded.rate));
+        g.preview = Some((start, end));
+        Ok(())
+    }
+    pub fn stop(&self) {
+        let mut g = self.lock();
+        g.stop_req = true;
+        g.preview = None;
+    }
+    pub fn take_play_req(&self) -> Option<(Vec<f32>, Vec<f32>, u32)> {
+        self.lock().play_req.take()
+    }
+    pub fn take_stop_req(&self) -> bool {
+        std::mem::take(&mut self.lock().stop_req)
+    }
+    pub fn set_preview_done(&self) {
+        self.lock().preview = None;
+    }
+    pub fn loaded(&self) -> Option<Arc<Loaded>> {
+        self.lock().loaded.clone()
+    }
+    pub fn selected_asset(&self) -> Option<Asset> {
+        let g = self.lock();
+        g.selected.and_then(|i| g.assets.get(i).cloned())
+    }
+
+    /// Lectura para dibujar: todo bajo un solo candado, sin copiar la lista.
+    pub fn view<R>(&self, f: impl FnOnce(&View) -> R) -> R {
+        let g = self.lock();
+        f(&View { inner: &g })
+    }
+    pub fn set_query(&self, q: String) {
+        self.lock().query = q;
+    }
+    pub fn set_category(&self, c: Option<String>) {
+        self.lock().category = c;
+    }
+}
+
+pub struct View<'a> {
+    inner: &'a Inner,
+}
+
+impl View<'_> {
+    pub fn root(&self) -> Option<&Path> {
+        self.inner.root.as_deref()
+    }
+    pub fn assets(&self) -> &[Asset] {
+        &self.inner.assets
+    }
+    pub fn scanning(&self) -> bool {
+        self.inner.scan_rx.is_some()
+    }
+    pub fn loading(&self) -> bool {
+        self.inner.load_rx.is_some()
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.inner.scan_error.as_deref().or(self.inner.load_error.as_deref())
+    }
+    pub fn selected(&self) -> Option<usize> {
+        self.inner.selected
+    }
+    pub fn query(&self) -> &str {
+        &self.inner.query
+    }
+    pub fn category(&self) -> Option<&str> {
+        self.inner.category.as_deref()
+    }
+    pub fn preview(&self) -> Option<(f64, f64)> {
+        self.inner.preview
+    }
+    /// Categorías con su conteo, en orden alfabético.
+    pub fn categories(&self) -> Vec<(String, usize)> {
+        let mut v: Vec<(String, usize)> = vec![];
+        for a in &self.inner.assets {
+            match v.iter_mut().find(|(c, _)| *c == a.category) {
+                Some((_, n)) => *n += 1,
+                None => v.push((a.category.clone(), 1)),
+            }
+        }
+        v
+    }
+    /// Índices de los archivos que cumplen categoría y búsqueda.
+    pub fn filtered(&self) -> Vec<usize> {
+        let q = self.inner.query.to_lowercase();
+        self.inner.assets.iter().enumerate().filter(|(_, a)| self.inner.category.as_deref().map(|c| c == a.category).unwrap_or(true) && (q.is_empty() || a.name.to_lowercase().contains(&q) || a.category.to_lowercase().contains(&q))).map(|(i, _)| i).collect()
+    }
+}
