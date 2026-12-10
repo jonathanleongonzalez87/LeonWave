@@ -1,4 +1,5 @@
-//! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor y limitador.
+//! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser y
+//! limitador.
 //!
 //! La cadena se procesa sobre la mezcla ya hecha (después de las pistas y antes del fader master),
 //! con la misma función en la reproducción y en la exportación: ambos dan el mismo resultado.
@@ -10,6 +11,9 @@
 //! - Puerta / expansor: detector de pico sostenido (máximo de las últimas `hold` muestras, así un
 //!   seno no la hace castañetear en los cruces por cero). La puerta abre sobre el umbral y cierra
 //!   bajo umbral − histéresis; el expansor baja (umbral − nivel)·(ratio − 1) dB. Ambos con tope `range`.
+//! - De-esser: detecta la sibilancia con un pasa altos en `freq` y la comprime. En banda dividida
+//!   es un estante agudo dinámico (mitad de la reducción en `freq`, toda por encima; con 0 dB es
+//!   exactamente transparente); en banda ancha baja toda la señal.
 //! - Limitador: va siempre al final del bus master (después del fader y de la ganancia de salida),
 //!   así el techo es de verdad el pico máximo de lo que sale. Mira hacia adelante (lookahead):
 //!   la ganancia baja en rampa antes de que llegue el pico y el techo se cumple muestra a muestra.
@@ -217,6 +221,53 @@ impl GateParams {
     }
 }
 
+/// Banda dividida (solo baja los agudos) o banda ancha (baja toda la señal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeessMode {
+    Split,
+    Wide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeesserParams {
+    pub mode: DeessMode,
+    /// Desde dónde se considera sibilancia (Hz): corte del detector y de la división de bandas.
+    pub freq: f32,
+    /// Nivel de la sibilancia (pico tras el pasa altos, dBFS) desde el que reduce.
+    pub threshold_db: f32,
+    pub ratio: f32,
+    /// Reducción máxima (dB).
+    pub range_db: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+}
+
+pub const DEESS_FREQ_RANGE: (f32, f32) = (2_000.0, 12_000.0);
+pub const DEESS_THRESHOLD_RANGE: (f32, f32) = (-60.0, 0.0);
+pub const DEESS_RATIO_RANGE: (f32, f32) = (1.0, 20.0);
+pub const DEESS_RANGE_RANGE: (f32, f32) = (0.0, 24.0);
+pub const DEESS_ATTACK_RANGE: (f32, f32) = (0.1, 20.0);
+pub const DEESS_RELEASE_RANGE: (f32, f32) = (10.0, 500.0);
+
+impl Default for DeesserParams {
+    fn default() -> Self {
+        DeesserParams { mode: DeessMode::Split, freq: 6_000.0, threshold_db: -30.0, ratio: 4.0, range_db: 10.0, attack_ms: 1.0, release_ms: 60.0 }
+    }
+}
+
+impl DeesserParams {
+    /// Reducción objetivo (dB, ≥ 0) para un nivel de sibilancia `x` dB: compresión dura con tope.
+    pub fn reduction_db(&self, x: f64) -> f64 {
+        let over = x - self.threshold_db as f64;
+        if over <= 0.0 {
+            0.0
+        } else {
+            (over * (1.0 - 1.0 / (self.ratio as f64).max(1.0))).min(self.range_db as f64)
+        }
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -225,6 +276,8 @@ pub enum FxParams {
     Gate(GateParams),
     Eq(EqParams),
     Comp(CompParams),
+    /// De-esser: comprime la sibilancia.
+    Deesser(DeesserParams),
     /// Limitador con lookahead: se procesa siempre al final del bus master.
     Limiter(LimiterParams),
     /// Reducción de ruido: todavía sin procesamiento (siguiente paso del Issue #4).
@@ -247,6 +300,8 @@ impl FxParams {
             FxParams::Gate(GateParams::default())
         } else if n.contains("eq") {
             FxParams::Eq(EqParams::default())
+        } else if n.contains("de-ess") || n.contains("deess") || n.contains("sibil") {
+            FxParams::Deesser(DeesserParams::default())
         } else if n.contains("compres") {
             FxParams::Comp(CompParams::default())
         } else if n.contains("limit") {
@@ -288,6 +343,15 @@ impl FxParams {
                 g.release_ms = clampf(g.release_ms, GATE_RELEASE_RANGE, d.release_ms);
                 g.hold_ms = clampf(g.hold_ms, GATE_HOLD_RANGE, d.hold_ms);
             }
+            FxParams::Deesser(d) => {
+                let z = DeesserParams::default();
+                d.freq = clampf(d.freq, DEESS_FREQ_RANGE, z.freq);
+                d.threshold_db = clampf(d.threshold_db, DEESS_THRESHOLD_RANGE, z.threshold_db);
+                d.ratio = clampf(d.ratio, DEESS_RATIO_RANGE, z.ratio);
+                d.range_db = clampf(d.range_db, DEESS_RANGE_RANGE, z.range_db);
+                d.attack_ms = clampf(d.attack_ms, DEESS_ATTACK_RANGE, z.attack_ms);
+                d.release_ms = clampf(d.release_ms, DEESS_RELEASE_RANGE, z.release_ms);
+            }
             FxParams::Limiter(lp) => {
                 lp.ceiling_db = clampf(lp.ceiling_db, LIM_CEILING_RANGE, -1.0);
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
@@ -324,6 +388,13 @@ impl FxParams {
                 GateMode::Gate => format!("Puerta · Umbral {:.0} dB · Rango {:.0} dB", g.threshold_db, g.range_db),
                 GateMode::Expander => format!("Expansor 1:{:.1} · Umbral {:.0} dB", g.ratio, g.threshold_db),
             },
+            FxParams::Deesser(d) => format!(
+                "{} · {:.1} kHz · {:.0} dB · máx. {:.0}",
+                if d.mode == DeessMode::Split { "Dividida" } else { "Ancha" },
+                d.freq / 1000.0,
+                d.threshold_db,
+                d.range_db
+            ),
             FxParams::Limiter(lp) => format!("Techo {:.1} dBFS · {:.1}/{:.0} ms", lp.ceiling_db, lp.lookahead_ms, lp.release_ms),
             FxParams::Denoise => "Pendiente: aún no procesa el audio".into(),
         }
@@ -394,14 +465,26 @@ impl Biquad {
 
     /// Filtra en sitio (forma directa II transpuesta; estado en f64).
     fn run(&self, x: &mut [f32]) {
-        let (mut z1, mut z2) = (0.0f64, 0.0f64);
+        let mut st = BqState::default();
         for s in x.iter_mut() {
-            let i = *s as f64;
-            let o = self.b0 * i + z1;
-            z1 = self.b1 * i - self.a1 * o + z2;
-            z2 = self.b2 * i - self.a2 * o;
-            *s = o as f32;
+            *s = st.tick(self, *s as f64) as f32;
         }
+    }
+}
+
+/// Estado de un biquad para filtrar muestra a muestra.
+#[derive(Clone, Copy, Debug, Default)]
+struct BqState {
+    z1: f64,
+    z2: f64,
+}
+
+impl BqState {
+    fn tick(&mut self, q: &Biquad, i: f64) -> f64 {
+        let o = q.b0 * i + self.z1;
+        self.z1 = q.b1 * i - q.a1 * o + self.z2;
+        self.z2 = q.b2 * i - q.a2 * o;
+        o
     }
 }
 
@@ -481,6 +564,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Eq(eq) => !eq.is_neutral(),
                 FxParams::Comp(_) | FxParams::Limiter(_) => true,
                 FxParams::Gate(g) => g.range_db > 0.0,
+                FxParams::Deesser(d) => d.range_db > 0.0,
                 FxParams::Denoise => false,
             }
     })
@@ -576,6 +660,53 @@ pub fn gate_process(g: &GateParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (V
     log.finish()
 }
 
+/// De-esser enlazado en estéreo. Devuelve la reducción por bloque y la máxima.
+///
+/// Detector: pico de muestra de la señal tras un pasa altos de 2.º orden en `freq`. La reducción
+/// sigue una curva de compresión dura con tope `range`, suavizada en dB con ataque y liberación.
+/// En banda dividida la reducción se aplica con un estante agudo en `freq` cuya ganancia es
+/// −reducción: por encima de `freq` baja casi toda la reducción, por debajo casi nada, y nunca baja
+/// más que el tope (un estante no tiene sobreoscilación con Q de Butterworth).
+pub fn deesser_process(d: &DeesserParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (Vec<f32>, f32) {
+    let n = l.len().min(r.len());
+    let hp = Biquad::design(&EqBand { kind: BandKind::HighPass, on: true, freq: d.freq, gain_db: 0.0, q: Q_BUTTERWORTH }, sr);
+    let (mut hl, mut hr) = (BqState::default(), BqState::default());
+    let (mut sl, mut sr_st) = (BqState::default(), BqState::default());
+    let (ca, cr) = (time_coef(d.attack_ms, sr), time_coef(d.release_ms, sr));
+    let mut shelf = EqBand { kind: BandKind::HighShelf, on: true, freq: d.freq, gain_db: 0.0, q: Q_BUTTERWORTH };
+    let mut env = 0.0f64;
+    let mut log = GrLog::new(n);
+    for i in 0..n {
+        let (xl, xr) = (l[i] as f64, r[i] as f64);
+        let side = hl.tick(&hp, xl).abs().max(hr.tick(&hp, xr).abs());
+        let target = d.reduction_db(20.0 * side.max(1e-12).log10());
+        let k = if target > env { ca } else { cr };
+        env = k * env + (1.0 - k) * target;
+        if env > 1e-9 {
+            match d.mode {
+                DeessMode::Wide => {
+                    let g = super::dsp::db_to_lin(-env);
+                    l[i] = (xl * g) as f32;
+                    r[i] = (xr * g) as f32;
+                }
+                DeessMode::Split => {
+                    // Coeficientes al día con la reducción (los filtros cambian suave: `env` ya está suavizado).
+                    shelf.gain_db = -env as f32;
+                    let q = Biquad::design(&shelf, sr);
+                    l[i] = sl.tick(&q, xl) as f32;
+                    r[i] = sr_st.tick(&q, xr) as f32;
+                }
+            }
+        } else {
+            // Sin reducción el estante es la identidad: su estado vuelve a cero y la señal sale igual.
+            sl = BqState::default();
+            sr_st = BqState::default();
+        }
+        log.push(env as f32);
+    }
+    log.finish()
+}
+
 /// Muestras de lookahead del limitador a `sr`.
 pub fn limiter_lookahead(p: &LimiterParams, sr: f64) -> usize {
     ((p.lookahead_ms as f64 / 1000.0) * sr).round().max(1.0) as usize
@@ -655,6 +786,10 @@ pub fn process_chain(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) ->
             FxParams::Eq(eq) => eq_process(eq, sr, l, r),
             FxParams::Comp(c) => {
                 let (gr_db, max_db) = comp_process(c, sr, l, r);
+                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
+            }
+            FxParams::Deesser(d) => {
+                let (gr_db, max_db) = deesser_process(d, sr, l, r);
                 rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
             }
             FxParams::Limiter(_) | FxParams::Denoise => {}
