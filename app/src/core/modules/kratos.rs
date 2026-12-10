@@ -59,6 +59,26 @@ impl Addon for KratosModule {
             let n = cx.project.files.len() + 1;
             insert_clip(cx, &format!("Olympus {n}"), rate, l, r)
         }).category("Kratos"))?;
+        // Tartarus: la voz puede ser el archivo activo de la sesión (o su selección); el resultado entra como clip.
+        r.operator(op("tartarus_use_active", "Tartarus: usar el archivo activo como voz", |cx, _| {
+            let f = cx.project.files.iter().find(|f| f.id == cx.ctx.active_file).ok_or("No hay archivo activo en la sesión")?;
+            let n = f.l.len().min(f.r.len());
+            let rate = f.sample_rate.max(1) as f64;
+            let (s, e) = cx.ctx.selection;
+            let (a, b) = if e > s + 0.01 { (((s * rate) as usize).min(n), ((e * rate) as usize).min(n)) } else { (0, n) };
+            let b = b.min(a + (crate::core::kratos::TAR_MAX_SECS * rate) as usize);
+            if b <= a + 64 {
+                return Err("La selección está vacía".into());
+            }
+            let name = f.name.clone();
+            cx.ctx.kratos.set_tar_source_from(name.clone(), f.sample_rate, f.l[a..b].to_vec(), f.r[a..b].to_vec());
+            Ok(format!("Voz de Tartarus: {name} ({:.1} s)", (b - a) as f64 / rate))
+        }).ui_only().category("Kratos"))?;
+        r.operator(op("add_tartarus", "Añadir resultado de Tartarus a la sesión", |cx, _| {
+            let (rate, l, r) = cx.ctx.kratos.take_tar_out().ok_or("Todavía no hay resultado: pulsa UNLEASH")?;
+            let n = cx.project.files.len() + 1;
+            insert_clip(cx, &format!("Tartarus {n}"), rate, l, r)
+        }).category("Kratos"))?;
         // La mezcla de las capas de Ares entra como un clip nuevo.
         r.operator(op("add_arsenal", "Añadir arsenal de Ares a la sesión", |cx, _| {
             let (rate, l, r) = cx.ctx.kratos.render_arsenal().ok_or("Asigna al menos un sonido a una capa de Ares")?;

@@ -1241,7 +1241,7 @@ fn ares_mute_solo_y_asignacion_de_capas() {
     let v = k.layers();
     assert_eq!((v[1].offset_ms, v[1].gain), (500.0, 1.0), "desfase y ganancia se acotan");
     k.set_module(7);
-    assert_eq!(k.module(), 3, "el módulo se acota al último (Proteus)");
+    assert_eq!(k.module(), 4, "el módulo se acota al último (Tartarus)");
 }
 
 #[test]
@@ -1438,4 +1438,95 @@ fn proteus_pesos_potencia_constante_y_velocidad_del_cursor() {
     };
     let (slow, fast) = (t(0), t(2));
     assert!(fast > 0.9 && slow < 0.25 && fast > slow, "slow {slow} fast {fast}");
+}
+
+#[test]
+fn tartarus_pitch_ring_granular_y_trigger() {
+    use crate::core::tartarus::{granular, onsets, pitch_shift, process, ring_mod, Sig, TarParams};
+    let rate = 48_000u32;
+    let sine = |hz: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 / rate as f32 * hz * std::f32::consts::TAU).sin() * 0.7).collect() };
+    let hz_of = |x: &[f32]| -> f32 {
+        let seg = &x[rate as usize / 4..rate as usize / 4 + 24_000];
+        seg.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 / 0.5
+    };
+    let x = sine(400.0, rate as usize);
+    // Una octava abajo → ~200 Hz y misma duración; una octava arriba → ~800 Hz.
+    let down = pitch_shift(&x, rate, -12.0, 40.0);
+    let up = pitch_shift(&x, rate, 12.0, 40.0);
+    assert_eq!(down.len(), x.len());
+    assert!((hz_of(&down) - 200.0).abs() < 25.0, "bajó a {}", hz_of(&down));
+    assert!((hz_of(&up) - 800.0).abs() < 60.0, "subió a {}", hz_of(&up));
+    // Sin cambio de tono la señal pasa casi igual en nivel.
+    let same = pitch_shift(&x, rate, 0.0, 40.0);
+    let rms = |v: &[f32]| (v[rate as usize / 4..].iter().map(|a| a * a).sum::<f32>() / (v.len() - rate as usize / 4) as f32).sqrt();
+    assert!((rms(&same) / rms(&x) - 1.0).abs() < 0.1);
+    // Anillo: con mezcla 1 y portadora de 100 Hz una senoidal de 400 Hz aparece en 300 y 500 Hz (no queda en 400).
+    let rm = ring_mod(&x, rate, 100.0, 1.0);
+    let corr = |a: &[f32], hz: f32| -> f32 {
+        let (mut s, mut c) = (0.0f32, 0.0f32);
+        for (i, v) in a.iter().enumerate() {
+            let t = i as f32 / rate as f32 * hz * std::f32::consts::TAU;
+            s += v * t.sin();
+            c += v * t.cos();
+        }
+        (s * s + c * c).sqrt() / a.len() as f32
+    };
+    assert!(corr(&rm, 300.0) > 0.15 && corr(&rm, 500.0) > 0.15 && corr(&rm, 400.0) < 0.05);
+    // Granular: misma duración, determinista, y con caos distinto cambia la señal.
+    let g1 = granular(&x, rate, 40.0, 0.8, 7);
+    assert_eq!(g1, granular(&x, rate, 40.0, 0.8, 7));
+    assert_eq!(g1.len(), x.len());
+    assert!(g1 != granular(&x, rate, 40.0, 0.0, 7));
+    // Ataques: dos ráfagas separadas dan dos disparos; una dentro de 0,3 s del anterior no cuenta.
+    let mut v = vec![0.0f32; rate as usize * 2];
+    for s in [0.2f32, 0.4, 1.0] {
+        for i in 0..2400 {
+            v[(s * rate as f32) as usize + i] = 0.5;
+        }
+    }
+    let o = onsets(&v, &v, rate, -24.0, 0.3);
+    assert_eq!(o.len(), 2, "{o:?}");
+    assert!((o[0] - 0.2).abs() < 0.02 && (o[1] - 1.0).abs() < 0.02);
+    // Cadena completa: con trigger se añade la muestra en cada ataque y nunca pasa de 0,97.
+    let voice = Sig { rate, l: v.clone(), r: v };
+    let roar = Sig { rate, l: vec![0.9; rate as usize / 2], r: vec![0.9; rate as usize / 2] };
+    let p = TarParams { pitch_on: false, trig_on: true, trig_level: 1.0, dry_wet: 0.0, ..Default::default() };
+    let out = process(&voice, &p, Some(&roar));
+    assert!(out.l.iter().all(|x| x.abs() <= 0.97) && out.l[(0.25 * rate as f32) as usize] > 0.5 && out.l[(1.2 * rate as f32) as usize] > 0.5, "la capa suena en cada ataque (tras bajar el conjunto a 0,97)");
+    let sin_trig = process(&voice, &TarParams { trig_on: false, ..p }, Some(&roar));
+    assert!(sin_trig.l[(0.5 * rate as f32) as usize].abs() < 0.01, "sin trigger no hay capa");
+}
+
+#[test]
+fn tartarus_toma_la_voz_de_la_sesion_procesa_y_envia_el_resultado() {
+    use crate::core::kratos::Kratos;
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    assert!(c.kratos.tar_render(false).is_err(), "sin voz no se procesa");
+    assert!(call(&reg, &mut p, &mut c, "core.kratos.add_tartarus", json!({})).is_err(), "sin resultado no se añade");
+    // La voz es el archivo activo completo (sin selección).
+    c.active_file = p.files[0].id;
+    c.selection = (0.0, 0.0);
+    call(&reg, &mut p, &mut c, "core.kratos.tartarus_use_active", json!({})).unwrap();
+    let (src, ..) = c.kratos.tar_info();
+    let (_, secs) = src.expect("voz asignada");
+    assert!((secs - 0.1).abs() < 0.01, "{secs}");
+    c.kratos.set_tar(|t| t.pitch_st = -12.0);
+    c.kratos.tar_render(false).unwrap();
+    for _ in 0..200 {
+        c.kratos.poll();
+        if c.kratos.tar_out_info().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (osecs, peaks) = c.kratos.tar_out_info().expect("resultado listo");
+    assert!((osecs - 0.1).abs() < 0.01 && peaks.len() == 600);
+    // El resultado entra como clip nuevo (un paso de deshacer), con archivo propio.
+    let (nf, nc) = (p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
+    call(&reg, &mut p, &mut c, "core.kratos.add_tartarus", json!({})).unwrap();
+    assert_eq!((p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>()), (nf + 1, nc + 1));
+    let _ = Kratos::default();
 }

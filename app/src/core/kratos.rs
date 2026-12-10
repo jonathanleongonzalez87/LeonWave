@@ -283,10 +283,14 @@ impl LayerAudio {
 }
 
 fn layer_from(loaded: &Loaded, fades: bool) -> LayerAudio {
+    layer_from_max(loaded, fades, LAYER_MAX_SECS)
+}
+
+fn layer_from_max(loaded: &Loaded, fades: bool, max_secs: f64) -> LayerAudio {
     let mut l = (*loaded.l).clone();
     let mut r = (*loaded.r).clone();
     trim_silence(&mut l, &mut r, loaded.rate);
-    let max = (LAYER_MAX_SECS * loaded.rate as f64) as usize;
+    let max = (max_secs * loaded.rate as f64) as usize;
     l.truncate(max);
     r.truncate(max);
     let n = l.len();
@@ -481,8 +485,36 @@ impl Default for Morph {
     }
 }
 
+// ---- Tartarus: voz a criatura ----
+
+pub const TAR_NODES: [&str; 4] = ["Abyss Pitch", "Cerberus Ring", "Chaos Granular", "Titan Trigger"];
+/// Máximo de voz que se procesa (segundos).
+pub const TAR_MAX_SECS: f64 = 30.0;
+const TAR_TRIGGER_DEFAULT: &str = "Large Monster Roar";
+
+#[derive(Default)]
+struct TarState {
+    params: super::tartarus::TarParams,
+    active: usize,
+    src: Option<(String, Arc<super::tartarus::Sig>)>,
+    src_rx: Option<Receiver<Result<LayerAudio, String>>>,
+    src_err: Option<String>,
+    trig: Option<(String, Arc<super::tartarus::Sig>)>,
+    trig_rx: Option<Receiver<Result<LayerAudio, String>>>,
+    out: Option<Arc<super::tartarus::Sig>>,
+    out_peaks: Vec<(f32, f32)>,
+    render_rx: Option<Receiver<super::tartarus::Sig>>,
+    play_after: bool,
+    defaults_done: bool,
+}
+
+fn to_sig(a: LayerAudio) -> super::tartarus::Sig {
+    super::tartarus::Sig { rate: a.rate, l: a.l, r: a.r }
+}
+
 #[derive(Default)]
 struct Inner {
+    tar: TarState,
     mor: Morph,
     mor_layers: [Layer; 4],
     mor_src: [Option<super::voice::VoiceSrc>; 4],
@@ -652,6 +684,64 @@ impl Kratos {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        {
+            let t = &mut g.tar;
+            if let Some(rx) = &t.src_rx {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        t.src_rx = None;
+                        match r {
+                            Ok(a) => {
+                                let name = t.src.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
+                                t.src = Some((name, Arc::new(to_sig(a))));
+                            }
+                            Err(e) => {
+                                t.src = None;
+                                t.src_err = Some(e);
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => t.src_rx = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(rx) = &t.trig_rx {
+                match rx.try_recv() {
+                    Ok(r) => {
+                        t.trig_rx = None;
+                        let name = t.trig.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
+                        t.trig = r.ok().map(|a| (name, Arc::new(to_sig(a))));
+                    }
+                    Err(TryRecvError::Disconnected) => t.trig_rx = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
+        let mut render_done: Option<super::tartarus::Sig> = None;
+        if let Some(rx) = &g.tar.render_rx {
+            match rx.try_recv() {
+                Ok(o) => render_done = Some(o),
+                Err(TryRecvError::Disconnected) => g.tar.render_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(o) = render_done {
+            g.tar.render_rx = None;
+            let n = o.l.len().max(1);
+            g.tar.out_peaks = (0..600).map(|c| {
+                let (a, b) = (c * n / 600, ((c + 1) * n / 600).max(c * n / 600 + 1).min(n));
+                o.l[a..b].iter().zip(&o.r[a..b]).fold((0.0f32, 0.0f32), |(mn, mx), (x, y)| {
+                    let m = (x + y) * 0.5;
+                    (mn.min(m), mx.max(m))
+                })
+            }).collect();
+            if g.tar.play_after {
+                g.tar.play_after = false;
+                g.play_req = Some((o.l.clone(), o.r.clone(), o.rate, false));
+                g.preview = None;
+            }
+            g.tar.out = Some(Arc::new(o));
+        }
         let mut arrived = false;
         for l in g.layers.iter_mut() {
             if let Some(rx) = &l.rx {
@@ -736,7 +826,7 @@ impl Kratos {
 
     pub fn busy(&self) -> bool {
         let g = self.lock();
-        g.scan_rx.is_some() || g.load_rx.is_some() || g.layers.iter().any(|l| l.rx.is_some())
+        g.scan_rx.is_some() || g.load_rx.is_some() || g.tar.src_rx.is_some() || g.tar.trig_rx.is_some() || g.tar.render_rx.is_some() || g.layers.iter().any(|l| l.rx.is_some())
     }
 
     /// Selecciona un archivo y lo carga en un hilo.
@@ -777,12 +867,15 @@ impl Kratos {
         self.lock().module
     }
     pub fn set_module(&self, m: u8) {
-        self.lock().module = m.min(3);
+        self.lock().module = m.min(4);
         if m == 2 {
             self.engine_defaults();
         }
         if m == 3 {
             self.morph_defaults();
+        }
+        if m == 4 {
+            self.tar_defaults();
         }
     }
 
@@ -860,6 +953,99 @@ impl Kratos {
             });
         }
     }
+    // ---- Tartarus ----
+    pub fn tar_params(&self) -> super::tartarus::TarParams {
+        self.lock().tar.params
+    }
+    pub fn set_tar(&self, f: impl FnOnce(&mut super::tartarus::TarParams)) {
+        let mut g = self.lock();
+        f(&mut g.tar.params);
+        g.tar.params = g.tar.params.clamped();
+    }
+    pub fn tar_active(&self) -> usize {
+        self.lock().tar.active
+    }
+    pub fn set_tar_active(&self, i: usize) {
+        self.lock().tar.active = i.min(3);
+    }
+    /// (voz: nombre y segundos, cargando voz, muestra del trigger, cargando, renderizando, error)
+    pub fn tar_info(&self) -> (Option<(String, f64)>, bool, Option<String>, bool, bool, Option<String>) {
+        let g = self.lock();
+        let t = &g.tar;
+        (t.src.as_ref().map(|(n, s)| (n.clone(), s.secs())), t.src_rx.is_some(), t.trig.as_ref().map(|(n, _)| n.clone()), t.trig_rx.is_some(), t.render_rx.is_some(), t.src_err.clone())
+    }
+    pub fn tar_out_info(&self) -> Option<(f64, Vec<(f32, f32)>)> {
+        let g = self.lock();
+        g.tar.out.as_ref().map(|o| (o.secs(), g.tar.out_peaks.clone()))
+    }
+    pub fn take_tar_out(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
+        self.lock().tar.out.as_ref().map(|o| (o.rate, o.l.clone(), o.r.clone()))
+    }
+    /// La voz es un sonido de la biblioteca (se carga en un hilo; hasta `TAR_MAX_SECS`).
+    pub fn assign_tar_source(&self, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from_max(&l, false, TAR_MAX_SECS)));
+        });
+        g.tar.src = Some((a.name.clone(), Arc::new(super::tartarus::Sig { rate: 48_000, l: vec![], r: vec![] })));
+        g.tar.src_rx = Some(rx);
+        g.tar.src_err = None;
+    }
+    /// La voz es un trozo del archivo activo de la sesión (la copia no toca el original).
+    pub fn set_tar_source_from(&self, name: String, rate: u32, l: Vec<f32>, r: Vec<f32>) {
+        let mut g = self.lock();
+        g.tar.src = Some((name, Arc::new(super::tartarus::Sig { rate, l, r })));
+        g.tar.src_rx = None;
+        g.tar.src_err = None;
+    }
+    pub fn assign_tar_trigger(&self, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l, true)));
+        });
+        g.tar.trig = Some((a.name.clone(), Arc::new(super::tartarus::Sig { rate: 48_000, l: vec![], r: vec![] })));
+        g.tar.trig_rx = Some(rx);
+    }
+    pub fn clear_tar_trigger(&self) {
+        let mut g = self.lock();
+        g.tar.trig = None;
+        g.tar.trig_rx = None;
+    }
+    fn tar_defaults(&self) {
+        let idx = {
+            let mut g = self.lock();
+            if g.tar.defaults_done || g.assets.is_empty() {
+                return;
+            }
+            g.tar.defaults_done = true;
+            g.assets.iter().position(|a| a.name.eq_ignore_ascii_case(TAR_TRIGGER_DEFAULT))
+        };
+        if let Some(i) = idx {
+            self.assign_tar_trigger(i);
+        }
+    }
+    /// Procesa la voz en un hilo; con `play`, suena al terminar (UNLEASH). Error si no hay voz lista.
+    pub fn tar_render(&self, play: bool) -> Result<(), String> {
+        let mut g = self.lock();
+        if g.tar.render_rx.is_some() {
+            return Err("Ya se está procesando".into());
+        }
+        let src = g.tar.src.clone().filter(|(_, s)| !s.l.is_empty() && g.tar.src_rx.is_none()).ok_or("Elige una voz: un sonido de la lista o «Usar archivo activo»")?.1;
+        let trig = g.tar.trig.clone().filter(|(_, s)| !s.l.is_empty()).map(|(_, s)| s);
+        let p = g.tar.params;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::tartarus::process(&src, &p, trig.as_deref()));
+        });
+        g.tar.render_rx = Some(rx);
+        g.tar.play_after = play;
+        Ok(())
+    }
+
     // ---- Proteus ----
     pub fn morph(&self) -> Morph {
         self.lock().mor

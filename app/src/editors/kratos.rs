@@ -40,7 +40,7 @@ impl Editor for KratosEditor {
         p.text(pos2(head.min.x + 84.0, head.center().y + 1.0), Align2::LEFT_CENTER, "SUITE v1.0 · diseño sonoro", FontId::proportional(10.0), MUTED);
         let mut x = head.max.x - 12.0;
         let module = kr.module();
-        for (name, idx) in [("HEPHAESTUS", Some(2u8)), ("PROTEUS", Some(3u8)), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
+        for (name, idx) in [("HEPHAESTUS", Some(2u8)), ("PROTEUS", Some(3u8)), ("ARES", Some(1u8)), ("TARTARUS", Some(4u8)), ("OLYMPUS", Some(0u8))] {
             let on = idx == Some(module);
             let g = p.layout_no_wrap(name.to_string(), FontId::proportional(10.5), if on { FIRE } else { MUTED });
             x -= g.size().x;
@@ -69,7 +69,7 @@ impl Editor for KratosEditor {
         let (total, scanning, root, cats, cur_cat, mut query, err) = kr.view(|v| (v.assets().len(), v.scanning(), v.root().map(|r| r.to_string_lossy().to_string()), v.categories(), v.category().map(|s| s.to_string()), v.query().to_string(), v.error().map(|s| s.to_string())));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(side.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-side"));
         sui.set_clip_rect(side);
-        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else if module == 2 { "HEPHAESTUS ARMORY" } else if module == 3 { "PROTEUS ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
+        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else if module == 2 { "HEPHAESTUS ARMORY" } else if module == 3 { "PROTEUS ARMORY" } else if module == 4 { "TARTARUS ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
         sui.add_space(4.0);
         let r = sui.add(egui::TextEdit::singleline(&mut query).hint_text("Buscar…").desired_width(side.width() - 20.0));
         if r.changed() {
@@ -124,8 +124,8 @@ impl Editor for KratosEditor {
 
         let filtered = kr.view(|v| v.filtered());
         let sel = kr.view(|v| v.selected());
-        let layer_assets = if module == 3 { kr.mor_assets() } else if module == 2 { kr.eng_assets() } else { kr.layer_assets() };
-        let active_layer = if module == 3 { kr.morph().active } else if module == 2 { kr.engine().active } else { kr.layer_active() };
+        let layer_assets = if module == 4 { [None; 4] } else if module == 3 { kr.mor_assets() } else if module == 2 { kr.eng_assets() } else { kr.layer_assets() };
+        let active_layer = if module == 4 { 0 } else if module == 3 { kr.morph().active } else if module == 2 { kr.engine().active } else { kr.layer_active() };
         let mut lui = ui.new_child(UiBuilder::new().max_rect(list.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-list"));
         lui.set_clip_rect(list);
         if scanning {
@@ -156,7 +156,13 @@ impl Editor for KratosEditor {
                 let (rate_txt, col) = (format!("{:.1} kHz", a.rate as f32 / 1000.0), if a.low_quality() { theme::AMBER } else { MUTED });
                 pt.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, rate_txt, FontId::proportional(10.5), col);
                 if resp.clicked() {
-                    if module == 3 {
+                    if module == 4 {
+                        if kr.tar_active() == 3 {
+                            kr.assign_tar_trigger(idx);
+                        } else {
+                            kr.assign_tar_source(idx);
+                        }
+                    } else if module == 3 {
                         kr.assign_mor(active_layer, idx);
                     } else if module == 2 {
                         kr.assign_eng(active_layer, idx);
@@ -172,6 +178,10 @@ impl Editor for KratosEditor {
             }
         });
 
+        if module == 4 {
+            tartarus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
+            return;
+        }
         if module == 3 {
             proteus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
             return;
@@ -956,5 +966,239 @@ fn proteus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kr
         p.rect_filled(Rect::from_center_size(gs.center(), vec2(gs.width(), 3.0)), CornerRadius::same(2), LINE);
         p.rect_filled(Rect::from_min_size(pos2(gs.min.x, gs.center().y - 1.5), vec2(cv.gain * gs.width(), 3.0)), CornerRadius::same(2), FIRE);
         p.circle_filled(pos2(gs.min.x + cv.gain * gs.width(), gs.center().y), 3.5, Color32::WHITE);
+    }
+}
+
+/// Control deslizante horizontal simple; devuelve el valor nuevo si se movió.
+fn hslider(ui: &mut egui::Ui, p: &egui::Painter, id: egui::Id, r: Rect, v: f32, lo: f32, hi: f32, col: Color32) -> Option<f32> {
+    let resp = ui.interact(r.expand2(vec2(0.0, 4.0)), id, Sense::click_and_drag());
+    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let cy = r.center().y;
+    p.line_segment([pos2(r.min.x, cy), pos2(r.max.x, cy)], Stroke::new(3.0, LINE));
+    p.line_segment([pos2(r.min.x, cy), pos2(r.min.x + t * r.width(), cy)], Stroke::new(3.0, col));
+    p.circle_filled(pos2(r.min.x + t * r.width(), cy), 4.5, Color32::WHITE);
+    if resp.dragged() || resp.clicked() {
+        if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+            return Some(lo + ((pp.x - r.min.x) / r.width()).clamp(0.0, 1.0) * (hi - lo));
+        }
+    }
+    None
+}
+
+/// Tartarus: cadena de nodos (pitch, anillo, granular, trigger) sobre una voz; el resultado se envía a la sesión.
+fn tartarus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kratos, area: Rect) {
+    use crate::core::kratos::TAR_NODES;
+    let p = ui.painter_at(area);
+    let ink = Color32::from_rgb(0x0A, 0x0A, 0x0B);
+    let mono = FontId::monospace(9.0);
+    let par = kr.tar_params();
+    let active = kr.tar_active();
+    let (src, src_loading, trig, trig_loading, rendering, err) = kr.tar_info();
+    let out = kr.tar_out_info();
+    let src_ready = src.as_ref().map(|(_, s)| *s > 0.0).unwrap_or(false);
+
+    // Fila 1: nodos y disparo.
+    p.text(pos2(area.min.x, area.min.y + 11.0), Align2::LEFT_CENTER, "TARTARUS NODES:", mono.clone(), MUTED);
+    let mut x = area.min.x + 98.0;
+    for (i, name) in TAR_NODES.iter().enumerate() {
+        let g = p.layout_no_wrap(name.to_string(), FontId::proportional(10.5), if active == i { Color32::WHITE } else { TEXT });
+        let r = Rect::from_min_size(pos2(x, area.min.y), vec2(g.size().x + 16.0, 22.0));
+        let resp = ui.interact(r, ui.id().with(("tar-chip", i)), Sense::click());
+        p.rect_filled(r, CornerRadius::same(5), if active == i { theme::CARBON } else { ink });
+        p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, if active == i { FIRE } else if resp.hovered() { theme::orange_a(0.6) } else { LINE }), egui::StrokeKind::Inside);
+        p.galley(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, TEXT);
+        if resp.clicked() {
+            kr.set_tar_active(i);
+        }
+        x = r.max.x + 5.0;
+    }
+    let mut rx = area.max.x;
+    let mut fbtn = |ui: &mut egui::Ui, id: &str, label: String, primary: bool, enabled: bool, tip: &str| -> bool {
+        let g = p.layout_no_wrap(label, FontId::proportional(10.5), if primary { ink } else { TEXT });
+        let r = Rect::from_min_size(pos2(rx - g.size().x - 20.0, area.min.y), vec2(g.size().x + 20.0, 22.0));
+        let resp = ui.interact(r, ui.id().with(id), if enabled { Sense::click() } else { Sense::hover() });
+        p.rect_filled(r, CornerRadius::same(5), if primary { if !enabled { theme::with_a(FIRE, 0.35) } else if resp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE } } else { ink });
+        if !primary {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, if resp.hovered() { FIRE } else { LINE }), egui::StrokeKind::Inside);
+        }
+        p.galley(pos2(r.min.x + 10.0, r.center().y - g.size().y / 2.0), g, TEXT);
+        rx = r.min.x - 6.0;
+        resp.on_hover_text(tip).clicked()
+    };
+    if fbtn(ui, "tar-unleash", if rendering { "PROCESANDO…".into() } else { "UNLEASH TITAN ROAR".into() }, true, src_ready && !rendering, "Procesa la voz con la cadena y la reproduce") {
+        if let Err(e) = kr.tar_render(true) {
+            cx.toast(&e);
+        }
+    }
+    if out.is_some() && !rendering && fbtn(ui, "tar-send", "+ SESIÓN".into(), false, true, "Añade el resultado a la Multipista como un clip en el cabezal") {
+        cx.invoke("core.kratos.add_tartarus", json!({}));
+    }
+
+    // Fila 2: la voz de entrada.
+    let vy = area.min.y + 30.0;
+    let vtxt = match (&src, src_loading, &err) {
+        (_, _, Some(e)) => format!("VOZ: {e}"),
+        (Some((n, _)), true, _) => format!("VOZ: {n} · cargando…"),
+        (Some((n, s)), false, _) => format!("VOZ: {n} · {s:.1} s"),
+        (None, ..) => "VOZ: elige un sonido de la lista o usa el archivo activo".into(),
+    };
+    p.with_clip_rect(Rect::from_min_max(pos2(area.min.x, vy), pos2(area.max.x - 150.0, vy + 18.0))).text(pos2(area.min.x, vy + 9.0), Align2::LEFT_CENTER, vtxt, mono.clone(), if err.is_some() { theme::RED } else { TEXT });
+    let ub = Rect::from_min_size(pos2(area.max.x - 146.0, vy), vec2(146.0, 18.0));
+    let uresp = ui.interact(ub, ui.id().with("tar-use"), Sense::click());
+    p.text(ub.right_center(), Align2::RIGHT_CENTER, "Usar archivo activo / selección", FontId::proportional(10.0), if uresp.hovered() { Color32::WHITE } else { FIRE });
+    if uresp.on_hover_text("Toma el archivo activo de la Edición de Onda (o su selección) como voz; la copia no toca el original").clicked() {
+        cx.invoke("core.kratos.tartarus_use_active", json!({}));
+    }
+
+    // Lienzo de nodos.
+    let canvas = Rect::from_min_size(pos2(area.min.x, vy + 24.0), vec2(area.width(), 118.0));
+    p.rect_filled(canvas, CornerRadius::same(10), ink);
+    let cp = p.with_clip_rect(canvas);
+    let mut gx = canvas.min.x + 24.0;
+    while gx < canvas.max.x {
+        cp.line_segment([pos2(gx, canvas.min.y), pos2(gx, canvas.max.y)], Stroke::new(1.0, Color32::from_white_alpha(8)));
+        gx += 24.0;
+    }
+    let mut gy = canvas.min.y + 24.0;
+    while gy < canvas.max.y {
+        cp.line_segment([pos2(canvas.min.x, gy), pos2(canvas.max.x, gy)], Stroke::new(1.0, Color32::from_white_alpha(8)));
+        gy += 24.0;
+    }
+    p.rect_stroke(canvas, CornerRadius::same(10), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let nw = (canvas.width() - 12.0 - 4.0 * 16.0) / 5.0;
+    let nh = 50.0;
+    let ny = canvas.min.y + 8.0;
+    let nx = |k: usize| canvas.min.x + 6.0 + k as f32 * (nw + 16.0);
+    let node = |k: usize| Rect::from_min_size(pos2(nx(k), ny), vec2(nw, nh));
+    let trig_r = Rect::from_min_size(pos2(nx(2), ny + nh + 10.0), vec2(nw, 44.0));
+    let cable = |a: egui::Pos2, b: egui::Pos2, col: Color32, dashed: bool| {
+        let dx = (b.x - a.x).abs().max(20.0) * 0.5;
+        let pts: Vec<egui::Pos2> = (0..=20).map(|i| {
+            let t = i as f32 / 20.0;
+            let (u, w) = (1.0 - t, t);
+            let c1 = pos2(a.x + dx, a.y);
+            let c2 = pos2(b.x - dx, b.y);
+            pos2(u * u * u * a.x + 3.0 * u * u * w * c1.x + 3.0 * u * w * w * c2.x + w * w * w * b.x, u * u * u * a.y + 3.0 * u * u * w * c1.y + 3.0 * u * w * w * c2.y + w * w * w * b.y)
+        }).collect();
+        if dashed {
+            cp.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.5, col), 4.0, 3.0));
+        } else {
+            cp.add(egui::Shape::line(pts, Stroke::new(2.0, col)));
+        }
+    };
+    let on_cols = [par.pitch_on, par.ring_on, par.gran_on];
+    for k in 0..4 {
+        let (a, b) = (node(k), node(k + 1));
+        let lit = k == 0 || k == 3 || on_cols[k - 1] || on_cols.get(k).copied().unwrap_or(false);
+        cable(a.right_center(), b.left_center(), if lit { FIRE } else { MUTED }, !lit);
+    }
+    cable(node(0).center_bottom(), trig_r.left_center(), if par.trig_on { FIRE } else { MUTED }, !par.trig_on);
+    cable(trig_r.right_center(), node(4).center_bottom(), if par.trig_on { FIRE } else { MUTED }, !par.trig_on);
+
+    // Dibuja un nodo: título, interruptor opcional, texto de valor y deslizador; devuelve (clic en el nodo, interruptor, valor nuevo).
+    let mut draw_node = |ui: &mut egui::Ui, id: u32, r: Rect, title: &str, sel: bool, on: Option<bool>, val: String, v: f32, lo: f32, hi: f32| -> (bool, bool, Option<f32>) {
+        cp.rect_filled(r, CornerRadius::same(7), theme::GRAPHITE900);
+        cp.rect_stroke(r, CornerRadius::same(7), Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { FIRE } else { LINE }), egui::StrokeKind::Inside);
+        let body = ui.interact(r, ui.id().with(("tar-node", id)), Sense::click());
+        cp.with_clip_rect(r.shrink2(vec2(3.0, 0.0))).text(pos2(r.min.x + 7.0, r.min.y + 10.0), Align2::LEFT_CENTER, title, FontId::proportional(9.5), if sel { FIRE } else { Color32::WHITE });
+        let mut toggled = false;
+        if let Some(o) = on {
+            let b = Rect::from_center_size(pos2(r.max.x - 14.0, r.min.y + 10.0), vec2(20.0, 12.0));
+            let br = ui.interact(b, ui.id().with(("tar-on", id)), Sense::click());
+            cp.rect_filled(b, CornerRadius::same(3), if o { theme::orange_a(0.25) } else { LINE });
+            cp.text(b.center(), Align2::CENTER_CENTER, if o { "ON" } else { "OFF" }, FontId::monospace(7.5), if o { FIRE } else { MUTED });
+            toggled = br.clicked();
+        }
+        cp.text(pos2(r.min.x + 7.0, r.min.y + 24.0), Align2::LEFT_CENTER, val, FontId::monospace(8.5), MUTED);
+        let sl = Rect::from_min_size(pos2(r.min.x + 8.0, r.max.y - 12.0), vec2(r.width() - 16.0, 6.0));
+        let nv = hslider(ui, &cp, ui.id().with(("tar-sl", id)), sl, v, lo, hi, if sel { FIRE } else { MUTED });
+        (body.clicked() && !toggled, toggled, nv)
+    };
+    let (c, _, nv) = draw_node(ui, 10, node(0), "VOICE INPUT", false, None, format!("Gain: {:+.1} dB", par.in_gain_db), par.in_gain_db, -24.0, 12.0);
+    let _ = c;
+    if let Some(v) = nv {
+        kr.set_tar(|t| t.in_gain_db = v);
+    }
+    let (c, t, nv) = draw_node(ui, 0, node(1), "ABYSS PITCH", active == 0, Some(par.pitch_on), format!("{:+.1} st", par.pitch_st), par.pitch_st, -24.0, 12.0);
+    if c { kr.set_tar_active(0); }
+    if t { kr.set_tar(|t| t.pitch_on = !t.pitch_on); }
+    if let Some(v) = nv { kr.set_tar(|t| t.pitch_st = v); }
+    let (c, t, nv) = draw_node(ui, 1, node(2), "CERBERUS RING", active == 1, Some(par.ring_on), format!("{:.0} Hz", par.ring_hz), par.ring_hz.ln(), 20f32.ln(), 2000f32.ln());
+    if c { kr.set_tar_active(1); }
+    if t { kr.set_tar(|t| t.ring_on = !t.ring_on); }
+    if let Some(v) = nv { kr.set_tar(|t| t.ring_hz = v.exp()); }
+    let (c, t, nv) = draw_node(ui, 2, node(3), "CHAOS GRANULAR", active == 2, Some(par.gran_on), format!("Caos {:.0}%", par.chaos * 100.0), par.chaos, 0.0, 1.0);
+    if c { kr.set_tar_active(2); }
+    if t { kr.set_tar(|t| t.gran_on = !t.gran_on); }
+    if let Some(v) = nv { kr.set_tar(|t| t.chaos = v); }
+    let (_, _, nv) = draw_node(ui, 11, node(4), "OUTPUT MIX", false, None, format!("Dry/Wet: {:.0}%", par.dry_wet * 100.0), par.dry_wet, 0.0, 1.0);
+    if let Some(v) = nv {
+        kr.set_tar(|t| t.dry_wet = v);
+    }
+    let tname = if trig_loading { "cargando…".to_string() } else { trig.clone().unwrap_or_else(|| "— elige un sample —".into()) };
+    let (c, t, nv) = draw_node(ui, 3, trig_r, "TITAN TRIGGER", active == 3, Some(par.trig_on), tname, par.trig_level, 0.0, 1.0);
+    if c { kr.set_tar_active(3); }
+    if t { kr.set_tar(|t| t.trig_on = !t.trig_on); }
+    if let Some(v) = nv { kr.set_tar(|t| t.trig_level = v); }
+
+    // Inspector del nodo y forma de onda del resultado.
+    let iy = canvas.max.y + 8.0;
+    let insp = Rect::from_min_max(pos2(area.min.x, iy), pos2(area.min.x + (area.width() * 0.42).min(230.0), area.max.y));
+    p.text(pos2(insp.min.x, insp.min.y + 6.0), Align2::LEFT_CENTER, format!("INSPECTOR // {}", TAR_NODES[active].to_uppercase()), FontId::monospace(9.0), FIRE);
+    let (la, va, lo_a, hi_a, lb, vb, lo_b, hi_b) = match active {
+        0 => ("GRAIN SIZE", par.grain_ms, 10.0, 200.0, "SEMITONOS", par.pitch_st, -24.0, 12.0),
+        1 => ("MIX", par.ring_mix, 0.0, 1.0, "FRECUENCIA", par.ring_hz.ln(), 20f32.ln(), 2000f32.ln()),
+        2 => ("GRAIN SIZE", par.grain_ms, 10.0, 200.0, "CAOS", par.chaos, 0.0, 1.0),
+        _ => ("THRESHOLD", par.trig_thr_db, -60.0, 0.0, "NIVEL", par.trig_level, 0.0, 1.0),
+    };
+    let fmt = |which: usize, v: f32| -> String {
+        match (active, which) {
+            (0, 0) | (2, 0) => format!("{v:.0} ms"),
+            (0, _) => format!("{v:+.1} st"),
+            (1, 0) => format!("{:.0}%", v * 100.0),
+            (1, _) => format!("{:.0} Hz", v.exp()),
+            (2, _) => format!("{:.0}%", v * 100.0),
+            (3, 0) => format!("{v:.0} dB"),
+            _ => format!("{:.0}%", v * 100.0),
+        }
+    };
+    for (k, (lab, v, lo, hi)) in [(la, va, lo_a, hi_a), (lb, vb, lo_b, hi_b)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(insp.min.x, insp.min.y + 16.0 + k as f32 * 36.0), vec2(insp.width(), 32.0));
+        p.rect_filled(r, CornerRadius::same(6), ink);
+        p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        p.text(pos2(r.min.x + 8.0, r.min.y + 9.0), Align2::LEFT_CENTER, lab, FontId::monospace(8.5), MUTED);
+        p.text(pos2(r.max.x - 8.0, r.min.y + 9.0), Align2::RIGHT_CENTER, fmt(k, v), FontId::monospace(10.0), Color32::WHITE);
+        let sl = Rect::from_min_size(pos2(r.min.x + 8.0, r.max.y - 9.0), vec2(r.width() - 16.0, 6.0));
+        if let Some(nv) = hslider(ui, &p, ui.id().with(("tar-insp", k)), sl, v, lo, hi, FIRE) {
+            kr.set_tar(|t| match (active, k) {
+                (0, 0) | (2, 0) => t.grain_ms = nv,
+                (0, _) => t.pitch_st = nv,
+                (1, 0) => t.ring_mix = nv,
+                (1, _) => t.ring_hz = nv.exp(),
+                (2, _) => t.chaos = nv,
+                (3, 0) => t.trig_thr_db = nv,
+                _ => t.trig_level = nv,
+            });
+        }
+    }
+    let wv = Rect::from_min_max(pos2(insp.max.x + 12.0, iy), area.max);
+    p.rect_filled(wv, CornerRadius::same(8), ink);
+    p.rect_stroke(wv, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    p.text(pos2(wv.min.x + 8.0, wv.min.y + 9.0), Align2::LEFT_CENTER, "RESULTADO", FontId::monospace(8.5), MUTED);
+    p.text(pos2(wv.max.x - 8.0, wv.min.y + 9.0), Align2::RIGHT_CENTER, format!("THRESHOLD: {:.0} dB", par.trig_thr_db), FontId::monospace(8.5), FIRE);
+    match &out {
+        Some((secs, peaks)) => {
+            let inner = Rect::from_min_max(wv.min + vec2(8.0, 20.0), wv.max - vec2(8.0, 6.0));
+            let cy = inner.center().y;
+            let amp = inner.height() * 0.48;
+            for (c, (mn, mx)) in peaks.iter().enumerate() {
+                let x = inner.min.x + (c as f32 + 0.5) / peaks.len() as f32 * inner.width();
+                p.line_segment([pos2(x, cy - mx.min(1.0) * amp), pos2(x, cy - mn.max(-1.0) * amp + 0.5)], Stroke::new(1.0, FIRE));
+            }
+            p.text(pos2(wv.max.x - 8.0, wv.max.y - 8.0), Align2::RIGHT_CENTER, format!("{secs:.1} s"), FontId::monospace(8.5), MUTED);
+        }
+        None => {
+            p.text(wv.center(), Align2::CENTER_CENTER, "Pulsa UNLEASH TITAN ROAR para procesar la voz", FontId::proportional(10.5), MUTED);
+        }
     }
 }
