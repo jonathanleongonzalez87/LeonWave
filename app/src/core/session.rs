@@ -419,7 +419,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
                     Ok(FxSlot { name, enabled: f.enabled, params })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            super::project::ensure_limiter(&mut v);
+            super::project::ensure_fx_defaults(&mut v);
             v
         },
         tempo: h.tempo,

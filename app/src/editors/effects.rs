@@ -7,7 +7,7 @@ use serde_json::json;
 use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
-use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, LimiterParams};
+use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -79,6 +79,7 @@ impl Editor for EffectsEditor {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, i, eq, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
                                 FxParams::Limiter(lp) => limiter_ui(ui, cx, i, lp, s.enabled),
+                                FxParams::Gate(g) => gate_ui(ui, cx, i, g, s.enabled),
                                 FxParams::Denoise => {}
                             }
                             if ui.small_button("Restablecer").clicked() {
@@ -380,6 +381,32 @@ fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, lp: &LimiterPar
             ("Liberación", "release_ms", lp.release_ms, fx::LIM_RELEASE_RANGE, " ms", true),
         ],
     );
+}
+
+fn gate_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, g: &GateParams, enabled: bool) {
+    ui.horizontal(|ui| {
+        for (mode, label, key, tip) in [
+            (GateMode::Gate, "Puerta", "gate", "Abre sobre el umbral y cierra bajo umbral − histéresis"),
+            (GateMode::Expander, "Expansor", "expander", "Atenúa en proporción a lo que el nivel baja del umbral"),
+        ] {
+            if ui.selectable_label(g.mode == mode, label).on_hover_text(tip).clicked() && g.mode != mode {
+                cx.invoke("core.mt.fx_set", json!({"slot": slot, "mode": key}));
+            }
+        }
+    });
+    gr_meter(ui, cx, slot, enabled, g.range_db.max(1.0));
+    let mut rows: Vec<ParamRow> = vec![("Umbral", "threshold_db", g.threshold_db, fx::GATE_THRESHOLD_RANGE, " dB", false)];
+    match g.mode {
+        GateMode::Gate => rows.push(("Histéresis", "hysteresis_db", g.hysteresis_db, fx::GATE_HYSTERESIS_RANGE, " dB", false)),
+        GateMode::Expander => rows.push(("Ratio 1:", "ratio", g.ratio, fx::GATE_RATIO_RANGE, "", false)),
+    }
+    rows.extend([
+        ("Rango", "range_db", g.range_db, fx::GATE_RANGE_RANGE, " dB", false),
+        ("Ataque", "attack_ms", g.attack_ms, fx::GATE_ATTACK_RANGE, " ms", true),
+        ("Mantener", "hold_ms", g.hold_ms, fx::GATE_HOLD_RANGE, " ms", false),
+        ("Liberación", "release_ms", g.release_ms, fx::GATE_RELEASE_RANGE, " ms", true),
+    ]);
+    param_rows(ui, cx, slot, &rows);
 }
 
 /// Lee «3200», «3.2k» o «3,2 kHz» como hercios.

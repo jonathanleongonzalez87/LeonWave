@@ -11,7 +11,7 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 - **Multipista** con cuadrícula de compás que sigue el BPM de la sesión, agrupar y mover varios clips, zoom estilo Vegas, envolventes de volumen y paneo, cuchilla, atajo `S` para dividir y paleta de **32 colores por pista**.
 - **Video en la línea de tiempo**: importa MP4/MOV, edición con cuchilla y reproducción en tiempo real.
 - **Grabación**: metrónomo, cuenta previa, monitoreo, punch in/out, **canal de entrada por pista** (clic derecho en R) y **compensación de latencia de entrada**. Dispositivos de entrada y salida y tamaño de buffer a elegir.
-- **Bastidor de Efectos con procesamiento real**: **EQ paramétrico de 7 bandas** (pasa altos y pasa bajos, estantes y tres campanas) con curva de respuesta, y **compresor** (umbral, ratio, ataque, liberación, rodilla y compensación), y **limitador con lookahead** (techo, lookahead y liberación) que va siempre al final del master: nada sale por encima del techo. Compresor y limitador tienen medidor de reducción de ganancia. La reproducción y la exportación usan la misma cadena, y los parámetros se deshacen.
+- **Bastidor de Efectos con procesamiento real**: **puerta de ruido / expansor** (umbral, histéresis o ratio, rango, ataque, mantener y liberación), **EQ paramétrico de 7 bandas** (pasa altos y pasa bajos, estantes y tres campanas) con curva de respuesta, y **compresor** (umbral, ratio, ataque, liberación, rodilla y compensación), y **limitador con lookahead** (techo, lookahead y liberación) que va siempre al final del master: nada sale por encima del techo. Puerta, compresor y limitador tienen medidor de reducción de ganancia. La reproducción y la exportación usan la misma cadena, y los parámetros se deshacen.
 - **Medición de loudness** (LUFS, LRA y true peak) en el Bastidor de Efectos y **timecode SMPTE** en la regla y el contador, con ajuste magnético al cuadro.
 - **Mezclador de consola**: faders con el color de la pista, marca de 0 dB, perillas de paneo con anillo luminoso, mute, solo, fase y FX.
 - **Kratos (diseño sonoro)**: suite de cinco módulos que trabaja con **tus propios sonidos** (una carpeta que eliges; nada se sintetiza):
@@ -66,7 +66,7 @@ Las pruebas del núcleo se corren con `cargo test`.
 
 Versión v0.3.1. Todavía **no** hay:
 
-- reducción de ruido, puerta y de-esser en el Bastidor, ni cadenas de efectos por pista o por clip (el bastidor actúa sobre el bus master);
+- reducción de ruido y de-esser en el Bastidor, ni cadenas de efectos por pista o por clip (el bastidor actúa sobre el bus master);
 - cambio de atajos de teclado desde la interfaz;
 - aislamiento fuerte de addons de terceros (uno que entre en un bucle infinito no se puede frenar);
 - medición automática de la latencia de entrada (el valor se ajusta a mano).

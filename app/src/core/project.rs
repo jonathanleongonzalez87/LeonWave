@@ -292,8 +292,8 @@ impl FxSlot {
     }
 }
 
-/// Cadena del bastidor por defecto: EQ, compresor, reducción de ruido (aún sin procesar) y
-/// limitador (apagado; siempre actúa al final del bus master).
+/// Cadena del bastidor por defecto: puerta (apagada), EQ, compresor, reducción de ruido (aún sin
+/// procesar) y limitador (apagado; siempre actúa al final del bus master).
 pub fn default_fx_slots(on: bool) -> Vec<FxSlot> {
     use super::fx::{CompParams, EqParams, FxParams};
     let mut v = vec![
@@ -301,13 +301,17 @@ pub fn default_fx_slots(on: bool) -> Vec<FxSlot> {
         FxSlot { name: "Compresor Dinámico Studio".into(), enabled: on, params: FxParams::Comp(CompParams::default()) },
         FxSlot { name: "Reducción de Ruido Adaptativa".into(), enabled: false, params: FxParams::Denoise },
     ];
-    ensure_limiter(&mut v);
+    ensure_fx_defaults(&mut v);
     v
 }
 
-/// Agrega el limitador (apagado) si la cadena no tiene uno: sesiones de antes del limitador.
-pub fn ensure_limiter(slots: &mut Vec<FxSlot>) {
-    use super::fx::{FxParams, LimiterParams};
+/// Agrega, apagados, los efectos que la cadena no tenga: la puerta al principio y el limitador al
+/// final (sesiones guardadas antes de que existieran). Apagados no cambian cómo suena la sesión.
+pub fn ensure_fx_defaults(slots: &mut Vec<FxSlot>) {
+    use super::fx::{FxParams, GateParams, LimiterParams};
+    if !slots.iter().any(|s| matches!(s.params, FxParams::Gate(_))) {
+        slots.insert(0, FxSlot { name: "Puerta de Ruido".into(), enabled: false, params: FxParams::Gate(GateParams::default()) });
+    }
     if !slots.iter().any(|s| matches!(s.params, FxParams::Limiter(_))) {
         slots.push(FxSlot { name: "Limitador Brickwall".into(), enabled: false, params: FxParams::Limiter(LimiterParams::default()) });
     }

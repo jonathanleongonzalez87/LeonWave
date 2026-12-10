@@ -1730,7 +1730,7 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
 
 mod fx_rack {
     use super::*;
-    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, LimiterParams};
+    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
     use crate::core::project::SESSION_RATE;
 
     const SR: f64 = SESSION_RATE as f64;
@@ -1843,26 +1843,44 @@ mod fx_rack {
         assert!((rl - 0.368).abs() < 0.01, "liberación: {rl:.3} del objetivo");
     }
 
+    /// Posición en el bastidor del primer efecto de ese tipo.
+    fn slot_of(p: &Project, kind: fn(&FxParams) -> bool) -> usize {
+        p.fx_slots.iter().position(|s| kind(&s.params)).expect("el bastidor tiene ese efecto")
+    }
+    fn is_eq(f: &FxParams) -> bool {
+        matches!(f, FxParams::Eq(_))
+    }
+    fn is_comp(f: &FxParams) -> bool {
+        matches!(f, FxParams::Comp(_))
+    }
+    fn is_gate(f: &FxParams) -> bool {
+        matches!(f, FxParams::Gate(_))
+    }
+    fn is_lim(f: &FxParams) -> bool {
+        matches!(f, FxParams::Limiter(_))
+    }
+
     #[test]
     fn mezcla_con_bastidor_y_bypass() {
         let mut p = Project::demo();
+        let (eq, cp) = (slot_of(&p, is_eq), slot_of(&p, is_comp));
         for s in &mut p.fx_slots {
             s.enabled = false;
         }
         let (dry_l, _) = dsp::mixdown(&p);
         // EQ plano encendido = mismo resultado exacto (no se procesa).
-        p.fx_slots[0].enabled = true;
-        p.fx_slots[0].params = FxParams::Eq(EqParams::default());
+        p.fx_slots[eq].enabled = true;
+        p.fx_slots[eq].params = FxParams::Eq(EqParams::default());
         assert_eq!(dsp::mixdown(&p).0, dry_l);
         // Con efectos reales la mezcla cambia, y la reproducción y la exportación (misma función)
         // dan muestras idénticas en dos pasadas.
-        p.fx_slots[0].params = FxParams::Eq(EqParams::vocal_lift());
-        p.fx_slots[1].enabled = true;
+        p.fx_slots[eq].params = FxParams::Eq(EqParams::vocal_lift());
+        p.fx_slots[cp].enabled = true;
         let (a, _, rep) = dsp::mixdown_fx(&p);
         let (b, _) = dsp::mixdown(&p);
         assert_ne!(a, dry_l);
         assert_eq!(a, b);
-        let m = rep.meter(1).expect("medidor del compresor");
+        let m = rep.meter(cp).expect("medidor del compresor");
         assert!(m.max_db > 0.0, "el compresor de la demo debería actuar");
         assert_eq!(m.gr_db.len(), a.len().div_ceil(fx::GR_BLOCK));
     }
@@ -1871,22 +1889,37 @@ mod fx_rack {
     fn operador_fx_set_con_deshacer_y_limites() {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
+        let (eq, cp) = (slot_of(&p, is_eq), slot_of(&p, is_comp));
+        let denoise = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Denoise)).unwrap();
         let mut c = AppContext::default();
         let mut hist = History::default();
         let before = p.clone();
-        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 0, "band": 3, "gain_db": 99.0, "freq": 2500.0})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": eq, "band": 3, "gain_db": 99.0, "freq": 2500.0})).unwrap();
         hist.push("EQ".into(), before, None);
-        let FxParams::Eq(eq) = &p.fx_slots[0].params else { panic!("el slot 0 es el EQ") };
-        assert_eq!((eq.bands[3].gain_db, eq.bands[3].freq), (fx::EQ_GAIN_RANGE.1, 2500.0));
-        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 1, "ratio": 8.0, "attack_ms": 0.0})).unwrap();
-        let FxParams::Comp(cp) = &p.fx_slots[1].params else { panic!("el slot 1 es el compresor") };
-        assert_eq!((cp.ratio, cp.attack_ms), (8.0, fx::COMP_ATTACK_RANGE.0));
-        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 0, "band": 99, "q": 1.0})).is_err());
-        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 2})).is_err());
+        let FxParams::Eq(e) = &p.fx_slots[eq].params else { panic!("es el EQ") };
+        assert_eq!((e.bands[3].gain_db, e.bands[3].freq), (fx::EQ_GAIN_RANGE.1, 2500.0));
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": cp, "ratio": 8.0, "attack_ms": 0.0})).unwrap();
+        let FxParams::Comp(k) = &p.fx_slots[cp].params else { panic!("es el compresor") };
+        assert_eq!((k.ratio, k.attack_ms), (8.0, fx::COMP_ATTACK_RANGE.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": eq, "band": 99, "q": 1.0})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": denoise})).is_err());
         hist.undo(&mut p);
-        assert_eq!(p.fx_slots[0], Project::demo().fx_slots[0]);
-        call(&reg, &mut p, &mut c, "core.mt.fx_reset", json!({"slot": 0})).unwrap();
-        assert_eq!(p.fx_slots[0].params, FxParams::Eq(EqParams::default()));
+        assert_eq!(p.fx_slots[eq], Project::demo().fx_slots[eq]);
+        call(&reg, &mut p, &mut c, "core.mt.fx_reset", json!({"slot": eq})).unwrap();
+        assert_eq!(p.fx_slots[eq].params, FxParams::Eq(EqParams::default()));
+    }
+
+    /// Una sesión guardada con la cabecera modificada por `edit` (para simular versiones viejas).
+    fn reparse(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Project {
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let mut h: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
+        edit(&mut h);
+        let hj = serde_json::to_vec(&h).unwrap();
+        let mut old = bytes[..4].to_vec();
+        old.extend((hj.len() as u32).to_le_bytes());
+        old.extend(&hj);
+        old.extend(&bytes[8 + hlen..]);
+        crate::core::session::parse(&old).unwrap()
     }
 
     #[test]
@@ -1894,38 +1927,46 @@ mod fx_rack {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
         let mut c = AppContext::default();
-        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 1, "threshold_db": -30.0, "makeup_db": 3.0})).unwrap();
+        let (cp, gi) = (slot_of(&p, is_comp), slot_of(&p, is_gate));
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": cp, "threshold_db": -30.0, "makeup_db": 3.0})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "mode": "expander", "ratio": 3.0})).unwrap();
         let path = tmp_path("fx_rack.lwx");
         crate::core::session::save(&path, &p).unwrap();
         let q = crate::core::session::load(&path).unwrap();
         assert_eq!(q.fx_slots, p.fx_slots);
-        // Una sesión de antes del Issue #4 (sin "params") se abre con parámetros deducidos del nombre.
         let bytes = std::fs::read(&path).unwrap();
-        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-        let mut h: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
-        for s in h["fx_slots"].as_array_mut().unwrap() {
-            s.as_object_mut().unwrap().remove("params");
-        }
-        let hj = serde_json::to_vec(&h).unwrap();
-        let mut old = bytes[..4].to_vec();
-        old.extend((hj.len() as u32).to_le_bytes());
-        old.extend(&hj);
-        old.extend(&bytes[8 + hlen..]);
-        let o = crate::core::session::parse(&old).unwrap();
-        assert!(matches!(o.fx_slots[0].params, FxParams::Eq(_)));
-        assert!(matches!(o.fx_slots[1].params, FxParams::Comp(_)));
-        assert!(matches!(o.fx_slots[2].params, FxParams::Denoise));
-        assert!(matches!(o.fx_slots[3].params, FxParams::Limiter(_)));
-        // Y una sin limitador en la cadena recibe uno, apagado (no cambia cómo suena).
-        h["fx_slots"].as_array_mut().unwrap().truncate(3);
-        let hj = serde_json::to_vec(&h).unwrap();
-        let mut old = bytes[..4].to_vec();
-        old.extend((hj.len() as u32).to_le_bytes());
-        old.extend(&hj);
-        old.extend(&bytes[8 + hlen..]);
-        let o = crate::core::session::parse(&old).unwrap();
-        assert_eq!(o.fx_slots.len(), 4);
-        assert!(matches!(o.fx_slots[3].params, FxParams::Limiter(_)) && !o.fx_slots[3].enabled);
+        // Sin "params" (antes del Issue #4): los efectos se deducen del nombre.
+        let o = reparse(&bytes, |h| {
+            for s in h["fx_slots"].as_array_mut().unwrap() {
+                s.as_object_mut().unwrap().remove("params");
+            }
+        });
+        let kinds: Vec<&str> = o
+            .fx_slots
+            .iter()
+            .map(|s| match s.params {
+                FxParams::Gate(_) => "puerta",
+                FxParams::Eq(_) => "eq",
+                FxParams::Comp(_) => "comp",
+                FxParams::Denoise => "ruido",
+                FxParams::Limiter(_) => "lim",
+            })
+            .collect();
+        assert_eq!(kinds, ["puerta", "eq", "comp", "ruido", "lim"]);
+        // Con solo los tres efectos originales: la puerta y el limitador se agregan apagados.
+        let o = reparse(&bytes, |h| {
+            let v = h["fx_slots"].as_array_mut().unwrap();
+            v.retain(|s| {
+                let n = s["name"].as_str().unwrap_or("");
+                !n.contains("Puerta") && !n.contains("Limitador")
+            });
+            for s in v {
+                s.as_object_mut().unwrap().remove("params");
+            }
+        });
+        assert_eq!(o.fx_slots.len(), 5);
+        assert!(is_gate(&o.fx_slots[0].params) && !o.fx_slots[0].enabled);
+        assert!(is_lim(&o.fx_slots[4].params) && !o.fx_slots[4].enabled);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2030,5 +2071,113 @@ mod fx_rack {
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": li, "ceiling_db": 3.0, "lookahead_ms": 0.0})).unwrap();
         let FxParams::Limiter(lp) = p.fx_slots[li].params else { panic!("es el limitador") };
         assert_eq!((lp.ceiling_db, lp.lookahead_ms), (fx::LIM_CEILING_RANGE.1, fx::LIM_LOOKAHEAD_RANGE.0));
+    }
+
+    fn gate(mode: GateMode, threshold_db: f32, range_db: f32) -> GateParams {
+        GateParams { mode, threshold_db, hysteresis_db: 4.0, range_db, ratio: 2.0, attack_ms: 1.0, release_ms: 50.0, hold_ms: 20.0 }
+    }
+    /// Atenuación (dB) muestra a muestra de una entrada de nivel constante por tramos (sin cruces por cero).
+    fn gate_att(g: &GateParams, steps: &[(f32, f64)]) -> (Vec<f64>, Vec<usize>) {
+        let mut x = vec![];
+        let mut starts = vec![];
+        for &(amp, secs) in steps {
+            starts.push(x.len());
+            x.extend(std::iter::repeat_n(amp, (secs * SR) as usize));
+        }
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::gate_process(g, SR, &mut l, &mut r);
+        let att = l.iter().zip(&x).map(|(o, i)| if *i == 0.0 { f64::NAN } else { -20.0 * (*o as f64 / *i as f64).log10() }).collect();
+        (att, starts)
+    }
+    fn amp(db: f64) -> f32 {
+        dsp::db_to_lin(db) as f32
+    }
+
+    #[test]
+    fn puerta_cierra_al_rango_y_deja_pasar_lo_fuerte() {
+        let g = gate(GateMode::Gate, -50.0, 40.0);
+        // -60 dB (bajo el umbral): cerrada, atenúa exactamente el rango.
+        let (att, _) = gate_att(&g, &[(amp(-60.0), 1.0)]);
+        assert!((att.last().unwrap() - 40.0).abs() < 0.01, "cerrada: {:.3} dB", att.last().unwrap());
+        // -20 dB: abierta, no toca nada.
+        let x = vec![amp(-20.0); 24_000];
+        let (mut l, mut r) = (x.clone(), x.clone());
+        let (_, max) = fx::gate_process(&g, SR, &mut l, &mut r);
+        assert_eq!((l, max), (x, 0.0));
+        // Rango 80 dB ≈ silencio.
+        let g80 = gate(GateMode::Gate, -50.0, 80.0);
+        let (att, _) = gate_att(&g80, &[(amp(-60.0), 1.0)]);
+        assert!((att.last().unwrap() - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn puerta_histeresis() {
+        // Umbral -50, histéresis 4: abre en -50 y cierra recién bajo -54.
+        let g = gate(GateMode::Gate, -50.0, 40.0);
+        let (att, st) = gate_att(&g, &[(amp(-60.0), 0.5), (amp(-52.0), 0.5), (amp(-45.0), 0.5), (amp(-52.0), 0.5)]);
+        let end = |k: usize| att[st.get(k + 1).copied().unwrap_or(att.len()) - 1];
+        assert!((end(0) - 40.0).abs() < 0.01, "a -60: {:.2}", end(0));
+        assert!((end(1) - 40.0).abs() < 0.01, "sube a -52 sin pasar el umbral: sigue cerrada ({:.2})", end(1));
+        assert!(end(2).abs() < 0.01, "a -45 abre: {:.2}", end(2));
+        assert!(end(3).abs() < 0.01, "baja a -52, dentro de la histéresis: sigue abierta ({:.2})", end(3));
+    }
+
+    #[test]
+    fn puerta_ataque_mantener_y_liberacion_medidos() {
+        let g = GateParams { attack_ms: 2.0, release_ms: 60.0, hold_ms: 30.0, ..gate(GateMode::Gate, -50.0, 40.0) };
+        let (att, st) = gate_att(&g, &[(amp(-70.0), 1.0), (amp(-20.0), 0.5), (amp(-70.0), 1.0)]);
+        // Apertura: queda el 36.8 % del rango al pasar el ataque (2 ms).
+        let a = att[st[1] + (0.002 * SR) as usize] / 40.0;
+        assert!((a - 0.368).abs() < 0.01, "apertura: {a:.3} del rango");
+        // Mantener: tras el último pico sigue abierta 30 ms.
+        let hold = fx::gate_hold(&g, SR);
+        assert_eq!(hold, (0.030 * SR) as usize);
+        assert!(att[st[2] + hold - 1] < 0.01, "durante el mantener: {:.3}", att[st[2] + hold - 1]);
+        // Cierre: 63.2 % del rango al pasar la liberación (60 ms) desde que deja de mantener.
+        let rl = att[st[2] + hold + (0.060 * SR) as usize] / 40.0;
+        assert!((rl - 0.632).abs() < 0.01, "cierre: {rl:.3} del rango");
+    }
+
+    #[test]
+    fn puerta_no_castanetea_con_un_seno_grave() {
+        // 50 Hz a -20 dB cruza por cero 100 veces por segundo: con 20 ms de mantener no debe cerrar.
+        let g = gate(GateMode::Gate, -40.0, 40.0);
+        let x = sine(50.0, 1.0, amp(-20.0));
+        let (mut l, mut r) = (x.clone(), x.clone());
+        let (_, max) = fx::gate_process(&g, SR, &mut l, &mut r);
+        assert_eq!(max, 0.0, "la puerta cerró en un cruce por cero");
+        assert_eq!(l, x);
+    }
+
+    #[test]
+    fn expansor_atenua_en_proporcion() {
+        // 1:2 → 1 dB más de atenuación por cada dB bajo el umbral; 1:4 → 3 dB; con tope en el rango.
+        let e2 = gate(GateMode::Expander, -40.0, 40.0);
+        let (att, _) = gate_att(&e2, &[(amp(-50.0), 1.0)]);
+        assert!((att.last().unwrap() - 10.0).abs() < 0.01, "1:2 a -50: {:.3}", att.last().unwrap());
+        let e4 = GateParams { ratio: 4.0, ..e2 };
+        let (att, _) = gate_att(&e4, &[(amp(-50.0), 1.0)]);
+        assert!((att.last().unwrap() - 30.0).abs() < 0.01, "1:4 a -50: {:.3}", att.last().unwrap());
+        let (att, _) = gate_att(&e4, &[(amp(-70.0), 1.0)]);
+        assert!((att.last().unwrap() - 40.0).abs() < 0.01, "tope del rango: {:.3}", att.last().unwrap());
+        let (att, _) = gate_att(&e4, &[(amp(-30.0), 0.5)]);
+        assert!(att.last().unwrap().abs() < 1e-6, "sobre el umbral no toca");
+    }
+
+    #[test]
+    fn puerta_en_la_mezcla_y_operador() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let gi = slot_of(&p, is_gate);
+        assert_eq!(gi, 0, "la puerta va primera en la cadena");
+        assert!(!p.fx_slots[gi].enabled, "y viene apagada");
+        let mut c = AppContext::default();
+        call(&reg, &mut p, &mut c, "core.mt.fx_toggle", json!({"slot": gi})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "threshold_db": -20.0, "range_db": 200.0, "hold_ms": -5.0})).unwrap();
+        let FxParams::Gate(g) = p.fx_slots[gi].params else { panic!("es la puerta") };
+        assert_eq!((g.range_db, g.hold_ms), (fx::GATE_RANGE_RANGE.1, fx::GATE_HOLD_RANGE.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "mode": "x"})).is_err());
+        let (_, _, rep) = dsp::mixdown_fx(&p);
+        assert!(rep.meter(gi).is_some_and(|m| m.max_db > 0.0), "la puerta debería cerrar en los silencios de la demo");
     }
 }

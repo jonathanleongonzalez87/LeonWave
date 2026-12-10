@@ -73,3 +73,8 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Limitador por defecto | techo −1.0 dBFS, lookahead 5 ms, liberación 100 ms; apagado | **estimado** |
 | Rangos del limitador | techo −24 a 0 dBFS, lookahead 0.5 a 20 ms, liberación 5 a 2000 ms | **estimado** |
 | Limitador: forma de la reducción | mínimo de las próximas L muestras y media móvil de L (rampa lineal); techo exacto por muestra (pico de muestra, no true peak) | diseño (verificado en pruebas) |
+| Puerta por defecto | umbral −50 dB, histéresis 4 dB, rango 40 dB, ataque 1 ms, mantener 50 ms, liberación 100 ms; apagada y primera en la cadena | **estimado** |
+| Rangos de la puerta | umbral −80 a 0 dB, histéresis 0 a 12 dB, rango 0 a 80 dB, ratio del expansor 1:1 a 1:10, ataque 0.05 a 50 ms, mantener 0 a 500 ms, liberación 5 a 2000 ms | **estimado** |
+| Detector de la puerta | pico máximo de las últimas `mantener` + 1 muestras; no cierra hasta tener una ventana completa | diseño (verificado en pruebas) |
+| Expansor | atenuación = (umbral − nivel) · (ratio − 1) dB, con tope en el rango | diseño (verificado en pruebas) |
+
