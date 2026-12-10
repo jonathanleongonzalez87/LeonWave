@@ -67,6 +67,13 @@ pub struct LeonWaveApp {
     audio_win: Option<(DeviceList, AudioPrefs, String)>,
     mix_dirty: bool,
     last_mix_build: f64,
+    /// Multipista: mezcla en segundo plano (ventana del cabezal primero, después la completa).
+    mix_worker: crate::core::mix_worker::MixWorker,
+    /// Número del último pedido al hilo de mezcla y del último resultado aplicado.
+    mix_seq: u64,
+    mix_applied: u64,
+    /// Última mezcla completa que suena: la base donde se empalma la ventana.
+    mix_full: Option<(crate::core::samples::Samples, crate::core::samples::Samples)>,
     was_playing: bool,
     last_play_file_version: u64,
     /// Cadena del bastidor con la que se armó el último buffer de Edición de Onda.
@@ -208,6 +215,10 @@ impl LeonWaveApp {
             audio_win: None,
             mix_dirty: true,
             last_mix_build: 0.0,
+            mix_worker: crate::core::mix_worker::MixWorker::spawn(),
+            mix_seq: 0,
+            mix_applied: 0,
+            mix_full: None,
             was_playing: false,
             last_play_file_version: 0,
             last_play_fx: vec![],
@@ -1488,7 +1499,11 @@ impl LeonWaveApp {
                 let (l, r, rep) = dsp::mixdown_fx(&self.project);
                 self.ctx.fx_report = Some((std::sync::Arc::new(rep), SESSION_RATE as f64));
                 self.mix_dirty = false;
-                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 })
+                // Lo que el hilo de mezcla tenga en curso ya quedó viejo.
+                self.mix_applied = self.mix_seq;
+                let (l, r) = (crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r));
+                self.mix_full = Some((l.clone(), r.clone()));
+                Some(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0 })
             }
         }
     }
@@ -1498,6 +1513,36 @@ impl LeonWaveApp {
             self.ctx.sel_sorted()
         } else {
             (0.0, self.content_len())
+        }
+    }
+
+    /// Multipista en reproducción: pide una mezcla nueva si algo cambió y aplica las que llegaron.
+    /// La interfaz nunca espera: la ventana del cabezal suena en milisegundos y la mezcla completa
+    /// la reemplaza después (las dos con el fundido de `swap_buffer`).
+    fn sync_background_mix(&mut self) {
+        use crate::core::mix_worker::{MixJob, MixResult};
+        use crate::core::samples::Samples;
+        if self.mix_dirty {
+            self.mix_dirty = false;
+            self.mix_seq += 1;
+            self.mix_worker.request(MixJob { seq: self.mix_seq, project: self.project.clone(), playhead: self.ctx.playhead, base: self.mix_full.clone() });
+        }
+        for res in self.mix_worker.poll() {
+            match res {
+                // Una ventana solo si es más nueva que lo que ya suena.
+                MixResult::Partial { seq, l, r } if seq > self.mix_applied => {
+                    self.mix_applied = seq;
+                    self.audio.swap_buffer(PlayBuf { l: Samples::from_vec(l), r: Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 });
+                }
+                MixResult::Full { seq, l, r, report } if seq >= self.mix_applied => {
+                    self.mix_applied = seq;
+                    self.ctx.fx_report = Some((std::sync::Arc::new(report), SESSION_RATE as f64));
+                    let (l, r) = (Samples::from_vec(l), Samples::from_vec(r));
+                    self.mix_full = Some((l.clone(), r.clone()));
+                    self.audio.swap_buffer(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0 });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1533,8 +1578,12 @@ impl LeonWaveApp {
                     }
                 }
                 self.audio.set_looping(self.ctx.looping);
+                if self.ctx.mode == EditMode::NonDestructive {
+                    self.sync_background_mix();
+                }
                 let stale = match self.ctx.mode {
-                    EditMode::NonDestructive => self.mix_dirty && now - self.last_mix_build > 0.15,
+                    // Multipista: lo resuelve el hilo de mezcla (`sync_background_mix`).
+                    EditMode::NonDestructive => false,
                     EditMode::Destructive => {
                         self.project.file(self.ctx.active_file).map(|f| f.version != self.last_play_file_version).unwrap_or(false)
                             || (self.project.fx_slots != self.last_play_fx && now - self.last_mix_build > 0.15)

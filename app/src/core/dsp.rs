@@ -373,9 +373,27 @@ pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
 /// Como `mixdown`, y además lo que midió la cadena de efectos (reducción de ganancia).
 /// Reproducción y exportación usan esta misma función: suenan igual.
 pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
+    mixdown_window(p, 0.0, f64::INFINITY)
+}
+
+/// Muestras de la sesión completa a 48 kHz.
+pub fn session_samples(p: &Project) -> usize {
+    (p.session_len() * SESSION_RATE as f64) as usize + 1
+}
+
+/// Mezcla solo `dur` segundos desde `t0` (la muestra 0 del resultado es el instante `t0`).
+/// Con `t0 = 0` y toda la duración es exactamente `mixdown_fx`. Una ventana arranca con los
+/// efectos y la reverberación en silencio: para empalmarla en una mezcla, empezarla un poco antes
+/// (pre-roll) y usar solo lo que sigue. Sirve para oír al instante un cambio en plena reproducción.
+pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
     use super::fx::{self, FxTarget};
     let sr = SESSION_RATE as f64;
-    let n = (p.session_len() * sr) as usize + 1;
+    let total = session_samples(p);
+    // Alineado a bloques de 32 muestras: la geometría y la modulación de la reverberación se
+    // calculan por bloque, y así caen en los mismos instantes que en la mezcla completa.
+    let base = (((t0.max(0.0) * sr) as usize) / 32 * 32).min(total);
+    let n = if dur.is_finite() { ((dur.max(0.0) * sr) as usize).min(total - base) } else { total - base };
+    let t0 = base as f64 / sr;
     let mut l = vec![0.0f32; n];
     let mut r = vec![0.0f32; n];
     let mut rep = fx::FxReport::default();
@@ -400,6 +418,9 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
             let with_env = t_env || !c.vol_env.is_empty() || !c.pan_env.is_empty();
             let s0 = (c.start * sr) as usize;
             let len = (c.len * sr) as usize;
+            if s0 >= base + n || s0 + len <= base {
+                continue;
+            }
             let ratio = f.sample_rate as f64 / sr;
             let src_of = |i: usize| ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
             // Cadena del clip: sobre su audio (ya a 48 kHz), antes de su ganancia y fundidos.
@@ -413,8 +434,8 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
             } else {
                 None
             };
-            for i in 0..len {
-                let o = s0 + i;
+            for i in base.saturating_sub(s0)..len {
+                let o = s0 + i - base;
                 if o >= n {
                     break;
                 }
@@ -458,12 +479,12 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
             }
         }
         if bus && t.fx && fx::chain_active(&t.fx_slots) {
-            let tr = fx::process_chain_of(FxTarget::Track(t.id), 0.0, &t.fx_slots, sr, &mut bl, &mut br);
+            let tr = fx::process_chain_of(FxTarget::Track(t.id), t0, &t.fx_slots, sr, &mut bl, &mut br);
             rep.meters.extend(tr.meters);
         }
         if let Some(src) = source {
             let sb = scene_bus.get_or_insert_with(|| super::spatial::render::SceneBus::new(n));
-            super::spatial::render::render_source(&p.spatial, src, t, &bl, &br, sr, &mut l, &mut r, sb);
+            super::spatial::render::render_source(&p.spatial, src, t, &bl, &br, sr, t0, &mut l, &mut r, sb);
         } else if bus {
             let ph = if t.phase { -1.0 } else { 1.0 };
             for o in 0..n {
@@ -471,7 +492,7 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
                     continue;
                 }
                 let (g, (ql, qr)) = if t_env {
-                    let abs = o as f64 / sr;
+                    let abs = t0 + o as f64 / sr;
                     (fader_gain(t.vol_at(abs)) * ph, pan_gains(t.pan_at(abs)))
                 } else {
                     (tg, (pl, pr))
@@ -482,7 +503,7 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
         }
     }
     if let Some(sb) = &scene_bus {
-        super::spatial::render::finish(&p.spatial, sb, sr, &mut l, &mut r);
+        super::spatial::render::finish(&p.spatial, sb, sr, base, &mut l, &mut r);
     }
     // Bus master: la pila del bastidor y después el fader × la ganancia de salida.
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;
