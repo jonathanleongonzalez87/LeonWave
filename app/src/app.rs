@@ -115,6 +115,27 @@ const PUNCH_PREROLL: f64 = 2.0;
 /// Clave de `Project::ext` donde la sesión guarda su disposición de paneles.
 const LAYOUT_KEY: &str = "ui.layout";
 
+/// Ícono de cada operador en los menús (los que no tienen, dejan el hueco para alinear).
+fn op_icon(id: &str) -> Option<Icon> {
+    Some(match id {
+        "core.wave.crop" => Icon::Crop,
+        "core.wave.delete" | "core.mt.delete_clip" => Icon::Trash,
+        "core.wave.add_marker" => Icon::Marker,
+        "core.wave.new_audio" | "core.mt.add_track" | "core.mt.add_clip" => Icon::Plus,
+        "core.wave.import" => Icon::Import,
+        "core.mt.split" => Icon::Split,
+        "core.wave.normalize" => Icon::Normalize,
+        "core.wave.silence" => Icon::Silence,
+        "core.wave.reverse" => Icon::Reverse,
+        "core.transport.play" => Icon::Play,
+        "core.transport.stop" => Icon::Stop,
+        "core.transport.to_start" => Icon::ToStart,
+        "core.transport.loop" => Icon::Loop,
+        "core.transport.record" => Icon::Record,
+        _ => return None,
+    })
+}
+
 impl LeonWaveApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool, video: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
@@ -1647,11 +1668,8 @@ impl LeonWaveApp {
     fn op_item(&mut self, ui: &mut egui::Ui, id: &str, label: Option<&str>) {
         let Some(op) = self.registry.op(id) else { return };
         let ok = op.poll.as_ref().map(|p| p(&self.project, &self.ctx).is_ok()).unwrap_or(true);
-        let mut b = egui::Button::new(label.unwrap_or(&op.label));
-        if let Some(sc) = op.shortcut {
-            b = b.shortcut_text(sc.label());
-        }
-        let resp = ui.add_enabled(ok, b);
+        let sc = op.shortcut.map(|s| s.label());
+        let resp = theme::menu_item(ui, op_icon(&op.id), label.unwrap_or(&op.label), sc.as_deref(), ok, false);
         let resp = if let Owner::Addon(a) = &op.owner { resp.on_hover_text(format!("Aportado por el addon «{a}»")) } else { resp };
         if resp.clicked() {
             self.requests.push(Request::Invoke(Invocation { op: op.id.clone(), args: json!({}), coalesce: None }));
@@ -1672,62 +1690,62 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
                 if self.ctx.mode == EditMode::Destructive {
-                    if ui.add(egui::Button::new("Nuevo audio")).on_hover_text("Crea un archivo de audio vacío para grabar sobre él o pegar audio").clicked() {
+                    if theme::menu_item(ui, Some(Icon::Plus), "Nuevo audio", None, true, false).on_hover_text("Crea un archivo de audio vacío para grabar sobre él o pegar audio").clicked() {
                         self.requests.push(Request::Invoke(Invocation { op: "core.wave.new_audio".into(), args: json!({}), coalesce: None }));
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar archivo").shortcut_text("Ctrl+S")).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar archivo", Some("Ctrl+S"), true, false).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
                         self.requests.push(Request::SaveFile);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar archivo como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar archivo como...", Some("Ctrl+Shift+S"), true, false).clicked() {
                         self.requests.push(Request::SaveFileAs);
                         ui.close_menu();
                     }
                 } else {
-                    if ui.add(egui::Button::new("Nueva sesión").shortcut_text("Ctrl+N")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Plus), "Nueva sesión", Some("Ctrl+N"), true, false).clicked() {
                         self.requests.push(Request::NewSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Folder), "Abrir sesión...", Some("Ctrl+O"), true, false).clicked() {
                         self.requests.push(Request::OpenSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar sesión").shortcut_text("Ctrl+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar sesión", Some("Ctrl+S"), true, false).clicked() {
                         self.requests.push(Request::SaveSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar sesión como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar sesión como...", Some("Ctrl+Shift+S"), true, false).clicked() {
                         self.requests.push(Request::SaveSessionAs);
                         ui.close_menu();
                     }
                 }
                 ui.separator();
-                if ui.add(egui::Button::new("Importar audio...").shortcut_text(if self.ctx.mode == EditMode::Destructive { "Ctrl+O" } else { "" })).clicked() {
+                if theme::menu_item(ui, Some(Icon::Import), "Importar audio...", Some(if self.ctx.mode == EditMode::Destructive { "Ctrl+O" } else { "" }), true, false).clicked() {
                     self.requests.push(Request::Import);
                     ui.close_menu();
                 }
-                if ui.button(if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV, FLAC, MP3)..." } else { "Exportar mezcla de la sesión (WAV, FLAC, MP3)..." }).clicked() {
+                if theme::menu_item(ui, Some(Icon::Export), if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV, FLAC, MP3)..." } else { "Exportar mezcla de la sesión (WAV, FLAC, MP3)..." }, None, true, false).clicked() {
                     self.requests.push(Request::Export);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Guardar salas de trabajo").clicked() {
+                if theme::menu_item(ui, Some(Icon::Save), "Guardar salas de trabajo", None, true, false).clicked() {
                     self.save_workspaces(now);
                     ui.close_menu();
                 }
-                if ui.button("Salir").clicked() {
+                if theme::menu_item(ui, Some(Icon::Close), "Salir", None, true, false).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
             ui.menu_button(RichText::new("Edición").size(11.5).color(theme::GRAY300), |ui| {
                 let ul = self.history.undo.last().map(|e| format!("Deshacer: {}", e.label)).unwrap_or_else(|| "Deshacer".into());
-                if ui.add_enabled(!self.history.undo.is_empty(), egui::Button::new(ul).shortcut_text("Ctrl+Z")).clicked() {
+                if theme::menu_item(ui, Some(Icon::Undo), &ul, Some("Ctrl+Z"), !self.history.undo.is_empty(), false).clicked() {
                     self.requests.push(Request::Undo);
                     ui.close_menu();
                 }
                 let rl = self.history.redo.last().map(|e| format!("Rehacer: {}", e.label)).unwrap_or_else(|| "Rehacer".into());
-                if ui.add_enabled(!self.history.redo.is_empty(), egui::Button::new(rl).shortcut_text("Ctrl+Shift+Z")).clicked() {
+                if theme::menu_item(ui, Some(Icon::Redo), &rl, Some("Ctrl+Shift+Z"), !self.history.redo.is_empty(), false).clicked() {
                     self.requests.push(Request::Redo);
                     ui.close_menu();
                 }
@@ -1735,7 +1753,7 @@ impl LeonWaveApp {
                 self.op_item(ui, "core.wave.crop", None);
                 self.op_item(ui, "core.wave.delete", None);
                 self.op_item(ui, "core.wave.add_marker", None);
-                if ui.button("Seleccionar todo").clicked() {
+                if theme::menu_item(ui, Some(Icon::Select), "Seleccionar todo", None, true, false).clicked() {
                     let d = self.content_len();
                     self.ctx.selection = (0.0, d);
                     ui.close_menu();
@@ -1764,17 +1782,17 @@ impl LeonWaveApp {
             ui.menu_button(RichText::new("Vista").size(11.5).color(theme::GRAY300), |ui| {
                 for i in 0..self.workspaces.len() {
                     let name = self.workspaces[i].name.clone();
-                    if ui.add(egui::Button::new(name).selected(i == self.active_ws).shortcut_text(if i < 6 { format!("Ctrl+{}", i + 1) } else { String::new() })).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Maximize), &name, Some(&if i < 6 { format!("Ctrl+{}", i + 1) } else { String::new() }), true, i == self.active_ws).clicked() {
                         self.set_workspace(i, now);
                         ui.close_menu();
                     }
                 }
                 ui.separator();
-                if ui.button("Nueva sala desde la actual").clicked() {
+                if theme::menu_item(ui, Some(Icon::Plus), "Nueva sala desde la actual", None, true, false).clicked() {
                     self.duplicate_ws(now);
                     ui.close_menu();
                 }
-                if ui.button("Restablecer salas predefinidas").clicked() {
+                if theme::menu_item(ui, Some(Icon::Swap), "Restablecer salas predefinidas", None, true, false).clicked() {
                     let user: Vec<Workspace> = self.workspaces.iter().filter(|w| !w.builtin).cloned().collect();
                     self.workspaces = workspaces::presets();
                     self.workspaces.extend(user);
@@ -1784,7 +1802,7 @@ impl LeonWaveApp {
                 }
             });
             ui.menu_button(RichText::new("Transporte").size(11.5).color(theme::GRAY300), |ui| {
-                if ui.button("Dispositivos de audio…").on_hover_text("Elige la salida y la entrada de audio y el tamaño de buffer").clicked() {
+                if theme::menu_item(ui, Some(Icon::Mixer), "Dispositivos de audio…", None, true, false).on_hover_text("Elige la salida y la entrada de audio y el tamaño de buffer").clicked() {
                     self.audio_win = Some((crate::core::audio::list_devices(), self.audio_prefs.clone(), String::new()));
                     ui.close_menu();
                 }
@@ -1794,13 +1812,13 @@ impl LeonWaveApp {
                 }
             });
             ui.menu_button(RichText::new("Addons").size(11.5).color(theme::GRAY300), |ui| {
-                if ui.button("Abrir gestor de addons (sala Pruebas y Scripting)").clicked() {
+                if theme::menu_item(ui, Some(Icon::Puzzle), "Abrir gestor de addons (sala Pruebas y Scripting)", None, true, false).clicked() {
                     if let Some(i) = self.workspaces.iter().position(|w| w.name.starts_with("Pruebas")) {
                         self.set_workspace(i, now);
                     }
                     ui.close_menu();
                 }
-                if ui.button("Recargar carpeta de addons").clicked() {
+                if theme::menu_item(ui, Some(Icon::Swap), "Recargar carpeta de addons", None, true, false).clicked() {
                     self.requests.push(Request::Addon(AddonAction::Reload));
                     ui.close_menu();
                 }

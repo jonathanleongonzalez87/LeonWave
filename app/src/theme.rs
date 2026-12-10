@@ -160,6 +160,11 @@ pub enum Icon {
     Terminal,
     Spectrum,
     Bolt,
+    Save,
+    Import,
+    Export,
+    Trash,
+    Marker,
 }
 
 fn map(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -363,6 +368,28 @@ pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
                 line(p, r, &[(x, 21.), (x, 21. - h)], Stroke::new(2.2, c));
             }
         }
+        Icon::Save => {
+            closed(p, r, &[(4., 4.), (17., 4.), (20., 7.), (20., 20.), (4., 20.)], s);
+            closed(p, r, &[(8., 4.), (8., 9.), (15., 9.), (15., 4.)], s);
+            closed(p, r, &[(7., 20.), (7., 14.), (17., 14.), (17., 20.)], s);
+        }
+        Icon::Import | Icon::Export => {
+            let up = matches!(icon, Icon::Export);
+            line(p, r, &[(12., 3.), (12., 15.)], s);
+            line(p, r, &[(7., if up { 8. } else { 10. }), (12., if up { 3. } else { 15. }), (17., if up { 8. } else { 10. })], s);
+            line(p, r, &[(4., 15.), (4., 20.), (20., 20.), (20., 15.)], s);
+        }
+        Icon::Trash => {
+            line(p, r, &[(4., 7.), (20., 7.)], s);
+            line(p, r, &[(9., 7.), (9., 4.), (15., 4.), (15., 7.)], s);
+            closed(p, r, &[(6., 7.), (7., 20.), (17., 20.), (18., 7.)], s);
+            line(p, r, &[(10., 11.), (10., 17.)], s);
+            line(p, r, &[(14., 11.), (14., 17.)], s);
+        }
+        Icon::Marker => {
+            line(p, r, &[(6., 3.), (6., 21.)], s);
+            closed(p, r, &[(6., 4.), (19., 4.), (15., 8.), (19., 12.), (6., 12.)], s);
+        }
         Icon::Bolt => closed(p, r, &[(13., 2.), (5., 13.), (11., 13.), (10., 22.), (19., 10.), (13., 10.)], s),
         Icon::Puzzle => {
             closed(p, r, &[(4., 8.), (9., 8.), (9., 5.), (13., 5.), (13., 8.), (18., 8.), (18., 12.), (21., 12.), (21., 16.), (18., 16.), (18., 20.), (4., 20.)], s);
@@ -391,6 +418,30 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool, color: 
     let c = if active || resp.hovered() { if active { color } else { CREAM } } else { color };
     paint_icon(p, rect.shrink(7.0), icon, c);
     resp.on_hover_text(tooltip)
+}
+
+/// Fila de menú con ícono a la izquierda (el hueco se reserva aunque no haya ícono, para alinear) y atajo a la derecha.
+pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, shortcut: Option<&str>, enabled: bool, selected: bool) -> Response {
+    let col = if enabled { CREAM } else { with_a(GRAY300, 0.5) };
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), col);
+    let sc = shortcut.filter(|s| !s.is_empty()).map(|s| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(10.5), GRAY300));
+    let need = 28.0 + g.size().x + sc.as_ref().map(|s| 28.0 + s.size().x).unwrap_or(0.0) + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(need.max(ui.available_width()), 22.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, CornerRadius::same(4), with_a(ORANGE, 0.18));
+    } else if resp.hovered() && enabled {
+        p.rect_filled(rect, CornerRadius::same(4), GRAPHITE700);
+    }
+    if let Some(i) = icon {
+        let ic = if !enabled { with_a(GRAY300, 0.4) } else if selected || resp.hovered() { ORANGE } else { GRAY300 };
+        paint_icon(p, Rect::from_center_size(pos2(rect.min.x + 14.0, rect.center().y), vec2(14.0, 14.0)), i, ic);
+    }
+    p.galley(pos2(rect.min.x + 28.0, rect.center().y - g.size().y / 2.0), g, col);
+    if let Some(s) = sc {
+        p.galley(pos2(rect.max.x - 8.0 - s.size().x, rect.center().y - s.size().y / 2.0), s, GRAY300);
+    }
+    resp
 }
 
 /// Botón pequeño de ícono para cabeceras de área (20×20).
