@@ -1,4 +1,4 @@
-//! Efectos reales del Bastidor (Issue #4): EQ paramétrico, compresor y limitador.
+//! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor y limitador.
 //!
 //! La cadena se procesa sobre la mezcla ya hecha (después de las pistas y antes del fader master),
 //! con la misma función en la reproducción y en la exportación: ambos dan el mismo resultado.
@@ -7,6 +7,9 @@
 //!   7 bandas: pasa altos, estante grave, 3 de campana, estante agudo y pasa bajos.
 //! - Compresor: de alimentación hacia adelante, detector de pico enlazado en estéreo, rodilla suave
 //!   y suavizado del envolvente en dB con constantes de tiempo de ataque y liberación (63 %).
+//! - Puerta / expansor: detector de pico sostenido (máximo de las últimas `hold` muestras, así un
+//!   seno no la hace castañetear en los cruces por cero). La puerta abre sobre el umbral y cierra
+//!   bajo umbral − histéresis; el expansor baja (umbral − nivel)·(ratio − 1) dB. Ambos con tope `range`.
 //! - Limitador: va siempre al final del bus master (después del fader y de la ganancia de salida),
 //!   así el techo es de verdad el pico máximo de lo que sale. Mira hacia adelante (lookahead):
 //!   la ganancia baja en rampa antes de que llegue el pico y el techo se cumple muestra a muestra.
@@ -162,10 +165,64 @@ impl Default for LimiterParams {
     }
 }
 
+/// Puerta (abre o cierra con histéresis) o expansor hacia abajo (atenúa en proporción).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    Gate,
+    Expander,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GateParams {
+    pub mode: GateMode,
+    /// Nivel (pico, dBFS) sobre el que la puerta abre.
+    pub threshold_db: f32,
+    /// Puerta: cierra cuando el nivel baja de `umbral − histéresis` (evita que tiemble en el borde).
+    pub hysteresis_db: f32,
+    /// Atenuación máxima (dB): 80 ≈ silencio.
+    pub range_db: f32,
+    /// Expansor: dB de atenuación por cada dB bajo el umbral, más uno (2 = 1:2).
+    pub ratio: f32,
+    /// Constantes de tiempo (63 %) de apertura y de cierre, en ms.
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    /// Cuánto se sostiene el pico del detector antes de dejar cerrar (ms).
+    pub hold_ms: f32,
+}
+
+pub const GATE_THRESHOLD_RANGE: (f32, f32) = (-80.0, 0.0);
+pub const GATE_HYSTERESIS_RANGE: (f32, f32) = (0.0, 12.0);
+pub const GATE_RANGE_RANGE: (f32, f32) = (0.0, 80.0);
+pub const GATE_RATIO_RANGE: (f32, f32) = (1.0, 10.0);
+pub const GATE_ATTACK_RANGE: (f32, f32) = (0.05, 50.0);
+pub const GATE_RELEASE_RANGE: (f32, f32) = (5.0, 2_000.0);
+pub const GATE_HOLD_RANGE: (f32, f32) = (0.0, 500.0);
+
+impl Default for GateParams {
+    fn default() -> Self {
+        GateParams { mode: GateMode::Gate, threshold_db: -50.0, hysteresis_db: 4.0, range_db: 40.0, ratio: 2.0, attack_ms: 1.0, release_ms: 100.0, hold_ms: 50.0 }
+    }
+}
+
+impl GateParams {
+    /// Atenuación objetivo (dB, ≥ 0) del expansor para un nivel `x` dB.
+    pub fn expander_db(&self, x: f64) -> f64 {
+        let under = self.threshold_db as f64 - x;
+        if under <= 0.0 {
+            0.0
+        } else {
+            (under * (self.ratio as f64 - 1.0).max(0.0)).min(self.range_db as f64)
+        }
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FxParams {
+    /// Puerta de ruido o expansor hacia abajo.
+    Gate(GateParams),
     Eq(EqParams),
     Comp(CompParams),
     /// Limitador con lookahead: se procesa siempre al final del bus master.
@@ -186,7 +243,9 @@ impl FxParams {
     /// Parámetros por defecto según el nombre de un efecto (sesiones guardadas antes del Issue #4).
     pub fn from_name(name: &str) -> FxParams {
         let n = name.to_lowercase();
-        if n.contains("eq") {
+        if n.contains("puerta") || n.contains("gate") || n.contains("expans") {
+            FxParams::Gate(GateParams::default())
+        } else if n.contains("eq") {
             FxParams::Eq(EqParams::default())
         } else if n.contains("compres") {
             FxParams::Comp(CompParams::default())
@@ -218,6 +277,16 @@ impl FxParams {
                 c.release_ms = clampf(c.release_ms, COMP_RELEASE_RANGE, 120.0);
                 c.knee_db = clampf(c.knee_db, COMP_KNEE_RANGE, 6.0);
                 c.makeup_db = clampf(c.makeup_db, COMP_MAKEUP_RANGE, 0.0);
+            }
+            FxParams::Gate(g) => {
+                let d = GateParams::default();
+                g.threshold_db = clampf(g.threshold_db, GATE_THRESHOLD_RANGE, d.threshold_db);
+                g.hysteresis_db = clampf(g.hysteresis_db, GATE_HYSTERESIS_RANGE, d.hysteresis_db);
+                g.range_db = clampf(g.range_db, GATE_RANGE_RANGE, d.range_db);
+                g.ratio = clampf(g.ratio, GATE_RATIO_RANGE, d.ratio);
+                g.attack_ms = clampf(g.attack_ms, GATE_ATTACK_RANGE, d.attack_ms);
+                g.release_ms = clampf(g.release_ms, GATE_RELEASE_RANGE, d.release_ms);
+                g.hold_ms = clampf(g.hold_ms, GATE_HOLD_RANGE, d.hold_ms);
             }
             FxParams::Limiter(lp) => {
                 lp.ceiling_db = clampf(lp.ceiling_db, LIM_CEILING_RANGE, -1.0);
@@ -251,6 +320,10 @@ impl FxParams {
                 }
             }
             FxParams::Comp(c) => format!("{:.1}:1 · Umbral {:.0} dB · {:.0}/{:.0} ms", c.ratio, c.threshold_db, c.attack_ms, c.release_ms),
+            FxParams::Gate(g) => match g.mode {
+                GateMode::Gate => format!("Puerta · Umbral {:.0} dB · Rango {:.0} dB", g.threshold_db, g.range_db),
+                GateMode::Expander => format!("Expansor 1:{:.1} · Umbral {:.0} dB", g.ratio, g.threshold_db),
+            },
             FxParams::Limiter(lp) => format!("Techo {:.1} dBFS · {:.1}/{:.0} ms", lp.ceiling_db, lp.lookahead_ms, lp.release_ms),
             FxParams::Denoise => "Pendiente: aún no procesa el audio".into(),
         }
@@ -407,6 +480,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
             && match &s.params {
                 FxParams::Eq(eq) => !eq.is_neutral(),
                 FxParams::Comp(_) | FxParams::Limiter(_) => true,
+                FxParams::Gate(g) => g.range_db > 0.0,
                 FxParams::Denoise => false,
             }
     })
@@ -440,6 +514,63 @@ pub fn comp_process(c: &CompParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (V
         let g = super::dsp::db_to_lin(makeup - env) as f32;
         l[i] *= g;
         r[i] *= g;
+        log.push(env as f32);
+    }
+    log.finish()
+}
+
+/// Muestras que sostiene el detector de la puerta (al menos 1).
+pub fn gate_hold(g: &GateParams, sr: f64) -> usize {
+    ((g.hold_ms as f64 / 1000.0) * sr).round().max(1.0) as usize
+}
+
+/// Puerta de ruido / expansor hacia abajo, enlazado en estéreo. Devuelve la atenuación por bloque.
+///
+/// Detector: el pico más alto de las últimas `hold` + 1 muestras (máximo deslizante). Eso es a la
+/// vez el «hold» (tras el último pico la puerta sigue abierta `hold` muestras) y lo que evita que un
+/// seno grave la haga abrir y cerrar en cada cruce por cero. La atenuación se suaviza en dB con
+/// la constante de apertura (`attack`) o de cierre (`release`). Empieza abierta.
+pub fn gate_process(g: &GateParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (Vec<f32>, f32) {
+    use std::collections::VecDeque;
+    let n = l.len().min(r.len());
+    let hold = gate_hold(g, sr);
+    let (ca, cr) = (time_coef(g.attack_ms, sr), time_coef(g.release_ms, sr));
+    let (t, t_close, range) = (g.threshold_db as f64, (g.threshold_db - g.hysteresis_db) as f64, g.range_db as f64);
+    // Máximo deslizante: (índice, pico) con picos decrecientes desde el frente.
+    let mut maxs: VecDeque<(usize, f32)> = VecDeque::with_capacity(hold + 1);
+    let mut open = true;
+    let mut env = 0.0f64;
+    let mut log = GrLog::new(n);
+    for i in 0..n {
+        let pk = l[i].abs().max(r[i].abs());
+        while maxs.back().is_some_and(|&(_, v)| v <= pk) {
+            maxs.pop_back();
+        }
+        maxs.push_back((i, pk));
+        // Ventana [i − hold, i]: tras el último pico, `hold` muestras más abierta.
+        while maxs.front().is_some_and(|&(j, _)| j + hold < i) {
+            maxs.pop_front();
+        }
+        let det = maxs.front().map_or(0.0, |&(_, v)| v) as f64;
+        let level = 20.0 * det.max(1e-12).log10();
+        let target = match g.mode {
+            GateMode::Gate => {
+                // Con menos de una ventana vista el detector no sabe si hay silencio: no cierra
+                // (un seno que empieza en cero no debe cerrarla en sus primeras muestras).
+                if open && level < t_close && i >= hold {
+                    open = false;
+                } else if !open && level >= t {
+                    open = true;
+                }
+                if open { 0.0 } else { range }
+            }
+            GateMode::Expander => g.expander_db(level),
+        };
+        let k = if target < env { ca } else { cr };
+        env = k * env + (1.0 - k) * target;
+        let gain = super::dsp::db_to_lin(-env) as f32;
+        l[i] *= gain;
+        r[i] *= gain;
         log.push(env as f32);
     }
     log.finish()
@@ -517,6 +648,10 @@ pub fn process_chain(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) ->
     let mut rep = FxReport::default();
     for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
         match &s.params {
+            FxParams::Gate(gp) => {
+                let (gr_db, max_db) = gate_process(gp, sr, l, r);
+                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
+            }
             FxParams::Eq(eq) => eq_process(eq, sr, l, r),
             FxParams::Comp(c) => {
                 let (gr_db, max_db) = comp_process(c, sr, l, r);

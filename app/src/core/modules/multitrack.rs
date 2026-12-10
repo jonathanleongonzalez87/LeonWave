@@ -445,8 +445,10 @@ impl Addon for MultitrackModule {
         // Parámetros de un efecto. EQ: {"slot", "band", "on"?, "freq"?, "gain_db"?, "q"?}.
         // Compresor: {"slot", "threshold_db"?, "ratio"?, "attack_ms"?, "release_ms"?, "knee_db"?, "makeup_db"?}.
         // Limitador: {"slot", "ceiling_db"?, "lookahead_ms"?, "release_ms"?}.
+        // Puerta: {"slot", "mode"? ("gate" | "expander"), "threshold_db"?, "hysteresis_db"?, "range_db"?,
+        //          "ratio"?, "attack_ms"?, "release_ms"?, "hold_ms"?}.
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
-            use crate::core::fx::FxParams;
+            use crate::core::fx::{FxParams, GateMode};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
             let num = |k: &str| f(a, k).filter(|v| v.is_finite()).map(|v| v as f32);
@@ -474,6 +476,19 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
+                FxParams::Gate(gp) => {
+                    match s(a, "mode") {
+                        Some("gate") => gp.mode = GateMode::Gate,
+                        Some("expander") => gp.mode = GateMode::Expander,
+                        Some(m) => return Err(format!("modo de puerta desconocido: {m}")),
+                        None => {}
+                    }
+                    for (k, dst) in [("threshold_db", &mut gp.threshold_db), ("hysteresis_db", &mut gp.hysteresis_db), ("range_db", &mut gp.range_db), ("ratio", &mut gp.ratio), ("attack_ms", &mut gp.attack_ms), ("release_ms", &mut gp.release_ms), ("hold_ms", &mut gp.hold_ms)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
                 FxParams::Limiter(lp) => {
                     for (k, dst) in [("ceiling_db", &mut lp.ceiling_db), ("lookahead_ms", &mut lp.lookahead_ms), ("release_ms", &mut lp.release_ms)] {
                         if let Some(v) = num(k) {
@@ -488,13 +503,14 @@ impl Addon for MultitrackModule {
         }).category("Efectos"))?;
 
         r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
-            use crate::core::fx::{CompParams, EqParams, FxParams, LimiterParams};
+            use crate::core::fx::{CompParams, EqParams, FxParams, GateParams, LimiterParams};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
             slot.params = match slot.params {
                 FxParams::Eq(_) => FxParams::Eq(EqParams::default()),
                 FxParams::Comp(_) => FxParams::Comp(CompParams::default()),
                 FxParams::Limiter(_) => FxParams::Limiter(LimiterParams::default()),
+                FxParams::Gate(_) => FxParams::Gate(GateParams::default()),
                 FxParams::Denoise => FxParams::Denoise,
             };
             Ok(format!("{}: valores por defecto", slot.name))
