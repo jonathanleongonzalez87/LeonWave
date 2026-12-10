@@ -16,6 +16,13 @@ pub struct SceneDto {
     env: EnvDto,
     listener: [f32; 3],
     listener_yaw: f32,
+    /// Automatización de la posición del oyente (Issue #131); las sesiones anteriores no la tienen.
+    #[serde(default)]
+    listener_x_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    listener_y_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    listener_yaw_env: Vec<(f64, f32)>,
     curve: String,
     curve_k: f32,
     min_dist: f32,
@@ -71,6 +78,9 @@ pub fn scene_to_dto(s: &Scene) -> SceneDto {
         env: EnvDto { name: e.name.clone(), size: e.size, rt60: e.rt60, predelay_ms: e.predelay_ms, diffusion: e.diffusion, width: e.width, modulation: e.modulation, openness: e.openness, late: e.late },
         listener: s.listener.pos,
         listener_yaw: s.listener.yaw_deg,
+        listener_x_env: s.listener.x_env.nodes.clone(),
+        listener_y_env: s.listener.y_env.nodes.clone(),
+        listener_yaw_env: s.listener.yaw_env.nodes.clone(),
         curve: s.curve.id().into(),
         curve_k: s.curve_k,
         min_dist: s.min_dist,
@@ -101,7 +111,13 @@ pub fn scene_from_dto(d: &SceneDto) -> Result<Scene, String> {
             openness: num(e.openness, 0.0, 1.0, 0.0),
             late: num(e.late, 0.0, 2.0, 1.0),
         },
-        listener: Listener { pos: coord(d.listener), yaw_deg: num(d.listener_yaw, -180.0, 180.0, 0.0) },
+        listener: Listener {
+            pos: coord(d.listener),
+            yaw_deg: num(d.listener_yaw, -180.0, 180.0, 0.0),
+            x_env: Env::sanitize(&d.listener_x_env, -MAX_COORD, MAX_COORD),
+            y_env: Env::sanitize(&d.listener_y_env, -MAX_COORD, MAX_COORD),
+            yaw_env: Env::sanitize(&d.listener_yaw_env, -super::MAX_YAW_UNWRAPPED, super::MAX_YAW_UNWRAPPED),
+        },
         curve: DistanceCurve::from_id(&d.curve).unwrap_or_default(),
         curve_k: num(d.curve_k, 0.0, 4.0, 1.0),
         min_dist,

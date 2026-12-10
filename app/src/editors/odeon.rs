@@ -189,7 +189,7 @@ fn properties(ui: &mut egui::Ui, cx: &mut EditorCx, sel_src: Option<u32>) {
         let tid = t.id;
         theme::section(ui, &format!("Fuente · {}", t.name.chars().take(18).collect::<String>()));
         let q = s.pos_at(now);
-        let rel = relation(q, &sc.listener);
+        let rel = relation(q, &sc.listener.at(now));
         let auto = if s.automated() { " (en el cabezal)" } else { "" };
         src_num(ui, cx, tid, "x", "X", &format!("Metros a la derecha (+) o izquierda (−){auto}"), q[0], -500.0..=500.0, 0.05, " m");
         src_num(ui, cx, tid, "y", "Y", &format!("Metros adelante (+) o atrás (−){auto}"), q[1], -500.0..=500.0, 0.05, " m");
@@ -222,12 +222,24 @@ fn properties(ui: &mut egui::Ui, cx: &mut EditorCx, sel_src: Option<u32>) {
     } else {
         theme::section(ui, "Oyente");
         let l = &sc.listener;
-        num(ui, cx, "X", "Metros a la derecha (+) o izquierda (−)", l.pos[0], -500.0..=500.0, 0.05, " m", 2, "core.odeon.set_listener", json!({"field": "x"}));
-        num(ui, cx, "Y", "Metros adelante (+) o atrás (−)", l.pos[1], -500.0..=500.0, 0.05, " m", 2, "core.odeon.set_listener", json!({"field": "y"}));
+        let q = l.pos_at(now);
+        let auto = if l.automated() { " (en el cabezal)" } else { "" };
+        num(ui, cx, "X", &format!("Metros a la derecha (+) o izquierda (−){auto}"), q[0], -500.0..=500.0, 0.05, " m", 2, "core.odeon.set_listener", json!({"field": "x"}));
+        num(ui, cx, "Y", &format!("Metros adelante (+) o atrás (−){auto}"), q[1], -500.0..=500.0, 0.05, " m", 2, "core.odeon.set_listener", json!({"field": "y"}));
         if adv {
             num(ui, cx, "Z (altura)", "Altura de los oídos en metros (1,6 m de pie, 1,2 m sentado)", l.pos[2], -50.0..=50.0, 0.05, " m", 2, "core.odeon.set_listener", json!({"field": "z"}));
         }
-        num(ui, cx, "Orientación", "Hacia dónde mira el oyente: 0° = adelante (+Y), 90° = derecha", l.yaw_deg, -180.0..=180.0, 1.0, "°", 0, "core.odeon.set_listener", json!({"field": "yaw"}));
+        num(ui, cx, "Orientación", &format!("Hacia dónde mira el oyente: 0° = adelante (+Y), 90° = derecha{auto}"), l.yaw_at(now), -180.0..=180.0, 1.0, "°", 0, "core.odeon.set_listener", json!({"field": "yaw"}));
+        ui.add_space(4.0);
+        let automated = l.automated();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(egui::RichText::new("Fijar posición en el cabezal").size(11.0)).on_hover_text("Guarda la posición y la orientación actuales del oyente como nodo en el cabezal. Con dos o más nodos, el oyente se mueve y gira al reproducir").clicked() {
+                cx.invoke("core.odeon.key_pos", json!({"listener": true}));
+            }
+            if automated && ui.button(egui::RichText::new("Borrar automatización").size(11.0)).on_hover_text("Quita los nodos de posición y orientación; el oyente queda como está en el cabezal").clicked() {
+                cx.invoke("core.odeon.clear_pos_auto", json!({"listener": true}));
+            }
+        });
     }
 
     ui.add_space(8.0);

@@ -194,7 +194,11 @@ fn ortho(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, plane: Plane, sel_src
     let id = ui.id().with(("odeon-ortho", cx.area_id, plane, quad));
     let bg = ui.interact(rect, id, Sense::click_and_drag());
     let sc = cx.project.spatial.clone();
-    let lis = sc.listener.clone();
+    let now = cx.ctx.playhead;
+    let len = cx.project.session_len();
+    // El oyente en el cabezal (con automatización, se mueve al reproducir).
+    let lis_auto = sc.listener.clone();
+    let lis = lis_auto.at(now);
     let (lu, lv) = plane.uv(lis.pos);
     // Encuadre inicial (y con doble clic): la sala, el oyente y las fuentes, enteros.
     let home = {
@@ -291,18 +295,25 @@ fn ortho(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, plane: Plane, sel_src
         p.text(rect.center_top() + vec2(0.0, 8.0), Align2::CENTER_TOP, "Escena en bypass", FontId::proportional(11.0), theme::AMBER);
     }
 
-    // Oyente: círculo y, si se ve en el plano, hacia dónde mira.
-    let lp = v.to_screen(lu, lv);
-    let yaw = lis.yaw_deg.to_radians();
-    let (du, dv) = plane.uv([yaw.sin(), yaw.cos(), 0.0]);
-    let lsel = cx.ctx.spatial_listener || sel_src.is_none();
-    if du.hypot(dv) > 0.2 {
-        p.line_segment([lp, lp + vec2(du, -dv) * 16.0], Stroke::new(2.5_f32, theme::CREAM));
+    // Oyente: trayectoria si está automatizado, círculo y, si se ve en el plano, hacia dónde mira.
+    if lis_auto.automated() {
+        let pts: Vec<Pos2> = (0..=120)
+            .map(|k| plane.uv(lis_auto.pos_at(len * k as f64 / 120.0)))
+            .map(|(a, b)| v.to_screen(a, b))
+            .collect();
+        p.add(egui::Shape::dashed_line(&pts, Stroke::new(1.0_f32, theme::cream_a(0.45)), 5.0, 3.0));
     }
-    p.circle_filled(lp, 9.0, theme::SURFACE);
-    p.circle_stroke(lp, 9.0, Stroke::new(if lsel { 2.5_f32 } else { 1.5 }, if lsel { theme::ORANGE } else { theme::CREAM }));
+    let lp = v.to_screen(lu, lv);
+    let lsel = cx.ctx.spatial_listener || sel_src.is_none();
+    // Cámara de Blender mirando hacia donde mira el oyente, de tamaño fijo en pantalla.
+    let shape = camera_shape(lis.pos, add(lis.pos, look_dir(lis.yaw_deg)), 26.0 / v.scale);
+    let to = |w: V3| {
+        let (a, b) = plane.uv(w);
+        Some(v.to_screen(a, b))
+    };
+    let lmid = draw_camera(&p, &shape, to, theme::CREAM, lsel, 1.0).unwrap_or(lp);
     let lr = ui
-        .interact(Rect::from_center_size(lp, vec2(22.0, 22.0)), id.with("listener"), Sense::click_and_drag())
+        .interact(Rect::from_two_pos(lp, lmid).expand(11.0), id.with("listener"), Sense::click_and_drag())
         .on_hover_text(format!("Oyente · {:.2}, {:.2}, {:.2} m · mira a {:.0}°\nArrastra para moverlo", lis.pos[0], lis.pos[1], lis.pos[2], lis.yaw_deg));
     if lr.clicked() || lr.drag_started() {
         cx.ctx.spatial_listener = true;
@@ -318,8 +329,6 @@ fn ortho(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, plane: Plane, sel_src
     }
 
     // Fuentes, en su posición del cabezal (con automatización, la trayectoria).
-    let now = cx.ctx.playhead;
-    let len = cx.project.session_len();
     for it in items(cx.project) {
         let col = it.col;
         if it.src.automated() {
@@ -488,6 +497,80 @@ impl Camera {
     }
 }
 
+/// Ícono de cámara de Blender para el oyente (Issue #131): pirámide con el vértice en `at`, la boca
+/// hacia `target` y un triángulo «arriba» sobre la boca. `size` = profundidad en metros.
+#[derive(Clone, Copy, Debug)]
+pub struct CamShape {
+    pub apex: V3,
+    /// Esquinas de la boca: abajo-izq., abajo-der., arriba-der., arriba-izq.
+    pub base: [V3; 4],
+    pub up: [V3; 3],
+}
+
+pub fn camera_shape(at: V3, target: V3, size: f32) -> CamShape {
+    let d = sub(target, at);
+    let f = if dot(d, d) < 1e-8 { [0.0, 1.0, 0.0] } else { norm(d) };
+    let side = cross(f, [0.0, 0.0, 1.0]);
+    // Mirando derecho arriba o abajo, «derecha» es +x.
+    let r = if dot(side, side) < 1e-6 { [1.0, 0.0, 0.0] } else { norm(side) };
+    let u = cross(r, f);
+    let c = add(at, mul(f, size));
+    let (hw, hh) = (size * 0.55, size * 0.36);
+    let pt = |x: f32, y: f32| add(c, add(mul(r, x), mul(u, y)));
+    let gap = hh * 1.15;
+    CamShape { apex: at, base: [pt(-hw, -hh), pt(hw, -hh), pt(hw, hh), pt(-hw, hh)], up: [pt(-hw * 0.6, gap), pt(hw * 0.6, gap), pt(0.0, gap + hw * 0.55)] }
+}
+
+/// Dibuja la cámara con la proyección dada; devuelve el centro de la boca en pantalla (o `None`
+/// si alguna parte no se puede proyectar, p. ej. detrás de la cámara 3D).
+fn draw_camera(p: &egui::Painter, s: &CamShape, proj: impl Fn(V3) -> Option<Pos2>, col: Color32, selected: bool, alpha: f32) -> Option<Pos2> {
+    let apex = proj(s.apex)?;
+    let base: Vec<Pos2> = s.base.iter().map(|w| proj(*w)).collect::<Option<_>>()?;
+    let up: Vec<Pos2> = s.up.iter().map(|w| proj(*w)).collect::<Option<_>>()?;
+    let line = if selected { Stroke::new(2.0_f32, theme::ORANGE) } else { Stroke::new(1.5_f32, theme::with_a(col, 0.95 * alpha)) };
+    // Caras apenas teñidas: se lee como un volumen sin tapar lo de atrás. Una cara vista de canto
+    // (área casi nula en pantalla) no se rellena: egui la dibujaría con picos.
+    let fill = |pts: Vec<Pos2>, c: Color32| {
+        if polygon_area(&pts) > 4.0 {
+            p.add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
+        }
+    };
+    for k in 0..4 {
+        fill(vec![apex, base[k], base[(k + 1) % 4]], theme::with_a(col, 0.12 * alpha));
+    }
+    // Aristas sueltas, no un camino cerrado: vista de canto, la boca es una línea que va y vuelve, y
+    // las uniones de un camino cerrado harían picos enormes.
+    for k in 0..4 {
+        p.line_segment([base[k], base[(k + 1) % 4]], line);
+    }
+    for c in &base {
+        p.line_segment([apex, *c], line);
+    }
+    // Visto de canto, el triángulo «arriba» es una raya: se dibuja como línea.
+    if polygon_area(&up) > 4.0 {
+        fill(up, theme::with_a(if selected { theme::ORANGE } else { col }, 0.9 * alpha));
+    } else {
+        for k in 0..3 {
+            p.line_segment([up[k], up[(k + 1) % 3]], line);
+        }
+    }
+    p.circle_filled(apex, 2.5, theme::with_a(col, alpha));
+    let c = base.iter().fold(Vec2::ZERO, |m, q| m + q.to_vec2()) / 4.0;
+    Some(c.to_pos2())
+}
+
+/// Hacia dónde mira el oyente (unitario, horizontal): 0° = +y, 90° = +x.
+pub fn look_dir(yaw_deg: f32) -> V3 {
+    let y = yaw_deg.to_radians();
+    [y.sin(), y.cos(), 0.0]
+}
+
+/// Área (px²) de un polígono en pantalla.
+fn polygon_area(pts: &[Pos2]) -> f32 {
+    let n = pts.len();
+    (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum::<f32>().abs() * 0.5
+}
+
 fn line3(p: &egui::Painter, cam: &Camera, a: V3, b: V3, s: Stroke) {
     if let Some(seg) = cam.segment(a, b) {
         p.line_segment(seg, s);
@@ -579,9 +662,16 @@ fn persp(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, sel_src: Option<u32>,
     }
 
     // Objetos (oyente y fuentes), de lejos a cerca.
-    let lis = sc.listener.clone();
     let now = cx.ctx.playhead;
     let len = cx.project.session_len();
+    let lis_auto = sc.listener.clone();
+    let lis = lis_auto.at(now);
+    if lis_auto.automated() {
+        let pts: Vec<V3> = (0..=120).map(|i| lis_auto.pos_at(len * i as f64 / 120.0)).collect();
+        for wnd in pts.windows(2) {
+            line3(&p, &cam, wnd[0], wnd[1], Stroke::new(1.0_f32, theme::cream_a(0.45)));
+        }
+    }
     let its = items(cx.project);
     enum Obj {
         Listener,
@@ -619,12 +709,20 @@ fn persp(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, sel_src: Option<u32>,
             p.circle_filled(fp, (radius([pt[0], pt[1], 0.0]) * 0.45).max(2.0), Color32::from_black_alpha(120));
         }
         let rad = radius(pt);
+        // Centro visible del objeto (en una fuente, el medio de la cámara): zona de clic.
+        let mut body = sp;
         match &o {
             Obj::Listener => {
-                let yaw = lis.yaw_deg.to_radians();
-                line3(&p, &cam, pt, add(pt, [yaw.sin() * 0.6, yaw.cos() * 0.6, 0.0]), Stroke::new(2.5_f32, theme::CREAM));
-                p.circle_filled(sp, rad, theme::SURFACE);
-                p.circle_stroke(sp, rad, Stroke::new(if selected { 2.5_f32 } else { 1.5 }, if selected { theme::ORANGE } else { theme::CREAM }));
+                // Cámara de Blender mirando hacia donde mira el oyente; su tamaño acompaña al de
+                // las fuentes.
+                let size = rad * 2.4 * cam.depth(pt).max(NEAR) / cam.fl;
+                let shape = camera_shape(pt, add(pt, look_dir(lis.yaw_deg)), size);
+                match draw_camera(&p, &shape, |w| cam.project(w), theme::CREAM, selected, 1.0) {
+                    Some(m) => body = m,
+                    None => {
+                        p.circle_stroke(sp, rad, Stroke::new(1.5_f32, theme::CREAM));
+                    }
+                }
             }
             Obj::Src(_) => {
                 if let (true, Some(lp)) = (selected, lp) {
@@ -642,8 +740,8 @@ fn persp(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, sel_src: Option<u32>,
             }
         }
         p.text(sp + vec2(rad + 4.0, 0.0), Align2::LEFT_CENTER, &name, FontId::proportional(10.5), theme::cream_a(0.9 * a));
-        let hit = rad.max(10.0) * 2.0;
-        let r = ui.interact(Rect::from_center_size(sp, vec2(hit, hit)), oid, Sense::click_and_drag()).on_hover_text(format!("{name} · {:.2}, {:.2}, {:.2} m\nArrastra: mover sobre el piso · Mayús + arrastrar: altura", pt[0], pt[1], pt[2]));
+        let hit = rad.max(10.0);
+        let r = ui.interact(Rect::from_two_pos(sp, body).expand(hit), oid, Sense::click_and_drag()).on_hover_text(format!("{name} · {:.2}, {:.2}, {:.2} m\nArrastra: mover sobre el piso · Mayús + arrastrar: altura", pt[0], pt[1], pt[2]));
         if r.clicked() || r.drag_started() {
             match &o {
                 Obj::Listener => cx.ctx.spatial_listener = true,

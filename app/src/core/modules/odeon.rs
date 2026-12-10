@@ -46,7 +46,7 @@ impl Addon for OdeonModule {
         // Convierte una pista en fuente (o deja de serlo). Las nuevas se reparten alrededor del oyente.
         r.operator(op("make_source", "Hacer fuente de la escena", |cx, a| {
             let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
-            let lis = cx.project.spatial.listener.pos;
+            let lis = cx.project.spatial.listener.pos_at(cx.ctx.playhead);
             let count = cx.project.tracks.iter().filter(|t| t.spatial.is_some()).count();
             let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
             let on = b(a, "value").unwrap_or(t.spatial.is_none());
@@ -121,8 +121,19 @@ impl Addon for OdeonModule {
         }))?;
 
         // Automatización de la posición: guarda la posición actual como nodo en el cabezal, o la borra.
+        // Con {"listener": true}, la del oyente (Issue #131).
         r.operator(op("key_pos", "Fijar posición en el cabezal", |cx, a| {
             let playhead = cx.ctx.playhead;
+            if b(a, "listener") == Some(true) {
+                // El oyente guarda su pose completa: posición y orientación.
+                let l = &mut cx.project.spatial.listener;
+                let p = l.pos_at(playhead);
+                let yaw = l.yaw_node(playhead, l.yaw_at(playhead));
+                l.x_env.set_node(playhead, p[0], 0.01);
+                l.y_env.set_node(playhead, p[1], 0.01);
+                l.yaw_env.set_node(playhead, yaw, 0.01);
+                return Ok(format!("Oyente: posición y orientación fijadas en {playhead:.2} s"));
+            }
             let (name, src) = source_mut(cx, a)?;
             let p = src.pos_at(playhead);
             src.x_env.set_node(playhead, p[0], 0.01);
@@ -131,6 +142,15 @@ impl Addon for OdeonModule {
         }))?;
         r.operator(op("clear_pos_auto", "Borrar automatización de posición", |cx, a| {
             let playhead = cx.ctx.playhead;
+            if b(a, "listener") == Some(true) {
+                let l = &mut cx.project.spatial.listener;
+                l.pos = l.pos_at(playhead);
+                l.yaw_deg = l.yaw_at(playhead);
+                l.x_env.nodes.clear();
+                l.y_env.nodes.clear();
+                l.yaw_env.nodes.clear();
+                return Ok("Oyente: sin automatización de posición ni orientación".into());
+            }
             let (name, src) = source_mut(cx, a)?;
             // La posición fija queda donde estaba la fuente en el cabezal.
             src.pos = src.pos_at(playhead);
@@ -139,29 +159,48 @@ impl Addon for OdeonModule {
             Ok(format!("{name}: sin automatización de posición"))
         }))?;
 
+        // Con automatización de posición, mover X/Y edita el nodo bajo el cabezal (como las fuentes).
         r.operator(op("set_listener", "Mover oyente", |cx, a| {
+            let playhead = cx.ctx.playhead;
             let l = &mut cx.project.spatial.listener;
+            let set_axis = |env: &mut crate::core::project::Env, fixed: &mut f32, v: f32| {
+                if env.is_empty() {
+                    *fixed = v;
+                } else {
+                    env.set_node(playhead, v, 0.05);
+                }
+            };
             if a.get("pos").is_some() {
                 let xyz = position(a.get("pos"))?;
-                l.pos[0] = xyz[0];
-                l.pos[1] = xyz[1];
+                set_axis(&mut l.x_env, &mut l.pos[0], xyz[0]);
+                set_axis(&mut l.y_env, &mut l.pos[1], xyz[1]);
                 if let Some(z) = xyz.get(2) {
                     l.pos[2] = *z;
                 }
             }
+            // Con automatización de orientación, girar edita el nodo bajo el cabezal (camino corto).
+            let set_yaw = |l: &mut crate::core::spatial::Listener, v: f32| {
+                if l.yaw_env.is_empty() {
+                    l.yaw_deg = v;
+                } else {
+                    let n = l.yaw_node(playhead, v);
+                    l.yaw_env.set_node(playhead, n, 0.05);
+                }
+            };
             if a.get("yaw").is_some() {
-                l.yaw_deg = num(a, "yaw", -180.0, 180.0)?;
+                set_yaw(l, num(a, "yaw", -180.0, 180.0)?);
             }
             // Un solo campo (los controles numéricos del panel): {"field": "x"|"y"|"yaw", "value"}.
             match s(a, "field") {
-                Some("x") => l.pos[0] = num(a, "value", -MAX_COORD, MAX_COORD)?,
-                Some("y") => l.pos[1] = num(a, "value", -MAX_COORD, MAX_COORD)?,
+                Some("x") => set_axis(&mut l.x_env, &mut l.pos[0], num(a, "value", -MAX_COORD, MAX_COORD)?),
+                Some("y") => set_axis(&mut l.y_env, &mut l.pos[1], num(a, "value", -MAX_COORD, MAX_COORD)?),
                 Some("z") => l.pos[2] = num(a, "value", -MAX_HEIGHT, MAX_HEIGHT)?,
-                Some("yaw") => l.yaw_deg = num(a, "value", -180.0, 180.0)?,
+                Some("yaw") => set_yaw(l, num(a, "value", -180.0, 180.0)?),
                 Some(other) => return Err(format!("campo del oyente desconocido: {other}")),
                 None => {}
             }
-            Ok(format!("Oyente: {:.2}, {:.2} m · {:.0}°", l.pos[0], l.pos[1], l.yaw_deg))
+            let p = l.pos_at(playhead);
+            Ok(format!("Oyente: {:.2}, {:.2} m · {:.0}°", p[0], p[1], l.yaw_at(playhead)))
         }))?;
 
         // Parámetros de la escena (distancia, mezcla, salida).

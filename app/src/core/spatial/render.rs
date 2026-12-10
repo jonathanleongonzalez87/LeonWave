@@ -52,7 +52,7 @@ fn air_coef(scene: &Scene, d: f32, sr: f32) -> f32 {
 }
 
 fn params_at(scene: &Scene, src: &Source, t: &Track, time: f64, sr: f64) -> Params {
-    let rel = relation(src.pos_at(time), &scene.listener);
+    let rel = relation(src.pos_at(time), &scene.listener.at(time));
     let (gl, gr) = azimuth_gains(rel.azimuth);
     Params {
         delay: if scene.delay { (rel.dist / SPEED_OF_SOUND) as f64 * sr } else { 0.0 },
@@ -77,7 +77,7 @@ pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &
     let mono = (1.0 - spread) * std::f32::consts::SQRT_2;
     let (mut zl, mut zr) = (0.0f32, 0.0f32);
     // Si nada se mueve, la geometría es constante: se calcula una vez.
-    let fixed = !src.automated() && t.vol_env.is_empty();
+    let fixed = !src.automated() && !scene.listener.automated() && t.vol_env.is_empty();
     let mut a = params_at(scene, src, t, t0, sr);
     let mut b = a;
     bus.used = true;
