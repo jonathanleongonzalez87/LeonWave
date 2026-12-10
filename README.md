@@ -6,23 +6,46 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 
 ## Qué tiene
 
-- **Áreas divisibles y salas de trabajo** al estilo Blender: divide, intercambia, maximiza y cierra paneles; crea y guarda tus propias salas.
-- **Edición de Onda** con regla de decibelios (dBFS) en cada canal, selección, zoom y marcadores.
-- **Multipista** con cuadrícula de compás y pulso que sigue el **BPM de la sesión** (hoy 92 BPM) y se subdivide al acercar el zoom.
-- **Mezclador** con faders, paneo, mute, solo y medidores.
-- **Operadores con deshacer y rehacer**: botones, menús, atajos, consola y addons pasan por el mismo sistema.
+- **Áreas divisibles y salas de trabajo** al estilo Blender: divide, intercambia, maximiza y cierra paneles; crea y guarda tus propias salas. La sala activa **se guarda dentro de la sesión** y vuelve al abrirla.
+- **Edición de Onda** con regla de decibelios (dBFS), selección, zoom y marcadores. Es destructiva: guarda directo en los archivos que abres.
+- **Multipista** con cuadrícula de compás que sigue el BPM de la sesión, agrupar y mover varios clips, zoom estilo Vegas, envolventes de volumen y paneo, cuchilla, atajo `S` para dividir y paleta de **32 colores por pista**.
+- **Video en la línea de tiempo**: importa MP4/MOV, edición con cuchilla y reproducción en tiempo real.
+- **Grabación**: metrónomo, cuenta previa, monitoreo, punch in/out, **canal de entrada por pista** (clic derecho en R) y **compensación de latencia de entrada**. Dispositivos de entrada y salida y tamaño de buffer a elegir.
+- **Mezclador de consola**: faders con el color de la pista, marca de 0 dB, perillas de paneo con anillo luminoso, mute, solo, fase y FX.
+- **Kratos (diseño sonoro)**: suite de cinco módulos que trabaja con **tus propios sonidos** (una carpeta que eliges; nada se sintetiza):
+  - **Olympus**: pads de rendimiento con nivel, pitch y mezcla de texturas, y AUTO PERFORM.
+  - **Ares**: cuatro capas con desfases, recorte, loop, cabezal y mezcla enviada a la sesión.
+  - **Hephaestus**: motor con RPM, marchas y cuatro canales de muestras.
+  - **Proteus**: pad de morphing de cuatro esquinas, con **entrada dinámica** (el micrófono mueve el pad).
+  - **Tartarus**: voz a criatura (Abyss Pitch, Cerberus Ring, Chaos Granular y Titan Trigger).
+  - **Presets** por módulo, captura de lo que suena y botón **+ SESIÓN** para mandarlo a la Multipista.
+- **Operadores con deshacer y rehacer**: botones, menús (con iconos), atajos, consola y addons pasan por el mismo sistema.
 - **Addons** con permisos, activación en caliente y aislamiento de fallos. Maduran por etapas: experimental → en pruebas → aprobado → núcleo.
-- **Audio real** (reproducción por `cpal`). Abre **WAV, MP3, FLAC, OGG, M4A/AAC y AIFF**; guarda y exporta **WAV, FLAC y MP3** (256 kbps; codificador LAME, LGPL).
-- **Edición de Onda es destructiva**: guarda directo en los archivos que abres (Ctrl+S, con confirmación). **Multipista** guarda sesiones `.lwx` (Ctrl+S).
-- **Arrastrar y soltar** audio al Multipista: sobre una pista lo coloca ahí; debajo de las pistas crea una pista nueva.
+- **Audio real** (`cpal`). Abre **WAV, MP3, FLAC, OGG, M4A/AAC y AIFF**; guarda y exporta **WAV, FLAC y MP3** (256 kbps; codificador LAME, LGPL). Las sesiones se guardan como `.lwx`.
 
 | Edición de Onda | Multipista |
 |---|---|
-| ![Edición de Onda](app/shots/ws1.png) | ![Multipista](app/shots/ws2.png) |
+| ![Edición de Onda](docs/img/sala1.png) | ![Multipista](docs/img/sala2.png) |
 
-| Mezcla | Pruebas y Scripting |
+| Mezcla (consola) | Pruebas y Scripting |
 |---|---|
-| ![Mezcla](app/shots/ws3.png) | ![Pruebas y Scripting](app/shots/ws4.png) |
+| ![Mezcla](docs/img/sala3.png) | ![Pruebas y Scripting](docs/img/sala5.png) |
+
+### Kratos
+
+| Olympus | Ares |
+|---|---|
+| ![Olympus](docs/img/kratos-olympus.png) | ![Ares](docs/img/kratos-ares.png) |
+
+| Hephaestus | Proteus |
+|---|---|
+| ![Hephaestus](docs/img/kratos-hephaestus.png) | ![Proteus](docs/img/kratos-proteus.png) |
+
+| Tartarus |
+|---|
+| ![Tartarus](docs/img/kratos-tartarus.png) |
+
+Kratos lee los sonidos de una carpeta que eliges con el botón **Carpeta…**; la biblioteca de muestras **no** se distribuye con LeonWave. Los pantallazos se tomaron con un pack de efectos de uso libre.
 
 ## Cómo ejecutarlo
 
@@ -33,18 +56,18 @@ cd app
 cargo run --release
 ```
 
-Opciones: `--workspace <1..4>` abre directo en una sala, `--screenshot ruta.png` guarda una captura y sale, y `--splash` (junto con `--screenshot`) captura la pantalla de inicio.
+Opciones: `--workspace <1..5>` abre directo en una sala, `--screenshot ruta.png` guarda una captura y sale, y `--splash` (junto con `--screenshot`) captura la pantalla de inicio.
 
 Las pruebas del núcleo se corren con `cargo test`.
 
 ## Estado
 
-Versión v0.2.0. Todavía **no** hay:
+Versión v0.3.0. Todavía **no** hay:
 
-- grabación desde el micrófono (el botón solo arma la grabación);
-- procesamiento real del EQ, el compresor y la reducción de ruido (se encienden y apagan, sin cambiar el sonido);
+- procesamiento real del EQ, el compresor y la reducción de ruido del Bastidor (se encienden y apagan, sin cambiar el sonido);
 - cambio de atajos de teclado desde la interfaz;
-- aislamiento fuerte de addons de terceros (uno que entre en un bucle infinito no se puede frenar).
+- aislamiento fuerte de addons de terceros (uno que entre en un bucle infinito no se puede frenar);
+- medición automática de la latencia de entrada (el valor se ajusta a mano).
 
 ## Documentación
 
