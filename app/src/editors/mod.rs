@@ -8,6 +8,7 @@ pub mod inspector;
 pub mod kratos;
 pub mod mixer;
 pub mod multitrack;
+pub mod odeon;
 pub mod timeline;
 pub mod video;
 pub mod waveform;
@@ -27,6 +28,7 @@ impl Addon for CoreEditors {
         r.editor("multitrack", "Multipista", Arc::new(multitrack::MultitrackEditor))?;
         r.editor("mixer", "Mezclador", Arc::new(mixer::MixerEditor))?;
         r.editor("effects", "Bastidor de Efectos", Arc::new(effects::EffectsEditor))?;
+        r.editor("odeon", "Odeón", Arc::new(odeon::OdeonEditor))?;
         r.editor("files", "Archivos y Marcadores", Arc::new(files::FilesEditor))?;
         r.editor("inspector", "Inspector / Propiedades", Arc::new(inspector::InspectorEditor))?;
         r.editor("console", "Consola y Registro", Arc::new(console::ConsoleEditor))?;

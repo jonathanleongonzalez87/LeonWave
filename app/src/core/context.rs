@@ -97,6 +97,10 @@ pub struct AppContext {
     pub fx_scope: FxScope,
     /// Selección (pista, clip) con la que se eligió `fx_scope`.
     pub fx_scope_sel: (Option<u32>, Option<(u32, u32)>),
+    /// Escena acústica (Issue #125): modo Avanzado (más controles del mismo estado; no cambia el
+    /// sonido) y si lo seleccionado en el visor es el oyente.
+    pub spatial_advanced: bool,
+    pub spatial_listener: bool,
 }
 
 /// Un clip copiado: de audio (con su pista de origen) o de video.
@@ -197,6 +201,8 @@ impl Default for AppContext {
             fx_report: None,
             fx_scope: FxScope::Auto,
             fx_scope_sel: (None, None),
+            spatial_advanced: false,
+            spatial_listener: false,
         }
     }
 }

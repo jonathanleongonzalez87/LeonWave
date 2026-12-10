@@ -48,6 +48,9 @@ struct Header {
     #[serde(default)]
     video_lanes: u32,
     ext: BTreeMap<String, Value>,
+    /// Escena acústica (Issue #125); las sesiones anteriores no la tienen.
+    #[serde(default)]
+    spatial: Option<super::spatial::persist::SceneDto>,
 }
 
 fn default_tc_start() -> [u32; 4] {
@@ -116,6 +119,9 @@ struct TrackDto {
     /// Cadena de efectos de la pista (Issue #110); las sesiones anteriores no la tienen.
     #[serde(default)]
     fx_slots: Vec<FxDto>,
+    /// Fuente de la escena acústica (Issue #125).
+    #[serde(default)]
+    spatial: Option<super::spatial::persist::SourceDto>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -230,6 +236,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 vol_env: t.vol_env.nodes.clone(),
                 pan_env: t.pan_env.nodes.clone(),
                 fx_slots: fx_to_dto(&t.fx_slots),
+                spatial: t.spatial.as_ref().map(super::spatial::persist::source_to_dto),
                 clips: t
                     .clips
                     .iter()
@@ -240,6 +247,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         video_clips: p.video_clips.iter().map(|v| VideoClipDto { id: v.id, title: v.title.clone(), path: v.path.clone(), start: v.start, offset: v.offset, len: v.len, src_len: v.src_len, fps: v.fps, width: v.width, height: v.height, codec: v.codec.clone(), audio_clip: v.audio_clip, lane: v.lane, group: v.group }).collect(),
         video_lanes: p.video_lanes,
         ext: p.ext.clone(),
+        spatial: Some(super::spatial::persist::scene_to_dto(&p.spatial)),
     };
     let json = serde_json::to_vec(&header).map_err(|e| format!("no se pudo preparar la sesión: {e}"))?;
     let mut tmp = path.as_os_str().to_owned();
@@ -398,7 +406,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)? });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)?, spatial: t.spatial.as_ref().map(super::spatial::persist::source_from_dto) });
     }
 
     // Clips de video: datos externos, se validan igual que los de audio.
@@ -445,6 +453,10 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         tc_start: valid_tc_start(h.frame_rate, h.tc_start),
         ext: h.ext,
         next_id: h.next_id.max(max_id),
+        spatial: match &h.spatial {
+            Some(d) => super::spatial::persist::scene_from_dto(d)?,
+            None => Default::default(),
+        },
     })
 }
 

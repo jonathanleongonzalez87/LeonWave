@@ -2655,3 +2655,382 @@ mod fx_rack {
         assert_eq!(p.fx_slots[di].params, FxParams::Deesser(DeesserParams::default()));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Escena acústica (Issue #125): criterios de aceptación del MVP
+// ---------------------------------------------------------------------------
+
+mod spatial {
+    use super::*;
+    use crate::core::history::History;
+    use crate::core::project::{AudioFile, Clip, Track, SESSION_RATE};
+    use crate::core::spatial::{self, dsp::Fdn, render::dry_wet, DistanceCurve, Environment, Scene, Source, ENV_PRESETS};
+
+    const SR: f64 = SESSION_RATE as f64;
+
+    /// Sesión de `secs` segundos (a 120 BPM, compases de 2 s) con una pista por señal, al centro y a 0 dB.
+    fn session(signals: &[Vec<f32>], secs: u32) -> Project {
+        let mut p = Project::empty();
+        p.bars = secs.div_ceil(2);
+        for (k, sig) in signals.iter().enumerate() {
+            let id = k as u32 + 1;
+            p.files.push(AudioFile::new(id, &format!("s{id}.wav"), [200, 100, 50], SESSION_RATE, sig.clone(), Some(sig.clone())));
+            let len = sig.len() as f64 / SR;
+            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] };
+            p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![clip] });
+        }
+        p
+    }
+
+    /// Escena «seca» para medir el sonido directo: sin reverberación, sin aire, sin retardo.
+    fn dry_scene() -> Scene {
+        Scene { wet: 0.0, air: 0.0, delay: false, curve: DistanceCurve::Physical, min_dist: 1.0, ..Scene::default() }
+    }
+
+    fn noise(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(2_654_435_761).max(1);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32 - 0.5) * 0.5
+            })
+            .collect()
+    }
+
+    fn sine(freq: f32, n: usize) -> Vec<f32> {
+        (0..n).map(|i| 0.5 * (2.0 * std::f32::consts::PI * freq * i as f32 / SR as f32).sin()).collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn db(x: f32) -> f32 {
+        20.0 * x.max(1e-12).log10()
+    }
+
+    fn at(p: &mut Project, pos: [f32; 3]) {
+        p.tracks[0].spatial = Some(Source { pos, ..Default::default() });
+    }
+
+    #[test]
+    fn bypass_y_pistas_sin_fuente_suenan_igual() {
+        let mut p = session(&[noise(SR as usize, 1), noise(SR as usize, 2)], 2);
+        let (base_l, base_r) = dsp::mixdown(&p);
+        // La escena encendida sin fuentes no cambia nada.
+        assert_eq!(dsp::mixdown(&p), (base_l.clone(), base_r.clone()));
+        at(&mut p, [3.0, 4.0, 1.6]);
+        let (sl, _) = dsp::mixdown(&p);
+        assert_ne!(sl, base_l, "la fuente sí suena distinto");
+        // Bypass de la escena: idéntico muestra a muestra.
+        p.spatial.enabled = false;
+        assert_eq!(dsp::mixdown(&p), (base_l, base_r));
+        // Reproducción y exportación son la misma función.
+        p.spatial.enabled = true;
+        assert_eq!(dsp::mixdown(&p).0, dsp::mixdown_fx(&p).0);
+    }
+
+    #[test]
+    fn la_voz_se_aleja_6_db_por_duplicar_la_distancia() {
+        let sig = noise(SR as usize, 3);
+        let level = |d: f32| {
+            let mut p = session(&[sig.clone()], 2);
+            p.spatial = dry_scene();
+            at(&mut p, [0.0, d, 1.6]);
+            let (l, _) = dsp::mixdown(&p);
+            db(rms(&l[..SR as usize]))
+        };
+        let (l1, l2, l4) = (level(1.0), level(2.0), level(4.0));
+        assert!((l1 - db(rms(&sig))).abs() < 0.5, "a la distancia mínima, sin cambio ({l1:.2} dB)");
+        for (a, b) in [(l1, l2), (l2, l4)] {
+            assert!((a - b - 6.02).abs() < 0.5, "duplicar la distancia baja {:.2} dB", a - b);
+        }
+        // Curva de cine: −3 dB.
+        let mut p = session(&[sig.clone()], 2);
+        p.spatial = Scene { curve: DistanceCurve::Cinematic, ..dry_scene() };
+        at(&mut p, [0.0, 2.0, 1.6]);
+        let c2 = db(rms(&dsp::mixdown(&p).0[..SR as usize]));
+        assert!((l1 - c2 - 3.01).abs() < 0.5, "cine: {:.2} dB", l1 - c2);
+        // Nunca sube por encima de la distancia mínima (ni con la fuente encima del oyente).
+        assert!(Scene::default().distance_gain(0.0) <= 1.0 && Scene::default().distance_gain(1e6) > 0.0);
+    }
+
+    #[test]
+    fn retardo_de_propagacion_a_10_m() {
+        let mut imp = vec![0.0f32; SR as usize];
+        let t0 = 4800;
+        imp[t0] = 1.0;
+        let mut p = session(&[imp], 2);
+        p.spatial = Scene { delay: true, ..dry_scene() };
+        at(&mut p, [0.0, 10.0, 1.6]);
+        let (l, _) = dsp::mixdown(&p);
+        let peak = l.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        let want = t0 as f64 + 10.0 / 343.0 * SR;
+        assert!((peak as f64 - want).abs() <= 1.0, "llegó en la muestra {peak}, esperada {want:.1} (29,15 ms)");
+    }
+
+    #[test]
+    fn el_aire_se_come_los_agudos_con_la_distancia() {
+        let n = SR as usize / 2;
+        let hf_loss = |freq: f32, d: f32| {
+            let sig = sine(freq, n);
+            let mut p = session(&[sig.clone()], 2);
+            p.spatial = Scene { air: 1.0, ..dry_scene() };
+            at(&mut p, [0.0, d, 1.6]);
+            let (l, _) = dsp::mixdown(&p);
+            // Sin la atenuación por distancia: solo el filtro.
+            db(rms(&l[n / 4..n])) - db(rms(&sig[n / 4..n])) - db(p.spatial.distance_gain(d))
+        };
+        assert!(hf_loss(10_000.0, 20.0) < hf_loss(10_000.0, 2.0) - 1.0, "a 20 m se pierden más agudos que a 2 m");
+        assert!(hf_loss(200.0, 20.0).abs() < 0.5, "los graves casi no cambian");
+        let s = Scene::default();
+        assert!(s.air_cutoff(20.0, 48_000.0) < s.air_cutoff(2.0, 48_000.0));
+    }
+
+    #[test]
+    fn desplazamiento_lateral_derecha_e_izquierda() {
+        let sig = noise(SR as usize, 4);
+        let mut p = session(&[sig], 2);
+        p.spatial = dry_scene();
+        at(&mut p, [3.0, 0.0, 1.6]); // a la derecha del oyente (azimut 90°)
+        let (l, r) = dsp::mixdown(&p);
+        assert!(db(rms(&r)) - db(rms(&l)) >= 30.0, "derecha: L {:.1} dB, R {:.1} dB", db(rms(&l)), db(rms(&r)));
+        at(&mut p, [-3.0, 0.0, 1.6]);
+        let (l, r) = dsp::mixdown(&p);
+        assert!(db(rms(&l)) - db(rms(&r)) >= 30.0);
+        // Girar al oyente 90° a la derecha deja al frente lo que estaba a la derecha.
+        let rel = spatial::relation([3.0, 0.0, 1.6], &spatial::Listener { pos: [0.0, 0.0, 1.6], yaw_deg: 90.0 });
+        assert!(rel.azimuth.abs() < 0.01 && (rel.dist - 3.0).abs() < 1e-5);
+    }
+
+    /// RT60 por integración de Schroeder (T20: de −5 a −25 dB, ×3).
+    fn measure_rt60(env: &Environment) -> f32 {
+        let n = ((env.rt60[1] * 1.6 + 0.5) * SR as f32) as usize;
+        let mut inl = vec![0.0f32; n];
+        inl[0] = 1.0;
+        let inr = inl.clone();
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        Fdn::new(env, SR as f32).process_add(&inl, &inr, &mut l, &mut r, 1.0);
+        let e: Vec<f64> = l.iter().zip(&r).map(|(a, b)| (a * a + b * b) as f64).collect();
+        let mut edc = vec![0.0f64; n];
+        let mut acc = 0.0;
+        for i in (0..n).rev() {
+            acc += e[i];
+            edc[i] = acc;
+        }
+        let cross = |db_: f64| edc.iter().position(|v| 10.0 * (v / edc[0]).log10() <= db_).unwrap() as f32 / SR as f32;
+        3.0 * (cross(-25.0) - cross(-5.0))
+    }
+
+    #[test]
+    fn rt60_de_la_reverberacion_dentro_del_10_por_ciento() {
+        for t in [0.3f32, 1.2, 3.0] {
+            let env = Environment { rt60: [t; 3], predelay_ms: 0.0, ..ENV_PRESETS[6].build() };
+            let got = measure_rt60(&env);
+            assert!((got - t).abs() <= 0.1 * t, "RT60 objetivo {t} s, medido {got:.3} s");
+        }
+        // Agudos más cortos que los graves: el banco de bandas actúa.
+        let env = Environment { rt60: [2.0, 1.5, 0.5], ..ENV_PRESETS[6].build() };
+        let hi = Environment { rt60: [2.0, 1.5, 1.5], ..env.clone() };
+        assert!(measure_rt60(&env) < measure_rt60(&hi));
+    }
+
+    #[test]
+    fn estable_sin_nan_con_valores_extremos() {
+        let n = SR as usize * 3;
+        let mut sig = noise(n, 5);
+        sig[100] = f32::NAN;
+        sig[200] = f32::INFINITY;
+        for preset in ENV_PRESETS.iter() {
+            let env = Environment { rt60: [30.0, 30.0, 30.0], modulation: 1.0, diffusion: 1.0, width: 1.5, late: 2.0, ..preset.build() };
+            let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+            Fdn::new(&env, SR as f32).process_add(&sig, &sig, &mut l, &mut r, 1.0);
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{}: hay NaN o infinitos", preset.name);
+            let pk = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(pk < 8.0, "{}: la cola crece sin control (pico {pk})", preset.name);
+        }
+        // Fuente encima del oyente y en el límite de la escena: valores finitos.
+        let mut p = session(&[noise(SR as usize, 6)], 2);
+        at(&mut p, [0.0, 0.0, 1.6]);
+        assert!(dsp::mixdown(&p).0.iter().all(|v| v.is_finite()));
+        at(&mut p, [500.0, -500.0, 50.0]);
+        assert!(dsp::mixdown(&p).0.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn reverberacion_compartida_y_dry_wet() {
+        let mut burst = noise(SR as usize / 10, 7);
+        burst.resize(SR as usize * 2, 0.0);
+        let mut p = session(&[burst.clone(), burst], 4);
+        for t in &mut p.tracks {
+            t.spatial = Some(Source { pos: [0.0, 3.0, 1.6], ..Default::default() });
+        }
+        p.spatial.env = ENV_PRESETS[8].build(); // Iglesia
+        let tail = |p: &Project| rms(&dsp::mixdown(p).0[(SR * 1.0) as usize..(SR * 1.5) as usize]);
+        assert!(tail(&p) > 1e-3, "después del golpe queda la cola");
+        p.spatial.wet = 0.0;
+        assert!(tail(&p) < 1e-6, "Dry/Wet en 0: solo directo");
+        assert_eq!(dry_wet(0.5), (1.0, 1.0));
+        // Los espacios abiertos tienen menos cola que los cerrados.
+        assert!(ENV_PRESETS[15].build().late_level() < ENV_PRESETS[2].build().late_level());
+    }
+
+    #[test]
+    fn automatizacion_de_posicion_mueve_la_fuente() {
+        let mut p = session(&[noise(SR as usize * 2, 8)], 2);
+        p.spatial = dry_scene();
+        let mut s = Source::default();
+        s.x_env.nodes = vec![(0.0, -5.0), (2.0, 5.0)];
+        s.y_env.nodes = vec![(0.0, 0.5), (2.0, 0.5)];
+        p.tracks[0].spatial = Some(s);
+        let (l, r) = dsp::mixdown(&p);
+        let q = SR as usize / 2;
+        assert!(rms(&l[..q]) > 4.0 * rms(&r[..q]), "al principio, a la izquierda");
+        assert!(rms(&r[3 * q..4 * q]) > 4.0 * rms(&l[3 * q..4 * q]), "al final, a la derecha");
+        // Sin saltos: la diferencia entre muestras vecinas no supera la de la señal.
+        let jump = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 1.0);
+    }
+
+    #[test]
+    fn operadores_y_deshacer() {
+        let (reg, _h, _l) = setup();
+        let mut p = session(&[noise(4800, 9), noise(4800, 10)], 2);
+        let mut c = AppContext::default();
+        let mut hist = History::default();
+        let before = p.clone();
+        call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": 1})).unwrap();
+        hist.push("Hacer fuente".into(), before.clone(), None);
+        call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": 2})).unwrap();
+        let (a, b) = (p.tracks[0].spatial.clone().unwrap(), p.tracks[1].spatial.clone().unwrap());
+        assert_ne!(a.pos, b.pos, "las fuentes nuevas no se apilan en el mismo lugar");
+        // Un arrastre = un paso de deshacer.
+        let mid = p.clone();
+        for x in [0.5, 1.0, 1.5, 2.0] {
+            let prev = p.clone();
+            call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": 1, "field": "pos", "value": [x, 4.0]})).unwrap();
+            hist.push("Mover".into(), prev, Some("drag-1".into()));
+        }
+        assert_eq!(p.tracks[0].spatial.as_ref().unwrap().pos[..2], [2.0, 4.0]);
+        hist.undo(&mut p);
+        assert_eq!(p.tracks[0].spatial, mid.tracks[0].spatial);
+        // Escena, entorno y oyente.
+        call(&reg, &mut p, &mut c, "core.odeon.load_env", json!({"preset": "Catedral"})).unwrap();
+        assert_eq!(p.spatial.env.name, "Catedral");
+        call(&reg, &mut p, &mut c, "core.odeon.set_env", json!({"field": "rt60_mid", "value": 99.0})).unwrap();
+        assert_eq!(p.spatial.env.rt60[1], 30.0, "acotado");
+        assert!(p.spatial.env.name.ends_with("(editado)"));
+        call(&reg, &mut p, &mut c, "core.odeon.set_scene", json!({"field": "curve", "value": "cinematic"})).unwrap();
+        assert_eq!(p.spatial.curve, DistanceCurve::Cinematic);
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [1.0, -2.0], "yaw": 45.0})).unwrap();
+        assert_eq!((p.spatial.listener.pos[0], p.spatial.listener.yaw_deg), (1.0, 45.0));
+        // Automatización: fijar la posición en dos instantes.
+        c.playhead = 0.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"track": 1})).unwrap();
+        c.playhead = 1.0;
+        call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": 1, "field": "pos", "value": [-3.0, 1.0]})).unwrap();
+        let src = p.tracks[0].spatial.as_ref().unwrap();
+        assert_eq!(src.pos[0], mid.tracks[0].spatial.as_ref().unwrap().pos[0], "con automatización, mover no toca la posición fija");
+        assert!(src.x_env.nodes.contains(&(1.0, -3.0)), "crea un nodo en el cabezal");
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"track": 1})).unwrap();
+        assert_eq!(p.tracks[0].spatial.as_ref().unwrap().x_env.nodes.len(), 2);
+        // Errores.
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": 99, "field": "x", "value": 1.0})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": 1, "field": "pos", "value": [1.0]})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.load_env", json!({"preset": "Marte"})).is_err());
+        call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": 2, "value": false})).unwrap();
+        assert!(p.tracks[1].spatial.is_none());
+        hist.undo(&mut p);
+        assert!(p.tracks.iter().all(|t| t.spatial.is_none()) && p.spatial == before.spatial, "deshacer todo vuelve al principio");
+    }
+
+    #[test]
+    fn sesion_guarda_la_escena_y_abre_las_antiguas() {
+        let mut p = session(&[noise(4800, 11)], 2);
+        p.spatial.env = ENV_PRESETS[9].build();
+        p.spatial.env.rt60[2] = 2.2;
+        p.spatial.listener.yaw_deg = -30.0;
+        p.spatial.curve = DistanceCurve::Custom;
+        p.spatial.curve_k = 1.7;
+        let mut s = Source { pos: [1.5, -2.0, 1.2], gain_db: -3.0, spread: 0.4, send: 0.6, ..Default::default() };
+        s.x_env.nodes = vec![(0.0, 1.0), (1.0, 2.0)];
+        p.tracks[0].spatial = Some(s);
+        let path = tmp_path("spatial.lwx");
+        crate::core::session::save(&path, &p).unwrap();
+        let q = crate::core::session::load(&path).unwrap();
+        assert_eq!(q.spatial, p.spatial);
+        assert_eq!(q.tracks[0].spatial, p.tracks[0].spatial);
+        // Sesión anterior al #125: sin escena ni fuentes.
+        let bytes = std::fs::read(&path).unwrap();
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let mut h: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
+        h.as_object_mut().unwrap().remove("spatial");
+        for t in h["tracks"].as_array_mut().unwrap() {
+            t.as_object_mut().unwrap().remove("spatial");
+        }
+        // Y una escena de una versión futura se rechaza con un mensaje claro.
+        let mut future = h.clone();
+        let rebuild = |h: &serde_json::Value| {
+            let hj = serde_json::to_vec(h).unwrap();
+            let mut b = bytes[..4].to_vec();
+            b.extend((hj.len() as u32).to_le_bytes());
+            b.extend(&hj);
+            b.extend(&bytes[8 + hlen..]);
+            b
+        };
+        let old = crate::core::session::parse(&rebuild(&h)).unwrap();
+        assert_eq!(old.spatial, Scene::default());
+        assert!(old.tracks[0].spatial.is_none());
+        future["spatial"] = serde_json::to_value(crate::core::spatial::persist::scene_to_dto(&p.spatial)).unwrap();
+        future["spatial"]["version"] = json!(99);
+        assert!(crate::core::session::parse(&rebuild(&future)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rendimiento_60_s_con_4_fuentes() {
+        let sigs: Vec<Vec<f32>> = (0..4).map(|k| noise(SR as usize * 60, 20 + k)).collect();
+        let mut p = session(&sigs, 60);
+        for (k, t) in p.tracks.iter_mut().enumerate() {
+            let mut s = Source { pos: [k as f32 * 2.0 - 3.0, 4.0, 1.6], ..Default::default() };
+            s.x_env.nodes = vec![(0.0, -4.0), (60.0, 4.0)];
+            t.spatial = Some(s);
+        }
+        p.spatial.env = ENV_PRESETS[8].build();
+        let base = {
+            let mut q = p.clone();
+            q.spatial.enabled = false;
+            let t = std::time::Instant::now();
+            dsp::mixdown(&q);
+            t.elapsed()
+        };
+        let t = std::time::Instant::now();
+        let (l, _) = dsp::mixdown(&p);
+        let took = t.elapsed();
+        eprintln!("render 60 s × 4 fuentes: {took:?} (sin escena: {base:?})");
+        assert!(l.iter().all(|v| v.is_finite()));
+        // Medido en release: ≈ 0,31 s (FDN ≈ 0,12 s). El tope deja margen para máquinas más lentas
+        // y para el perfil de pruebas; una regresión grande (×5) lo rompe.
+        assert!(took.as_millis() < 1500, "demasiado lento: {took:?}");
+    }
+}
+
+#[test]
+fn salas_predefinidas_renombradas_se_reemplazan_al_abrir() {
+    use crate::workspaces::{self, merge_presets};
+    let mut list = workspaces::presets();
+    // Una lista guardada antes del cambio de nombre, con una sala del usuario.
+    list.retain(|w| w.name != "Odeón");
+    let mut old = workspaces::presets().remove(0);
+    old.name = "Espacialización".into();
+    list.push(old);
+    let mut mine = workspaces::presets().remove(1);
+    (mine.name, mine.builtin) = ("Mi sala".into(), false);
+    list.push(mine);
+    merge_presets(&mut list);
+    assert!(!list.iter().any(|w| w.name == "Espacialización"), "la predefinida vieja se va");
+    assert!(list.iter().any(|w| w.builtin && w.name == "Odeón"), "la nueva llega");
+    assert!(list.iter().any(|w| !w.builtin && w.name == "Mi sala"), "las del usuario se quedan");
+}

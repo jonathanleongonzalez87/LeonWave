@@ -126,7 +126,7 @@ impl Addon for VideoModule {
                     let tid = cx.project.alloc_id();
                     let cid = cx.project.alloc_id();
                     let len = dur.min(cx.project.session_len() - start).max(0.1);
-                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: Some(gid), vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] }] });
+                    cx.project.tracks.push(Track { id: tid, name: format!("{stem} · audio"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![Clip { id: cid, title: format!("{stem} (audio)"), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: Some(gid), vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] }] });
                     cx.ctx.selected_track = Some(tid);
                     audio_clip = Some(cid);
                 }
