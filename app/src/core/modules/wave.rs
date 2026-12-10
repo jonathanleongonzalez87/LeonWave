@@ -11,6 +11,10 @@ use crate::core::project::{AudioFile, Marker, PALETTE};
 
 pub struct WaveModule;
 
+/// Audio previo a la selección que se procesa (y no se escribe) al aplicar un efecto, para que los
+/// filtros y detectores lleguen asentados al inicio de la selección (estimado).
+pub const FX_APPLY_PREROLL_S: f64 = 0.5;
+
 /// Archivo y rango (muestras) que toca un operador: argumentos explícitos o el contexto.
 fn target<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(&'a mut AudioFile, usize, usize, bool), String> {
     let id = u(a, "file").unwrap_or(cx.ctx.active_file);
@@ -93,6 +97,34 @@ impl Addon for WaveModule {
             std::fs::write(&p, loudness::report(&name, &m, &preset)).map_err(|e| format!("no se pudo escribir el informe: {e}"))?;
             Ok(format!("Informe guardado en {}", p.display()))
         }).category("Medición"))?;
+
+        // «Aplicar» de la pila del bastidor (como en Blender): escribe un efecto en el archivo, sobre la
+        // selección o todo, y lo quita de la pila. Un solo paso de deshacer.
+        r.operator(op("fx_apply", "Aplicar efecto del bastidor", |cx, a| {
+            if cx.ctx.mode != crate::core::context::EditMode::Destructive {
+                return Err("«Aplicar» escribe en el archivo: solo en Edición de Onda".into());
+            }
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slot = cx.project.fx_slots.get(i).cloned().ok_or("slot inexistente")?;
+            // ¿Había efectos encendidos antes? Entonces lo que se oía no es este efecto solo.
+            let after_others = cx.project.fx_slots[..i].iter().any(|s| s.enabled);
+            let (file, s0, e0, has) = target(cx, a)?;
+            if e0 <= s0 {
+                return Err("No hay audio que procesar".into());
+            }
+            let sr = file.sample_rate as f64;
+            // Pre-roll: filtros y detectores arrancan antes de la selección; solo se escribe [s0, e0).
+            let pre = if has { s0.min((FX_APPLY_PREROLL_S * sr) as usize) } else { 0 };
+            let (mut l, mut r) = (file.l[s0 - pre..e0].to_vec(), file.r[s0 - pre..e0].to_vec());
+            crate::core::fx::process_one(&slot.params, sr, &mut l, &mut r);
+            let (fl, fr) = file.channels_mut();
+            fl[s0..e0].copy_from_slice(&l[pre..]);
+            fr[s0..e0].copy_from_slice(&r[pre..]);
+            file.relink_mono();
+            cx.project.fx_slots.remove(i);
+            let aviso = if after_others { " · atención: no era el primero de la pila, así que puede sonar distinto de lo que se oía" } else { "" };
+            Ok(format!("{} aplicado a {} y quitado del bastidor{aviso}", slot.name, where_(has)))
+        }).category("Efectos").desc("Escribe un efecto del bastidor en el archivo (selección o todo) y lo quita de la pila."))?;
 
         r.operator(op("amplify", "Amplificar", |cx, a| {
             let db = f(a, "gain_db").unwrap_or(3.0);

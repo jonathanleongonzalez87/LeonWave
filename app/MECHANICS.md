@@ -60,7 +60,10 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 ## Bastidor de efectos (Issue #4)
 | Valor | Número | Origen |
 |---|---|---|
-| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida; el limitador, siempre al final (después de ambos) | diseño |
+| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida | diseño |
+| Pila del bastidor | arranca vacía (la demo trae EQ y compresor); «Agregar Efecto» pone el efecto encendido al final; se procesa de arriba hacia abajo, el limitador también; hasta 16 efectos; el mismo efecto puede ir varias veces («Compresor 2») | diseño (Issue #109) |
+| «Aplicar» (Edición de Onda) | escribe un solo efecto en el archivo, sobre la selección o todo, y lo quita de la pila; avisa si había efectos encendidos antes; un paso de deshacer | diseño (Issue #109) |
+| Pre-roll de «Aplicar» | 0.5 s antes de la selección se procesan (no se escriben) para que filtros y detectores lleguen asentados | **estimado** |
 | Filtros del EQ | biquads de 2.º orden, fórmulas del «Audio EQ Cookbook» (R. Bristow-Johnson) | referencia pública |
 | Bandas del EQ | HP 80 Hz (apagado), estante grave 120 Hz, campanas 400 Hz / 1.2 kHz / 3.2 kHz, estante agudo 8 kHz, LP 18 kHz (apagado) | **estimado** |
 | Rangos del EQ | 20 Hz a 20 kHz, ±18 dB, Q 0.1 a 18; HP/LP y estantes con Q de Butterworth (0.707) | **estimado** |
@@ -70,14 +73,14 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Detector del compresor | pico enlazado en estéreo, envolvente en dB; ataque y liberación = constante de tiempo (63 %) | diseño (verificado en pruebas) |
 | Fundido al cambiar el buffer en plena reproducción | 20 ms, ganancias complementarias | **estimado** |
 | Medidor de reducción | un valor máximo cada 480 muestras (10 ms a 48 kHz), escala 0 a 24 dB | **estimado** |
-| Limitador por defecto | techo −1.0 dBFS, lookahead 5 ms, liberación 100 ms; apagado | **estimado** |
+| Limitador por defecto | techo −1.0 dBFS, lookahead 5 ms, liberación 100 ms | **estimado** |
 | Rangos del limitador | techo −24 a 0 dBFS, lookahead 0.5 a 20 ms, liberación 5 a 2000 ms | **estimado** |
 | Limitador: forma de la reducción | mínimo de las próximas L muestras y media móvil de L (rampa lineal); techo exacto por muestra (pico de muestra, no true peak) | diseño (verificado en pruebas) |
-| Puerta por defecto | umbral −50 dB, histéresis 4 dB, rango 40 dB, ataque 1 ms, mantener 50 ms, liberación 100 ms; apagada y primera en la cadena | **estimado** |
+| Puerta por defecto | umbral −50 dB, histéresis 4 dB, rango 40 dB, ataque 1 ms, mantener 50 ms, liberación 100 ms | **estimado** |
 | Rangos de la puerta | umbral −80 a 0 dB, histéresis 0 a 12 dB, rango 0 a 80 dB, ratio del expansor 1:1 a 1:10, ataque 0.05 a 50 ms, mantener 0 a 500 ms, liberación 5 a 2000 ms | **estimado** |
 | Detector de la puerta | pico máximo de las últimas `mantener` + 1 muestras; no cierra hasta tener una ventana completa | diseño (verificado en pruebas) |
 | Expansor | atenuación = (umbral − nivel) · (ratio − 1) dB, con tope en el rango | diseño (verificado en pruebas) |
-| De-esser por defecto | banda dividida, 6 kHz, umbral −30 dB, 4:1, reducción máx. 10 dB, ataque 1 ms, liberación 60 ms; apagado, tras el compresor | **estimado** |
+| De-esser por defecto | banda dividida, 6 kHz, umbral −30 dB, 4:1, reducción máx. 10 dB, ataque 1 ms, liberación 60 ms | **estimado** |
 | Rangos del de-esser | 2 a 12 kHz, umbral −60 a 0 dB, ratio 1 a 20, reducción máx. 0 a 24 dB, ataque 0.1 a 20 ms, liberación 10 a 500 ms | **estimado** |
 | Detector del de-esser | pico de muestra tras un pasa altos de 2.º orden (Butterworth) en la frecuencia; mide hasta ~0.5 dB menos que el pico real en agudos muy altos | diseño (verificado en pruebas) |
 | Banda dividida | estante agudo dinámico en la frecuencia (Q 0.707) con ganancia −reducción: nunca baja más que el tope y con 0 dB es transparente | diseño (verificado en pruebas) |
