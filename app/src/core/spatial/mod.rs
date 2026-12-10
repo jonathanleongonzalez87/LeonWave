@@ -56,11 +56,57 @@ pub struct Listener {
     pub pos: [f32; 3],
     /// Grados; 0 = mira hacia +y; positivo = gira a la derecha.
     pub yaw_deg: f32,
+    /// Automatización de la posición (segundos de sesión → metros), como en las fuentes (Issue #131).
+    /// Vacías = posición fija; z no se anima.
+    pub x_env: Env,
+    pub y_env: Env,
+    /// Automatización de la orientación (grados). Los nodos se guardan «desenrollados» (pueden
+    /// pasar de ±180): así de 170° a −170° gira 20° y no 340°. Ver `yaw_node`.
+    pub yaw_env: Env,
 }
 
 impl Default for Listener {
     fn default() -> Self {
-        Listener { pos: [0.0, 0.0, 1.6], yaw_deg: 0.0 }
+        Listener { pos: [0.0, 0.0, 1.6], yaw_deg: 0.0, x_env: Env::default(), y_env: Env::default(), yaw_env: Env::default() }
+    }
+}
+
+/// Ángulo equivalente en (−180, 180].
+pub fn wrap180(deg: f32) -> f32 {
+    let w = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if w <= -180.0 {
+        180.0
+    } else {
+        w
+    }
+}
+
+/// Límite de los nodos de orientación desenrollados (±100 vueltas).
+pub const MAX_YAW_UNWRAPPED: f32 = 36_000.0;
+
+impl Listener {
+    /// Posición en el instante `t` de la sesión (con automatización, la de la envolvente).
+    pub fn pos_at(&self, t: f64) -> [f32; 3] {
+        [self.x_env.value_at(t).unwrap_or(self.pos[0]), self.y_env.value_at(t).unwrap_or(self.pos[1]), self.pos[2]]
+    }
+    /// Orientación en el instante `t`, en (−180, 180].
+    pub fn yaw_at(&self, t: f64) -> f32 {
+        self.yaw_env.value_at(t).map(wrap180).unwrap_or(self.yaw_deg)
+    }
+    /// Valor a guardar como nodo para que en `t` mire a `yaw`: el equivalente (± vueltas) más
+    /// cercano a lo que la envolvente ya vale ahí, así el giro va por el camino corto.
+    pub fn yaw_node(&self, t: f64, yaw: f32) -> f32 {
+        match self.yaw_env.value_at(t) {
+            Some(cur) => (cur + wrap180(yaw - cur)).clamp(-MAX_YAW_UNWRAPPED, MAX_YAW_UNWRAPPED),
+            None => wrap180(yaw),
+        }
+    }
+    pub fn automated(&self) -> bool {
+        !self.x_env.is_empty() || !self.y_env.is_empty() || !self.yaw_env.is_empty()
+    }
+    /// El oyente en el instante `t`, sin automatización (para `relation` y para dibujar).
+    pub fn at(&self, t: f64) -> Listener {
+        Listener { pos: self.pos_at(t), yaw_deg: self.yaw_at(t), x_env: Env::default(), y_env: Env::default(), yaw_env: Env::default() }
     }
 }
 

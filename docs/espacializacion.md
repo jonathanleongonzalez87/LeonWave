@@ -59,7 +59,11 @@ pub struct Scene {
     pub wet: f32,                      // Dry/Wet global de la reverberación, 0..1
     pub out_gain_db: f32,
 }
-pub struct Listener { pub pos: [f32; 3], pub yaw_deg: f32 }   // metros, grados
+pub struct Listener {
+    pub pos: [f32; 3], pub yaw_deg: f32,   // metros, grados
+    pub x_env: Env, pub y_env: Env,        // automatización de posición (Issue #131)
+    pub yaw_env: Env,                      // y de orientación (grados «desenrollados»)
+}
 
 // Track
 pub spatial: Option<Source>,           // None = la pista no es fuente (mezcla de siempre)
@@ -128,6 +132,15 @@ Siempre `d ≥ min_dist` (no hay ganancia infinita) y ganancia ≤ 0 dB.
     central desplaza, rueda acerca, doble clic vuelve al encuadre. Arrastrar mueve sobre el plano
     horizontal a su altura; con Mayús, solo la altura. Lo que queda detrás de la cámara se recorta.
   - **4 vistas:** Superior, 3D, Frontal y Lateral a la vez, cada una con su propio encuadre.
+  - **El oyente se dibuja como la cámara de Blender** (pirámide en alambre con el triángulo «arriba»)
+    mirando hacia su orientación: desde arriba es un triángulo que apunta hacia donde mira; desde
+    atrás (Frontal), la boca de la cámara. Issue #131.
+  - **Oyente animado:** su posición X/Y y su orientación se automatizan como la posición de las
+    fuentes («Fijar posición en el cabezal» guarda la pose completa; «Borrar automatización»; con
+    nodos, mover o girar el oyente edita el nodo bajo el cabezal). Los nodos de orientación se guardan
+    desenrollados: de 170° a −170° gira 20° pasando por 180°, por el camino corto. Su trayectoria se
+    ve punteada. Distancia, azimut, retardo y aire se calculan contra el oyente en cada
+    bloque de 32 muestras; sin automatización suena exactamente igual que antes.
   - Un arrastre es un paso de deshacer; cambiar de vista no cambia el sonido.
 - **Derecha:** propiedades de lo seleccionado: X/Y/Z, distancia y azimut (de solo lectura, derivados),
   ganancia, envío, dispersión.

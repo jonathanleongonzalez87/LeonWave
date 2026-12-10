@@ -2801,7 +2801,7 @@ mod spatial {
         let (l, r) = dsp::mixdown(&p);
         assert!(db(rms(&l)) - db(rms(&r)) >= 30.0);
         // Girar al oyente 90° a la derecha deja al frente lo que estaba a la derecha.
-        let rel = spatial::relation([3.0, 0.0, 1.6], &spatial::Listener { pos: [0.0, 0.0, 1.6], yaw_deg: 90.0 });
+        let rel = spatial::relation([3.0, 0.0, 1.6], &spatial::Listener { pos: [0.0, 0.0, 1.6], yaw_deg: 90.0, ..Default::default() });
         assert!(rel.azimuth.abs() < 0.01 && (rel.dist - 3.0).abs() < 1e-5);
     }
 
@@ -3213,5 +3213,141 @@ mod mezcla_ventana {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(full, Some(20));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Odeón: oyente animado y fuentes como cámara (Issue #131)
+// ---------------------------------------------------------------------------
+
+mod oyente_animado {
+    use super::*;
+    use crate::core::spatial::persist::{scene_from_dto, scene_to_dto};
+    use crate::core::spatial::relation;
+    use crate::editors::odeon_view::camera_shape;
+
+    fn escena() -> (Registry, AddonHost, EventLog, Project, AppContext) {
+        let (reg, h, l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let tid = p.tracks[0].id;
+        call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": tid})).unwrap();
+        (reg, h, l, p, c)
+    }
+
+    #[test]
+    fn el_oyente_se_anima_se_guarda_y_se_deshace() {
+        let (reg, _h, _l, mut p, mut c) = escena();
+        let mut hist = History::default();
+        c.playhead = 0.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        c.playhead = 10.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        // Con automatización, mover el oyente edita el nodo del cabezal.
+        let prev = p.clone();
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [3.0, -2.0]})).unwrap();
+        hist.push("Mover oyente".into(), prev, Some("drag".into()));
+        let l = &p.spatial.listener;
+        assert!(l.automated());
+        assert_eq!(l.pos_at(0.0)[..2], [0.0, 0.0]);
+        assert_eq!(l.pos_at(10.0)[..2], [3.0, -2.0]);
+        let mid = l.pos_at(5.0);
+        assert!(mid[0] > 0.5 && mid[0] < 2.5, "interpola: {mid:?}");
+        assert_eq!(l.pos[..2], [0.0, 0.0], "la posición fija no cambia con automatización");
+        // Se guarda en la sesión.
+        let back = scene_from_dto(&serde_json::from_str(&serde_json::to_string(&scene_to_dto(&p.spatial)).unwrap()).unwrap()).unwrap();
+        assert_eq!(back.listener, p.spatial.listener);
+        // Un paso de deshacer.
+        hist.undo(&mut p);
+        assert_eq!(p.spatial.listener.pos_at(10.0)[..2], [0.0, 0.0]);
+        // Borrar deja al oyente donde está en el cabezal.
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"field": "x", "value": 4.0})).unwrap();
+        c.playhead = 10.0;
+        call(&reg, &mut p, &mut c, "core.odeon.clear_pos_auto", json!({"listener": true})).unwrap();
+        assert!(!p.spatial.listener.automated());
+        assert_eq!(p.spatial.listener.pos[0], 4.0);
+    }
+
+    #[test]
+    fn el_sonido_sigue_al_oyente_y_sin_automatizacion_no_cambia_nada() {
+        let (reg, _h, _l, mut p, mut c) = escena();
+        // Solo la fuente: las pistas que no son fuentes no dependen del oyente.
+        p.tracks[0].solo = true;
+        // Solo el directo y sin el compresor del master, que compensaría el nivel.
+        p.spatial.wet = 0.0;
+        p.fx_slots.clear();
+        let (fl, fr, _) = dsp::mixdown_fx(&p);
+        // Nodos que dejan al oyente en el mismo lugar: suena igual (salvo redondeo de la rampa).
+        c.playhead = 0.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        let (sl, _, _) = dsp::mixdown_fx(&p);
+        let same = fl.iter().zip(&sl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(same < 1e-5, "oyente quieto con nodos: {same}");
+        // El oyente se va lejos de la fuente durante la sesión: el final suena más bajo.
+        c.playhead = p.session_len();
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [0.0, -40.0]})).unwrap();
+        let (ml, mr, _) = dsp::mixdown_fx(&p);
+        let n = fl.len();
+        // Entre el 60 y el 90 % de la sesión el oyente ya está a más de 20 m de la fuente.
+        let tail = |l: &[f32], r: &[f32]| l[n * 6 / 10..n * 9 / 10].iter().zip(&r[n * 6 / 10..n * 9 / 10]).map(|(a, b)| a * a + b * b).sum::<f32>();
+        let ratio = tail(&ml, &mr) / tail(&fl, &fr);
+        assert!(ratio < 0.1, "lejos suena más bajo (relación de energía {ratio})");
+    }
+
+    #[test]
+    fn la_orientacion_del_oyente_se_anima_por_el_camino_corto() {
+        let (reg, _h, _l, mut p, mut c) = escena();
+        let mut hist = History::default();
+        // 170° en t = 0 y −170° en t = 10: gira 20° pasando por 180°, no 340° por 0°.
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"field": "yaw", "value": 170.0})).unwrap();
+        c.playhead = 0.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        c.playhead = 10.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        let prev = p.clone();
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"field": "yaw", "value": -170.0})).unwrap();
+        hist.push("Girar oyente".into(), prev, None);
+        let l = &p.spatial.listener;
+        assert!((l.yaw_at(0.0) - 170.0).abs() < 1e-3);
+        assert!((l.yaw_at(10.0) + 170.0).abs() < 1e-3);
+        let mid = l.yaw_at(5.0);
+        assert!((mid.abs() - 180.0).abs() < 1e-3, "a mitad de camino mira atrás (±180°), no adelante: {mid}");
+        assert!((l.yaw_at(2.5) - 175.0).abs() < 1e-2);
+        // El sonido gira con él: la misma fuente cambia de azimut en el tiempo.
+        let src = p.tracks[0].spatial.as_ref().unwrap().pos_at(0.0);
+        let a0 = relation(src, &l.at(0.0)).azimuth;
+        let a10 = relation(src, &l.at(10.0)).azimuth;
+        assert!((a0 - a10).abs() > 10.0, "azimut {a0} → {a10}");
+        // Se guarda y se deshace en un paso.
+        let back = scene_from_dto(&serde_json::from_str(&serde_json::to_string(&scene_to_dto(&p.spatial)).unwrap()).unwrap()).unwrap();
+        assert_eq!(back.listener, p.spatial.listener);
+        hist.undo(&mut p);
+        assert!((p.spatial.listener.yaw_at(10.0) - 170.0).abs() < 1e-3);
+        // Borrar deja la orientación del cabezal como fija.
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"field": "yaw", "value": 45.0})).unwrap();
+        call(&reg, &mut p, &mut c, "core.odeon.clear_pos_auto", json!({"listener": true})).unwrap();
+        assert!(!p.spatial.listener.automated());
+        assert!((p.spatial.listener.yaw_deg - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn el_oyente_es_una_camara_que_mira_hacia_su_orientacion() {
+        use crate::editors::odeon_view::look_dir;
+        let lis = [1.0, -2.0, 1.6];
+        for yaw in [0.0f32, 90.0, -135.0] {
+            let c = camera_shape(lis, [lis[0] + look_dir(yaw)[0], lis[1] + look_dir(yaw)[1], lis[2]], 0.5);
+            assert_eq!(c.apex, lis);
+            let mid = c.base.iter().fold([0.0f32; 3], |m, q| [m[0] + q[0] / 4.0, m[1] + q[1] / 4.0, m[2] + q[2] / 4.0]);
+            let (dx, dy) = (mid[0] - lis[0], mid[1] - lis[1]);
+            assert!(((dx * dx + dy * dy).sqrt() - 0.5).abs() < 1e-4, "la boca a `size` del vértice");
+            // Misma convención que el azimut: 0° = +y, 90° = +x.
+            let ang = dx.atan2(dy).to_degrees();
+            assert!(((ang - yaw + 540.0) % 360.0 - 180.0).abs() < 0.01, "yaw {yaw}: mira a {ang}");
+            assert!(c.up[2][2] > c.base[2][2] && c.up[2][2] > c.base[3][2], "el triángulo queda arriba");
+        }
+        // Mirando justo hacia arriba: no hay NaN.
+        let v = camera_shape([0.0, 0.0, 1.0], [0.0, 0.0, 5.0], 0.5);
+        assert!(v.base.iter().chain(v.up.iter()).flatten().all(|x| x.is_finite()));
     }
 }
