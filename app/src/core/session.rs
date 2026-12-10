@@ -80,6 +80,8 @@ struct TrackDto {
     arm: bool,
     fx: bool,
     phase: bool,
+    #[serde(default)]
+    input: u8,
     pan: f32,
     vol: f32,
     clips: Vec<ClipDto>,
@@ -166,6 +168,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 arm: t.arm,
                 fx: t.fx,
                 phase: t.phase,
+                input: t.input,
                 pan: t.pan,
                 vol: t.vol,
                 vol_env: t.vol_env.nodes.clone(),
@@ -338,7 +341,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0) });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0) });
     }
 
     // Clips de video: datos externos, se validan igual que los de audio.

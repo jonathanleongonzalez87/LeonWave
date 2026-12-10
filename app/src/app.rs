@@ -692,6 +692,9 @@ impl LeonWaveApp {
                     ui.selectable_value(&mut draft.buffer, Some(b), format!("{b} muestras"));
                 }
             });
+            ui.add_space(6.0);
+            ui.label("Compensación de latencia de entrada (ms): adelanta las tomas grabadas");
+            ui.add(egui::DragValue::new(&mut draft.input_latency_ms).range(0.0..=500.0).speed(0.5).suffix(" ms")).on_hover_text("Se resta al punto donde se inserta la toma. Mide el desfase grabando un clic y ajusta hasta que coincida; 0 = sin compensar");
             if !msg.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(msg.as_str()).size(10.5).color(theme::CREAM));
@@ -724,6 +727,7 @@ impl LeonWaveApp {
                 None => format!("Salida activa: {} ({} Hz)", self.audio.device_name, self.audio.device_rate),
             };
             if err.is_none() {
+                self.ctx.input_channels = crate::core::audio::input_info(d.input.as_deref()).map(|i| i.1).unwrap_or(2);
                 self.audio_prefs = d;
                 if self.persist {
                     if let Err(e) = self.audio_prefs.save() {
@@ -862,6 +866,10 @@ impl LeonWaveApp {
         // Metrónomo y monitoreo siguen a los botones; se guardan en las preferencias al cambiar.
         self.audio.set_metronome(self.ctx.metronome, self.project.tempo as f64);
         self.audio.set_monitor(self.ctx.monitor);
+        self.ctx.input_latency_ms = self.audio_prefs.input_latency_ms;
+        if self.persist && self.ctx.input_channels == 0 {
+            self.ctx.input_channels = crate::core::audio::input_info(self.audio_prefs.input.as_deref()).map(|i| i.1).unwrap_or(2);
+        }
         let (m, mo, ci) = (self.ctx.metronome, self.ctx.monitor, self.ctx.count_in);
         if self.persist && (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) != (m, mo, ci) {
             (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) = (m, mo, ci);
@@ -921,7 +929,9 @@ impl LeonWaveApp {
         }
         if self.ctx.recording && self.recorder.is_none() {
             self.count_state = 0;
-            match crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap())) {
+            // Canal de entrada de la pista armada que recibirá la toma (en Edición de Onda no hay pista: 1+2).
+            let rec_channel = if self.ctx.mode == EditMode::NonDestructive { self.project.tracks.iter().find(|t| Some(t.id) == self.ctx.selected_track && t.arm).or_else(|| self.project.tracks.iter().find(|t| t.arm)).map(|t| t.input).unwrap_or(0) } else { 0 };
+            match crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap()), rec_channel) {
                 Ok(r) => {
                     if self.ctx.mode == EditMode::NonDestructive {
                         // En la Multipista se oye el resto de la sesión mientras se graba.

@@ -165,6 +165,8 @@ pub struct Track {
     pub arm: bool,
     pub fx: bool,
     pub phase: bool,
+    /// Canal de entrada al grabar: 0 = automático (canales 1 y 2), n = el canal n como mono.
+    pub input: u8,
     /// -100 (izquierda) .. 100 (derecha)
     pub pan: f32,
     /// Posición del fader 0..1 (0.8 = 0 dB).
@@ -458,7 +460,7 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, pan, vol, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);

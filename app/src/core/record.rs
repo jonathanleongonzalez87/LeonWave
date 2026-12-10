@@ -45,7 +45,7 @@ pub struct Take {
 }
 
 impl Recorder {
-    pub fn start(prefs: &AudioPrefs, tap: Option<MonitorTap>) -> Result<Self, String> {
+    pub fn start(prefs: &AudioPrefs, tap: Option<MonitorTap>, channel: u8) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = match &prefs.input {
             Some(n) => host.input_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| &x == n).unwrap_or(false)).ok_or_else(|| format!("'{n}' ya no está conectado"))?,
@@ -62,9 +62,9 @@ impl Recorder {
             d.1.reserve(rate as usize * 30);
         }
         let stream = match fmt {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels, tap)?,
-            cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels, tap)?,
-            cpal::SampleFormat::U16 => build::<u16>(&device, &cfg, shared.clone(), rate, channels, tap)?,
+            cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
+            cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
+            cpal::SampleFormat::U16 => build::<u16>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
             _ => return Err("formato de muestra de entrada no soportado".into()),
         };
         stream.play().map_err(|e| e.to_string())?;
@@ -101,7 +101,7 @@ impl Recorder {
     }
 }
 
-fn build<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, shared: Arc<Shared>, rate: u32, channels: u16, tap: Option<MonitorTap>) -> Result<cpal::Stream, String>
+fn build<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, shared: Arc<Shared>, rate: u32, channels: u16, tap: Option<MonitorTap>, channel: u8) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
@@ -124,8 +124,14 @@ where
                 let mut mon = tap.as_ref().filter(|t| t.on.load(Ordering::Relaxed) && t.out_rate.load(Ordering::Relaxed) == rate).and_then(|t| t.q.try_lock().ok().map(|q| (t, q)));
                 let (mut pl, mut pr) = (0.0f32, 0.0f32);
                 for frame in data.chunks(ch) {
-                    let l = f32::from_sample(frame[0]);
-                    let r = if ch > 1 { f32::from_sample(frame[1]) } else { l };
+                    // Canal elegido en la pista: ese canal como mono (si no existe, el 1); 0 = canales 1 y 2.
+                    let (l, r) = if channel > 0 {
+                        let c = f32::from_sample(frame[(channel as usize - 1).min(frame.len() - 1)]);
+                        (c, c)
+                    } else {
+                        let l = f32::from_sample(frame[0]);
+                        (l, if ch > 1 { f32::from_sample(frame[1]) } else { l })
+                    };
                     pl = pl.max(l.abs());
                     pr = pr.max(r.abs());
                     d.0.push(l);

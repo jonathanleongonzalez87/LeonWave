@@ -93,6 +93,18 @@ impl Addon for MultitrackModule {
                     return Err("La toma del punch es demasiado corta; se descartó".into());
                 }
             }
+            // Compensación de latencia de entrada: la toma se adelanta lo que tardó en llegar el sonido.
+            let lat = (cx.ctx.input_latency_ms.clamp(0.0, 500.0) as f64) / 1000.0;
+            let mut start = cx.ctx.rec_start.clamp(0.0, 86_400.0) - lat;
+            if start < 0.0 {
+                let cut = ((-start * take.rate as f64) as usize).min(take.l.len());
+                take.l.drain(..cut);
+                take.r.drain(..cut);
+                start = 0.0;
+                if take.l.len() < take.rate as usize / 20 {
+                    return Err("La toma es demasiado corta tras compensar la latencia; se descartó".into());
+                }
+            }
             let n = cx.project.files.len() + 1;
             let fid = cx.project.alloc_id();
             let color = PALETTE[cx.project.files.len() % PALETTE.len()];
@@ -100,14 +112,13 @@ impl Addon for MultitrackModule {
             let file = AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r));
             let dur = file.duration();
             cx.project.files.push(file);
-            let start = cx.ctx.rec_start.clamp(0.0, 86_400.0);
             let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
             cx.project.bars = cx.project.bars.max(need.min(1024));
             let cid = cx.project.alloc_id();
             let extra = cx.project.alloc_id();
             let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
             if let Some((s, e)) = punch {
-                punch_cut(tr, s, s + dur.min(e - s), extra);
+                punch_cut(tr, start, start + dur.min(e - s), extra);
             }
             tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             cx.ctx.selected_clip = Some((tid, cid));
@@ -118,7 +129,7 @@ impl Addon for MultitrackModule {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();
             let color = PALETTE[(n - 1) % PALETTE.len()];
-            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
         }).category("Multipista").shortcut("Ctrl+Q"))?;
@@ -183,7 +194,7 @@ impl Addon for MultitrackModule {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
-                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
                         tid
                     }
                 };
@@ -336,6 +347,14 @@ impl Addon for MultitrackModule {
                     }
                     t.color = [c[0], c[1], c[2]];
                     format!("{}: color cambiado", t.name)
+                }
+                "input" => {
+                    let n = f(a, "value").ok_or("falta el canal")?;
+                    if !(0.0..=32.0).contains(&n) {
+                        return Err("canal de entrada fuera de rango (0–32)".into());
+                    }
+                    t.input = n as u8;
+                    if t.input == 0 { format!("{}: entrada automática (1+2)", t.name) } else { format!("{}: entrada canal {}", t.name, t.input) }
                 }
                 "name" => {
                     t.name = s(a, "value").ok_or("falta valor")?.to_string();

@@ -23,6 +23,9 @@ pub struct AudioPrefs {
     pub monitor: bool,
     #[serde(default)]
     pub count_in: u8,
+    /// Latencia de entrada en ms: las tomas se adelantan ese tiempo al insertarlas en la Multipista.
+    #[serde(default)]
+    pub input_latency_ms: f32,
 }
 
 /// Tamaños de buffer ofrecidos en la ventana.
@@ -39,6 +42,7 @@ impl AudioPrefs {
         p.input = p.input.filter(|s| s.len() <= 200);
         p.buffer = p.buffer.filter(|b| BUFFER_SIZES.contains(b));
         p.count_in = p.count_in.min(2);
+        p.input_latency_ms = if p.input_latency_ms.is_finite() { p.input_latency_ms.clamp(0.0, 500.0) } else { 0.0 };
         p
     }
     pub fn save(&self) -> Result<(), String> {

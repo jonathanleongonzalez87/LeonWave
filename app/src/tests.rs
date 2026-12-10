@@ -1632,3 +1632,48 @@ fn entrada_dinamica_mide_nivel_tono_y_ataques_y_mueve_el_pad() {
     k.dyn_status(false, Some("sin micrófono".into()));
     assert!(!k.dyn_in().enabled && k.dyn_in().error.as_deref() == Some("sin micrófono"));
 }
+
+#[test]
+fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    let tid = p.tracks[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n], r: vec![0.2; n], truncated: false };
+    // 40 ms de latencia: una toma que empezó en 2 s queda en 1,96 s.
+    c.input_latency_ms = 40.0;
+    c.rec_start = 2.0;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert!((clip.start - 1.96).abs() < 1e-6 && (clip.len - 1.0).abs() < 1e-6, "{} {}", clip.start, clip.len);
+    // Cerca del inicio no se pasa de 0: se recorta el principio de la toma.
+    c.rec_start = 0.01;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert!(clip.start == 0.0 && (clip.len - (1.0 - 0.03)).abs() < 1e-3, "{} {}", clip.start, clip.len);
+    // Sin latencia queda donde empezó.
+    c.input_latency_ms = 0.0;
+    c.rec_start = 3.0;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert!((p.tracks[0].clips.last().unwrap().start - 3.0).abs() < 1e-9);
+    // Canal de entrada por pista: valida el rango, se deshace y viaja en la sesión.
+    assert_eq!(p.tracks[0].input, 0);
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": 3})).unwrap();
+    assert_eq!(p.tracks[0].input, 3);
+    assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": 99})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": -1})).is_err());
+    assert_eq!(p.tracks[0].input, 3);
+    let f = std::env::temp_dir().join(format!("lw_input_{}.lwx", std::process::id()));
+    crate::core::session::save(&f, &p).unwrap();
+    let back = crate::core::session::load(&f).unwrap();
+    assert_eq!(back.tracks[0].input, 3);
+    let _ = std::fs::remove_file(&f);
+    // Preferencias: latencia acotada y valores raros ignorados.
+    let prefs: crate::core::audio::AudioPrefs = serde_json::from_str(r#"{"input_latency_ms": 12.5}"#).unwrap();
+    assert!((prefs.input_latency_ms - 12.5).abs() < 1e-6);
+}

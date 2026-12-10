@@ -627,6 +627,28 @@ impl Editor for MultitrackEditor {
                 if flag_button(&ph, ui, r, ui.id().with(("flag", t.id, *field)), lab, *on, *bg, *fg, tip) {
                     cx.invoke("core.mt.set_track", json!({"track": t.id, "field": field}));
                 }
+                if *field == "arm" {
+                    // Clic derecho: canal del dispositivo de entrada que graba esta pista.
+                    let tid = t.id;
+                    let cur = t.input;
+                    let nch = cx.ctx.input_channels.max(2);
+                    ui.interact(r, ui.id().with(("flag-in", t.id)), Sense::click()).context_menu(|ui| {
+                        ui.label(egui::RichText::new("Entrada de esta pista").size(10.5));
+                        let mut pick: Option<u8> = None;
+                        if ui.selectable_label(cur == 0, "Automático (canales 1 + 2)").clicked() {
+                            pick = Some(0);
+                        }
+                        for c in 1..=nch.min(32) as u8 {
+                            if ui.selectable_label(cur == c, format!("Canal {c} (mono)")).clicked() {
+                                pick = Some(c);
+                            }
+                        }
+                        if let Some(c) = pick {
+                            cx.invoke("core.mt.set_track", json!({"track": tid, "field": "input", "value": c}));
+                            ui.close_menu();
+                        }
+                    });
+                }
             }
             ph.text(pos2(hr.min.x + 12.0, hr.max.y - 22.0), Align2::LEFT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(10.0), theme::GRAY300);
             let sr = Rect::from_min_max(pos2(hr.min.x + 62.0, hr.max.y - 30.0), pos2(hr.max.x - 12.0, hr.max.y - 14.0));
