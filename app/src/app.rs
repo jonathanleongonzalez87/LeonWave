@@ -1784,17 +1784,53 @@ impl LeonWaveApp {
                 self.op_item(ui, "core.mt.delete_clip", None);
             });
             ui.menu_button(RichText::new("Efectos").size(11.5).color(theme::GRAY300), |ui| {
-                let ids: Vec<(String, String)> = self.registry.operators.values().filter(|o| matches!(o.category.as_str(), "Efectos" | "Generar" | "Addons")).map(|o| (o.id.clone(), o.category.clone())).collect();
-                let mut last = String::new();
-                for (id, cat) in ids {
-                    if cat != last {
-                        if !last.is_empty() {
-                            ui.separator();
-                        }
-                        ui.label(RichText::new(cat.to_uppercase()).size(9.5).color(theme::GRAY300));
-                        last = cat;
+                // Efectos de pila (cualquier sala) y procesos de Edición de Onda, por categorías (Issue #112).
+                use crate::core::catalog::{self, Category, Kind};
+                ui.set_min_width(240.0);
+                ui.menu_button("Agregar efecto al bastidor", |ui| {
+                    if let Some(key) = crate::editors::effects::effect_menu(ui) {
+                        self.requests.push(Request::Invoke(Invocation { op: "core.mt.fx_add".into(), args: json!({"kind": key}), coalesce: None }));
                     }
-                    self.op_item(ui, &id, None);
+                });
+                ui.separator();
+                if self.ctx.mode != EditMode::Destructive {
+                    ui.label(RichText::new("Los procesos escriben en el archivo: están en Edición de Onda (Ctrl+1).").size(10.0).color(theme::GRAY300));
+                    return;
+                }
+                ui.label(RichText::new("PROCESOS · EDICIÓN DE ONDA").size(9.5).color(theme::GRAY300));
+                // Procesos del catálogo y los de addons que se registran con el nombre de una categoría.
+                let addon_ops = |c: Category| -> Vec<(String, String)> {
+                    self.registry.operators.values().filter(|o| Category::from_label(&o.category) == Some(c) && catalog::entry(&o.id).is_none()).map(|o| (o.id.clone(), o.label.clone())).collect()
+                };
+                let groups: Vec<(Category, Vec<(String, String)>)> = Category::ALL
+                    .into_iter()
+                    .map(|c| {
+                        let mut v: Vec<(String, String)> = catalog::of(c, Kind::Process).map(|e| (e.key.to_string(), e.name.to_string())).collect();
+                        v.extend(addon_ops(c));
+                        (c, v)
+                    })
+                    .filter(|(c, v)| c.has_processes() || !v.is_empty())
+                    .collect();
+                for (c, items) in groups {
+                    if items.is_empty() {
+                        ui.add_enabled(false, egui::Button::new(c.label())).on_disabled_hover_text(format!("Próximamente · Issue #{}", c.issue()));
+                        continue;
+                    }
+                    ui.menu_button(c.label(), |ui| {
+                        ui.set_min_width(220.0);
+                        for (id, name) in &items {
+                            self.op_item(ui, id, Some(name));
+                        }
+                    });
+                }
+                // Operadores de addons sin categoría del catálogo.
+                let others: Vec<String> = self.registry.operators.values().filter(|o| o.category == "Addons").map(|o| o.id.clone()).collect();
+                if !others.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("ADDONS").size(9.5).color(theme::GRAY300));
+                    for id in others {
+                        self.op_item(ui, &id, None);
+                    }
                 }
             });
             ui.menu_button(RichText::new("Vista").size(11.5).color(theme::GRAY300), |ui| {

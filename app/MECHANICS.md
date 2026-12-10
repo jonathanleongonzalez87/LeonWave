@@ -84,4 +84,7 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Rangos del de-esser | 2 a 12 kHz, umbral −60 a 0 dB, ratio 1 a 20, reducción máx. 0 a 24 dB, ataque 0.1 a 20 ms, liberación 10 a 500 ms | **estimado** |
 | Detector del de-esser | pico de muestra tras un pasa altos de 2.º orden (Butterworth) en la frecuencia; mide hasta ~0.5 dB menos que el pico real en agudos muy altos | diseño (verificado en pruebas) |
 | Banda dividida | estante agudo dinámico en la frecuencia (Q 0.707) con ganancia −reducción: nunca baja más que el tope y con 0 dB es transparente | diseño (verificado en pruebas) |
+| Efecto y proceso | efecto: va en la pila y suena en tiempo real en cualquier sala; proceso: solo Edición de Onda, escribe en el archivo (selección o todo) | diseño (Issue #112) |
+| Categorías | 11, en este orden: Amplitud y compresión, Retardo y eco, Diagnóstico, Filtro y ecualizador, Modulación, Reducción de ruido / Restauración, Reverberación, Especiales, Imagen estéreo, Tiempo y tono, Generar; Diagnóstico y Generar son solo procesos | diseño (Issue #112) |
+| Procesos de addons | un operador de addon cuya categoría se llame como una del catálogo aparece en esa categoría del menú Efectos (ej.: Generar tono → Generar) | diseño (Issue #112) |
 

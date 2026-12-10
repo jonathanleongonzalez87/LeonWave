@@ -30,6 +30,31 @@ fn card_rect<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, 
     (r.inner, r.response.rect)
 }
 
+/// Submenús por categoría de «Agregar Efecto» (solo efectos de pila, nunca procesos). Las
+/// categorías que aún no tienen efectos se ven apagadas con su Issue. Devuelve la clave elegida.
+pub fn effect_menu(ui: &mut egui::Ui) -> Option<&'static str> {
+    use crate::core::catalog::{self, Category, Kind};
+    ui.set_min_width(220.0);
+    let mut pick = None;
+    for c in Category::ALL.into_iter().filter(|c| c.has_effects()) {
+        let items: Vec<_> = catalog::of(c, Kind::Effect).collect();
+        if items.is_empty() {
+            ui.add_enabled(false, egui::Button::new(c.label())).on_disabled_hover_text(format!("Próximamente · Issue #{}", c.issue()));
+            continue;
+        }
+        ui.menu_button(c.label(), |ui| {
+            ui.set_min_width(200.0);
+            for e in items {
+                if ui.button(e.name).on_hover_text(e.desc).clicked() {
+                    pick = Some(e.key);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+    pick
+}
+
 /// Lugar de inserción (0..=n) para el puntero en `y`: antes de la primera tarjeta cuyo centro queda debajo.
 fn drop_slot(rects: &[egui::Rect], y: f32) -> usize {
     rects.iter().take_while(|r| r.center().y < y).count()
@@ -76,12 +101,8 @@ impl Editor for EffectsEditor {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 // Pila de efectos (como los modificadores de Blender): «Agregar Efecto» y una tarjeta por efecto.
                 ui.menu_button(RichText::new("+  Agregar Efecto").size(11.5).strong().color(theme::CREAM), |ui| {
-                    ui.set_min_width(180.0);
-                    for (key, label) in fx::CATALOG {
-                        if ui.button(label).clicked() {
-                            cx.invoke("core.mt.fx_add", json!({"kind": key}));
-                            ui.close_menu();
-                        }
+                    if let Some(key) = effect_menu(ui) {
+                        cx.invoke("core.mt.fx_add", json!({"kind": key}));
                     }
                 })
                 .response

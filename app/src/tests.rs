@@ -1973,9 +1973,9 @@ mod fx_rack {
         let names = |p: &Project| p.fx_slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         // Todo el catálogo se puede agregar a una pila vacía; entra encendido y al final.
         p.fx_slots.clear();
-        for (k, label) in fx::CATALOG {
-            let i = add(&reg, &mut p, &mut c, k);
-            assert_eq!((p.fx_slots[i].params.key(), p.fx_slots[i].name.as_str()), (k, label));
+        for e in crate::core::catalog::effects() {
+            let i = add(&reg, &mut p, &mut c, e.key);
+            assert_eq!((p.fx_slots[i].params.key(), p.fx_slots[i].name.as_str()), (e.key, e.name));
             assert!(p.fx_slots[i].enabled);
         }
         assert!(call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "denoise"})).is_err());
@@ -2024,6 +2024,58 @@ mod fx_rack {
         assert_eq!(drop_target(&r, 2, -50.0), 0, "encima de todo: primera");
         assert_eq!(drop_target(&r, 2, 150.0), 1);
         assert_eq!(drop_target(&r, 1, 120.0), 1, "sobre sí misma: no se mueve");
+    }
+
+    #[test]
+    fn catalogo_cada_cosa_en_una_sola_categoria() {
+        use crate::core::catalog::{self, Category, Kind};
+        use std::collections::HashSet;
+        let (reg, _h, _l) = setup();
+        // Claves únicas: cada efecto o proceso está una sola vez, en una sola categoría.
+        let keys: HashSet<&str> = catalog::ENTRIES.iter().map(|e| e.key).collect();
+        assert_eq!(keys.len(), catalog::ENTRIES.len());
+        let names: HashSet<&str> = catalog::ENTRIES.iter().map(|e| e.name).collect();
+        assert_eq!(names.len(), catalog::ENTRIES.len(), "nombres repetidos en el catálogo");
+        for e in catalog::ENTRIES.iter() {
+            match e.kind {
+                // Cada efecto se puede crear y vuelve a su clave; nunca en Diagnóstico ni Generar.
+                Kind::Effect => {
+                    let p = FxParams::from_key(e.key).unwrap_or_else(|| panic!("efecto sin parámetros: {}", e.key));
+                    assert_eq!((p.key(), p.label()), (e.key, e.name));
+                    assert!(e.category.has_effects(), "{} en una categoría solo de procesos", e.key);
+                }
+                // Cada proceso es un operador de Edición de Onda que existe.
+                Kind::Process => {
+                    assert!(e.key.starts_with("core.wave."), "{} no es de Edición de Onda", e.key);
+                    assert!(reg.op(e.key).is_some(), "falta el operador {}", e.key);
+                    assert!(e.category.has_processes(), "{} en una categoría sin procesos", e.key);
+                }
+            }
+        }
+        // Todos los tipos de efecto del bastidor están en el catálogo.
+        let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
+        for k in ["gate", "eq", "comp", "deesser", "limiter"] {
+            assert!(fx_keys.contains(&k), "falta {k}");
+        }
+        // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
+        assert_eq!(Category::ALL.len(), 11);
+        for c in Category::ALL {
+            assert_eq!(Category::from_label(c.label()), Some(c));
+            assert!(c.has_effects() || c.has_processes(), "{} no tendría nada", c.label());
+        }
+        // El generador de tonos (addon) cae en Generar por su categoría.
+        assert_eq!(reg.op("addon.tones.generate").map(|o| Category::from_label(&o.category)), Some(Some(Category::Generate)));
+    }
+
+    #[test]
+    fn los_procesos_no_entran_al_bastidor() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        assert!(crate::core::catalog::effects().all(|e| !e.key.starts_with("core.")));
+        let err = call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "core.wave.normalize"})).unwrap_err();
+        assert!(err.contains("proceso"), "{err}");
+        assert_eq!(p.fx_slots.len(), 2);
     }
 
     /// Bastidor de un solo efecto activo sobre el archivo 1 completo: lo que se oiría en Edición de Onda.
