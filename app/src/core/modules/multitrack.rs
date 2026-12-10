@@ -525,10 +525,13 @@ impl Addon for MultitrackModule {
 
         // Pila del bastidor (como los modificadores de Blender): agregar, quitar, mover y duplicar.
         r.operator(op("fx_add", "Agregar efecto al bastidor", |cx, a| {
-            use crate::core::fx::{FxParams, CATALOG};
+            use crate::core::{catalog, fx::FxParams};
             let key = s(a, "kind").ok_or("falta el tipo de efecto")?;
             let params = FxParams::from_key(key).ok_or_else(|| {
-                let keys: Vec<&str> = CATALOG.iter().map(|(k, _)| *k).collect();
+                if catalog::entry(key).is_some() {
+                    return format!("«{key}» es un proceso de Edición de Onda, no un efecto del bastidor");
+                }
+                let keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
                 format!("efecto desconocido: {key} (hay: {})", keys.join(", "))
             })?;
             let slots = &mut cx.project.fx_slots;

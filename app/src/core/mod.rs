@@ -6,6 +6,7 @@ pub mod tartarus;
 pub mod dyninput;
 pub mod audio_io;
 pub mod caches;
+pub mod catalog;
 pub mod context;
 pub mod dsp;
 pub mod events;

@@ -283,14 +283,6 @@ pub enum FxParams {
     Limiter(LimiterParams),
 }
 
-/// Efectos que ofrece «Agregar Efecto», en el orden de la lista: (clave, nombre).
-pub const CATALOG: [(&str, &str); 5] = [
-    ("gate", "Puerta de Ruido"),
-    ("eq", "EQ Paramétrico"),
-    ("comp", "Compresor"),
-    ("deesser", "De-esser"),
-    ("limiter", "Limitador"),
-];
 
 fn clampf(v: f32, (lo, hi): (f32, f32), def: f32) -> f32 {
     if v.is_finite() {
@@ -301,7 +293,7 @@ fn clampf(v: f32, (lo, hi): (f32, f32), def: f32) -> f32 {
 }
 
 impl FxParams {
-    /// Efecto nuevo, con valores por defecto, a partir de su clave de `CATALOG`.
+    /// Efecto nuevo, con valores por defecto, a partir de su clave del catálogo (`core::catalog`).
     pub fn from_key(key: &str) -> Option<FxParams> {
         Some(match key {
             "gate" => FxParams::Gate(GateParams::default()),
@@ -312,7 +304,7 @@ impl FxParams {
             _ => return None,
         })
     }
-    /// Clave de `CATALOG` del efecto.
+    /// Clave del efecto en el catálogo.
     pub fn key(&self) -> &'static str {
         match self {
             FxParams::Gate(_) => "gate",
@@ -324,8 +316,7 @@ impl FxParams {
     }
     /// Nombre del efecto en la lista.
     pub fn label(&self) -> &'static str {
-        let k = self.key();
-        CATALOG.iter().find(|(c, _)| *c == k).map_or("Efecto", |(_, n)| n)
+        super::catalog::entry(self.key()).map_or("Efecto", |e| e.name)
     }
     /// Los mismos parámetros que un efecto recién agregado.
     pub fn defaults(&self) -> FxParams {
