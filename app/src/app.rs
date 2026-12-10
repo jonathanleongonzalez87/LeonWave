@@ -69,6 +69,8 @@ pub struct LeonWaveApp {
     last_mix_build: f64,
     was_playing: bool,
     last_play_file_version: u64,
+    /// Cadena del bastidor con la que se armó el último buffer de Edición de Onda.
+    last_play_fx: Vec<crate::core::project::FxSlot>,
     saved_playhead: [f64; 2],
     screenshot: Option<PathBuf>,
     frame: u64,
@@ -211,6 +213,7 @@ impl LeonWaveApp {
             last_mix_build: 0.0,
             was_playing: false,
             last_play_file_version: 0,
+            last_play_fx: vec![],
             saved_playhead: [5.76, 0.18 * Project::demo_session_len()],
             screenshot,
             frame: 0,
@@ -1263,8 +1266,10 @@ impl LeonWaveApp {
         let (name, sr, l, r) = if self.ctx.mode == EditMode::Destructive {
             let Some(f) = self.project.file(self.ctx.active_file) else { return };
             let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
-            let l: Vec<f32> = f.l.iter().map(|v| v * g).collect();
-            let r: Vec<f32> = f.r.iter().map(|v| v * g).collect();
+            // La misma cadena del bastidor que se oye al reproducir.
+            let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
+            crate::core::fx::process_chain(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r);
+            l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= g);
             (f.name.clone(), f.sample_rate, l, r)
         } else {
             let (l, r) = dsp::mixdown(&self.project);
@@ -1475,10 +1480,20 @@ impl LeonWaveApp {
             EditMode::Destructive => {
                 let f = self.project.file(self.ctx.active_file)?;
                 self.last_play_file_version = f.version;
-                Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain: dsp::db_to_lin(self.project.out_gain_db as f64) as f32 })
+                self.last_play_fx = self.project.fx_slots.clone();
+                let gain = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
+                if !crate::core::fx::chain_active(&self.project.fx_slots) {
+                    self.ctx.fx_report = None;
+                    return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain });
+                }
+                let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
+                let rep = crate::core::fx::process_chain(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r);
+                self.ctx.fx_report = Some((std::sync::Arc::new(rep), f.sample_rate as f64));
+                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain })
             }
             EditMode::NonDestructive => {
-                let (l, r) = dsp::mixdown(&self.project);
+                let (l, r, rep) = dsp::mixdown_fx(&self.project);
+                self.ctx.fx_report = Some((std::sync::Arc::new(rep), SESSION_RATE as f64));
                 self.mix_dirty = false;
                 Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 })
             }
@@ -1527,7 +1542,10 @@ impl LeonWaveApp {
                 self.audio.set_looping(self.ctx.looping);
                 let stale = match self.ctx.mode {
                     EditMode::NonDestructive => self.mix_dirty && now - self.last_mix_build > 0.15,
-                    EditMode::Destructive => self.project.file(self.ctx.active_file).map(|f| f.version != self.last_play_file_version).unwrap_or(false),
+                    EditMode::Destructive => {
+                        self.project.file(self.ctx.active_file).map(|f| f.version != self.last_play_file_version).unwrap_or(false)
+                            || (self.project.fx_slots != self.last_play_fx && now - self.last_mix_build > 0.15)
+                    }
                 };
                 if stale {
                     if let Some(b) = self.play_buffer() {

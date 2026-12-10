@@ -7,6 +7,7 @@ use serde_json::json;
 use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
+use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -57,16 +58,31 @@ impl Editor for EffectsEditor {
                     card(ui, |ui| {
                         ui.horizontal(|ui| {
                             let mut on = s.enabled;
-                            if ui.checkbox(&mut on, "").changed() {
+                            if ui.checkbox(&mut on, "").on_hover_text("Activar o poner en bypass").changed() {
                                 cx.invoke("core.mt.fx_toggle", json!({"slot": i}));
                             }
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&s.name).size(11.5).color(theme::CREAM));
-                                ui.label(RichText::new(&s.detail).size(10.0).color(theme::GRAY300));
+                                ui.label(RichText::new(s.detail()).size(10.0).color(theme::GRAY300));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(RichText::new(if s.enabled { "ON" } else { "OFF" }).color(if s.enabled { theme::BRONZE } else { theme::GRAY500 }));
                             });
+                        });
+                        if matches!(s.params, FxParams::Denoise) {
+                            return;
+                        }
+                        // Menos sangría: el bastidor suele ser una columna angosta.
+                        ui.spacing_mut().indent = 6.0;
+                        egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, i)).show(ui, |ui| {
+                            match &s.params {
+                                FxParams::Eq(eq) => eq_ui(ui, cx, i, eq, s.enabled),
+                                FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
+                                FxParams::Denoise => {}
+                            }
+                            if ui.small_button("Restablecer").clicked() {
+                                cx.invoke("core.mt.fx_reset", json!({"slot": i}));
+                            }
                         });
                     });
                 }
@@ -197,5 +213,152 @@ impl Editor for EffectsEditor {
                 ui.add_space(10.0);
             });
         });
+    }
+}
+
+/// Frecuencia → x en una escala logarítmica de 20 Hz a 20 kHz.
+fn freq_x(rect: egui::Rect, f: f64) -> f32 {
+    let t = ((f / 20.0).log10() / 3.0).clamp(0.0, 1.0);
+    rect.left() + t as f32 * rect.width()
+}
+
+/// Curva de respuesta del EQ (±18 dB) con las frecuencias de cada banda marcadas.
+fn eq_curve(ui: &mut egui::Ui, eq: &EqParams, enabled: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 90.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(6), theme::GRAPHITE900);
+    let (lo, hi) = fx::EQ_GAIN_RANGE;
+    let y_of = |db: f64| rect.bottom() - ((db as f32 - lo) / (hi - lo)).clamp(0.0, 1.0) * rect.height();
+    for f in [100.0, 1_000.0, 10_000.0] {
+        let x = freq_x(rect, f);
+        p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0_f32, theme::cream_a(0.06)));
+    }
+    for db in [-12.0, 0.0, 12.0] {
+        let y = y_of(db);
+        p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0_f32, theme::cream_a(if db == 0.0 { 0.18 } else { 0.06 })));
+    }
+    let sr = crate::core::project::SESSION_RATE as f64;
+    let n = (rect.width() as usize).clamp(32, 400);
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|k| {
+            let t = k as f64 / n as f64;
+            let f = 20.0 * 10f64.powf(3.0 * t);
+            egui::pos2(rect.left() + t as f32 * rect.width(), y_of(eq.response_db(f, sr).clamp(lo as f64 - 6.0, hi as f64 + 6.0)))
+        })
+        .collect();
+    let col = if enabled { theme::ORANGE } else { theme::GRAY500 };
+    p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, col)));
+    for b in eq.bands.iter().filter(|b| b.on) {
+        let y = if b.kind.has_gain() { y_of(b.gain_db as f64) } else { y_of(0.0) };
+        p.circle_filled(egui::pos2(freq_x(rect, b.freq as f64), y), 3.0, col);
+    }
+}
+
+fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabled: bool) {
+    eq_curve(ui, eq, enabled);
+    ui.add_space(4.0);
+    egui::Grid::new(("eq-bands", cx.area_id, slot)).num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
+        for h in ["", "", "Hz", "dB", "Q"] {
+            ui.label(RichText::new(h).size(9.5).color(theme::GRAY500));
+        }
+        ui.end_row();
+        for (bi, b) in eq.bands.iter().enumerate() {
+            let base = format!("fx{slot}-b{bi}");
+            let mut on = b.on;
+            if ui.checkbox(&mut on, "").changed() {
+                cx.invoke("core.mt.fx_set", json!({"slot": slot, "band": bi, "on": on}));
+            }
+            // Nombre corto (el bastidor suele ser angosto); el largo va en la ayuda.
+            let short = match b.kind {
+                BandKind::HighPass => "HP".to_string(),
+                BandKind::LowShelf => "Grave".to_string(),
+                BandKind::HighShelf => "Agudo".to_string(),
+                BandKind::LowPass => "LP".to_string(),
+                BandKind::Peak => format!("C{}", eq.bands[..bi].iter().filter(|x| x.kind == BandKind::Peak).count() + 1),
+            };
+            ui.label(RichText::new(short).size(10.5).color(if b.on { theme::CREAM } else { theme::GRAY500 })).on_hover_text(b.kind.label());
+            let mut f = b.freq;
+            let speed = f.max(20.0) * 0.01;
+            let r = ui.add(egui::DragValue::new(&mut f).range(fx::EQ_FREQ_RANGE.0..=fx::EQ_FREQ_RANGE.1).speed(speed).custom_formatter(|v, _| if v >= 1000.0 { format!("{:.2}k", v / 1000.0) } else { format!("{v:.0}") }).custom_parser(parse_hz)).on_hover_text("Frecuencia (Hz)");
+            if r.changed() {
+                let key = gesture_key(ui, &r, &format!("{base}-f"));
+                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "freq": f}), key);
+            }
+            if b.kind.has_gain() {
+                let mut g = b.gain_db;
+                let r = ui.add(egui::DragValue::new(&mut g).range(fx::EQ_GAIN_RANGE.0..=fx::EQ_GAIN_RANGE.1).speed(0.1).fixed_decimals(1)).on_hover_text("Ganancia (dB)");
+                if r.changed() {
+                    let key = gesture_key(ui, &r, &format!("{base}-g"));
+                    cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "gain_db": g}), key);
+                }
+            } else {
+                ui.label("");
+            }
+            let mut q = b.q;
+            let r = ui.add(egui::DragValue::new(&mut q).range(fx::EQ_Q_RANGE.0..=fx::EQ_Q_RANGE.1).speed(0.02).fixed_decimals(2)).on_hover_text("Q (ancho de banda)");
+            if r.changed() {
+                let key = gesture_key(ui, &r, &format!("{base}-q"));
+                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "q": q}), key);
+            }
+            ui.end_row();
+        }
+    });
+}
+
+type CompRow = (&'static str, &'static str, f32, (f32, f32), &'static str, bool);
+
+fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, enabled: bool) {
+    // Medidor de reducción de ganancia: sigue al cabezal sobre la mezcla procesada.
+    let gr = match (&cx.ctx.fx_report, enabled && cx.ctx.playing) {
+        (Some((rep, sr)), true) => rep.gr_at(cx.ctx.playhead, *sr),
+        _ => 0.0,
+    };
+    let gr_max = cx.ctx.fx_report.as_ref().map(|(r, _)| r.gr_max_db).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Reducción").size(10.5).color(theme::GRAY300));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 70.0).max(40.0), 10.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(3), theme::GRAPHITE900);
+        // Escala de 0 a 24 dB, de derecha a izquierda (como en una consola).
+        let w = (gr / 24.0).clamp(0.0, 1.0) * rect.width();
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.right() - w, rect.top()), rect.max), CornerRadius::same(3), theme::ORANGE);
+        ui.label(RichText::new(if gr < 0.05 { "0.0 dB".to_string() } else { format!("{:.1} dB", -gr) }).size(10.5).strong().color(theme::CREAM));
+    });
+    let max_txt = match &cx.ctx.fx_report {
+        Some(_) if enabled => format!("Máxima en lo reproducido: {:.1} dB", -gr_max),
+        _ => "Reproduce para medir la reducción".to_string(),
+    };
+    ui.label(RichText::new(max_txt).size(10.0).color(theme::GRAY300));
+    // Etiqueta (78) + deslizador + valor (≈70).
+    ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(50.0);
+    // (etiqueta, clave del operador, valor, rango, sufijo, escala logarítmica)
+    let rows: [CompRow; 6] = [
+        ("Umbral", "threshold_db", c.threshold_db, fx::COMP_THRESHOLD_RANGE, " dB", false),
+        ("Ratio", "ratio", c.ratio, fx::COMP_RATIO_RANGE, ":1", true),
+        ("Ataque", "attack_ms", c.attack_ms, fx::COMP_ATTACK_RANGE, " ms", true),
+        ("Liberación", "release_ms", c.release_ms, fx::COMP_RELEASE_RANGE, " ms", true),
+        ("Rodilla", "knee_db", c.knee_db, fx::COMP_KNEE_RANGE, " dB", false),
+        ("Compensación", "makeup_db", c.makeup_db, fx::COMP_MAKEUP_RANGE, " dB", false),
+    ];
+    for (label, key, val, (lo, hi), suffix, log) in rows {
+        ui.horizontal(|ui| {
+            ui.add_sized([78.0, 16.0], egui::Label::new(RichText::new(label).size(10.5).color(theme::GRAY300)));
+            let mut v = val;
+            let r = ui.add(egui::Slider::new(&mut v, lo..=hi).logarithmic(log).suffix(suffix).max_decimals(1));
+            if r.changed() {
+                let k = gesture_key(ui, &r, &format!("fx{slot}-{key}"));
+                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, key: v}), k);
+            }
+        });
+    }
+}
+
+/// Lee «3200», «3.2k» o «3,2 kHz» como hercios.
+fn parse_hz(t: &str) -> Option<f64> {
+    let t = t.trim().to_lowercase().replace(',', ".").replace("hz", "");
+    let t = t.trim();
+    match t.strip_suffix('k') {
+        Some(k) => k.trim().parse::<f64>().ok().map(|v| v * 1000.0),
+        None => t.parse().ok(),
     }
 }

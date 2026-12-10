@@ -441,6 +441,55 @@ impl Addon for MultitrackModule {
             slot.enabled = !slot.enabled;
             Ok(format!("{}: {}", slot.name, if slot.enabled { "activado en cadena" } else { "en bypass" }))
         }).category("Efectos"))?;
+
+        // Parámetros de un efecto. EQ: {"slot", "band", "on"?, "freq"?, "gain_db"?, "q"?}.
+        // Compresor: {"slot", "threshold_db"?, "ratio"?, "attack_ms"?, "release_ms"?, "knee_db"?, "makeup_db"?}.
+        r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
+            use crate::core::fx::FxParams;
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            let num = |k: &str| f(a, k).filter(|v| v.is_finite()).map(|v| v as f32);
+            match &mut slot.params {
+                FxParams::Eq(eq) => {
+                    let bi = u(a, "band").ok_or("falta la banda")? as usize;
+                    let band = eq.bands.get_mut(bi).ok_or("banda inexistente")?;
+                    if let Some(v) = b(a, "on") {
+                        band.on = v;
+                    }
+                    if let Some(v) = num("freq") {
+                        band.freq = v;
+                    }
+                    if let Some(v) = num("gain_db") {
+                        band.gain_db = v;
+                    }
+                    if let Some(v) = num("q") {
+                        band.q = v;
+                    }
+                }
+                FxParams::Comp(c) => {
+                    for (k, dst) in [("threshold_db", &mut c.threshold_db), ("ratio", &mut c.ratio), ("attack_ms", &mut c.attack_ms), ("release_ms", &mut c.release_ms), ("knee_db", &mut c.knee_db), ("makeup_db", &mut c.makeup_db)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
+                FxParams::Denoise => return Err("La reducción de ruido todavía no tiene parámetros".into()),
+            }
+            slot.params.sanitize();
+            Ok(format!("{}: {}", slot.name, slot.detail()))
+        }).category("Efectos"))?;
+
+        r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
+            use crate::core::fx::{CompParams, EqParams, FxParams};
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            slot.params = match slot.params {
+                FxParams::Eq(_) => FxParams::Eq(EqParams::default()),
+                FxParams::Comp(_) => FxParams::Comp(CompParams::default()),
+                FxParams::Denoise => FxParams::Denoise,
+            };
+            Ok(format!("{}: valores por defecto", slot.name))
+        }).category("Efectos"))?;
         Ok(())
     }
 }

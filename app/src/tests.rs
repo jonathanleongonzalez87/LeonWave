@@ -1723,3 +1723,197 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
     let prefs: crate::core::audio::AudioPrefs = serde_json::from_str(r#"{"input_latency_ms": 12.5}"#).unwrap();
     assert!((prefs.input_latency_ms - 12.5).abs() < 1e-6);
 }
+
+// ---------------------------------------------------------------------------
+// Bastidor de efectos (Issue #4): valores medidos con señales de prueba
+// ---------------------------------------------------------------------------
+
+mod fx_rack {
+    use super::*;
+    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams};
+    use crate::core::project::SESSION_RATE;
+
+    const SR: f64 = SESSION_RATE as f64;
+
+    fn sine(freq: f64, secs: f64, amp: f32) -> Vec<f32> {
+        (0..(secs * SR) as usize).map(|i| amp * (std::f64::consts::TAU * freq * i as f64 / SR).sin() as f32).collect()
+    }
+    fn rms(x: &[f32]) -> f64 {
+        (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+    }
+    /// Ganancia medida (dB) del EQ para un seno de `freq` Hz, ya pasado el transitorio.
+    fn eq_gain_db(eq: &EqParams, freq: f64) -> f64 {
+        let x = sine(freq, 1.0, 0.25);
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::eq_process(eq, SR, &mut l, &mut r);
+        let skip = (0.3 * SR) as usize;
+        20.0 * (rms(&l[skip..]) / rms(&x[skip..])).log10()
+    }
+    fn only(kind: BandKind, freq: f32, gain_db: f32, q: f32) -> EqParams {
+        let mut eq = EqParams::default();
+        for b in &mut eq.bands {
+            b.on = false;
+        }
+        eq.bands[0] = fx::EqBand { kind, on: true, freq, gain_db, q };
+        eq
+    }
+
+    #[test]
+    fn eq_campana_mide_la_ganancia_pedida() {
+        let eq = only(BandKind::Peak, 1_000.0, 6.0, 1.0);
+        let at = eq_gain_db(&eq, 1_000.0);
+        assert!((at - 6.0).abs() < 0.1, "a 1 kHz: {at:.3} dB");
+        // Lejos de la banda no cambia.
+        let far = eq_gain_db(&eq, 60.0);
+        assert!(far.abs() < 0.15, "a 60 Hz: {far:.3} dB");
+        // La curva que dibuja la interfaz coincide con lo medido.
+        for f in [200.0, 700.0, 1_000.0, 1_500.0, 5_000.0] {
+            let m = eq_gain_db(&eq, f);
+            let c = eq.response_db(f, SR);
+            assert!((m - c).abs() < 0.1, "{f} Hz: medido {m:.3}, curva {c:.3}");
+        }
+    }
+
+    #[test]
+    fn eq_pasa_altos_y_pasa_bajos_de_segundo_orden() {
+        // Butterworth de 2.º orden: -3 dB en el corte y -12.3 dB una octava más allá.
+        let hp = only(BandKind::HighPass, 100.0, 0.0, fx::Q_BUTTERWORTH);
+        let (c, oct, pass) = (eq_gain_db(&hp, 100.0), eq_gain_db(&hp, 50.0), eq_gain_db(&hp, 2_000.0));
+        assert!((c + 3.01).abs() < 0.1, "HP en el corte: {c:.3}");
+        assert!((oct + 12.30).abs() < 0.2, "HP una octava abajo: {oct:.3}");
+        assert!(pass.abs() < 0.1, "HP banda de paso: {pass:.3}");
+        let lp = only(BandKind::LowPass, 2_000.0, 0.0, fx::Q_BUTTERWORTH);
+        let (c, oct) = (eq_gain_db(&lp, 2_000.0), eq_gain_db(&lp, 4_000.0));
+        assert!((c + 3.01).abs() < 0.1, "LP en el corte: {c:.3}");
+        assert!((oct + 12.30).abs() < 0.3, "LP una octava arriba: {oct:.3}");
+    }
+
+    #[test]
+    fn eq_estantes_llegan_a_su_ganancia() {
+        let ls = only(BandKind::LowShelf, 200.0, -6.0, fx::Q_BUTTERWORTH);
+        let (lo, hi) = (eq_gain_db(&ls, 30.0), eq_gain_db(&ls, 8_000.0));
+        assert!((lo + 6.0).abs() < 0.2, "estante grave abajo: {lo:.3}");
+        assert!(hi.abs() < 0.1, "estante grave arriba: {hi:.3}");
+        let hs = only(BandKind::HighShelf, 4_000.0, 4.0, fx::Q_BUTTERWORTH);
+        let (lo, hi) = (eq_gain_db(&hs, 100.0), eq_gain_db(&hs, 18_000.0));
+        assert!(lo.abs() < 0.1, "estante agudo abajo: {lo:.3}");
+        assert!((hi - 4.0).abs() < 0.25, "estante agudo arriba: {hi:.3}");
+    }
+
+    fn comp(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32) -> CompParams {
+        CompParams { threshold_db, ratio, attack_ms, release_ms, knee_db: 0.0, makeup_db: 0.0 }
+    }
+    /// Reducción aplicada (dB) en cada muestra, para una entrada de nivel constante por tramos.
+    fn comp_gr(c: &CompParams, input: &[f32]) -> Vec<f64> {
+        let (mut l, mut r) = (input.to_vec(), input.to_vec());
+        fx::comp_process(c, SR, &mut l, &mut r);
+        l.iter().zip(input).map(|(o, i)| -20.0 * (*o as f64 / *i as f64).log10()).collect()
+    }
+
+    #[test]
+    fn compresor_ratio_estatica() {
+        // 0.5 = -6.02 dBFS; umbral -20 dB, 4:1 → salida -20 + 13.98/4 = -16.51 dBFS.
+        let c = comp(-20.0, 4.0, 1.0, 50.0);
+        let x = vec![0.5f32; (0.5 * SR) as usize];
+        let gr = comp_gr(&c, &x);
+        let out_db = -6.0206 - gr.last().unwrap();
+        assert!((out_db + 16.505).abs() < 0.02, "salida {out_db:.3} dBFS");
+        // Bajo el umbral no toca nada.
+        let quiet = vec![0.05f32; (0.2 * SR) as usize];
+        assert!(comp_gr(&c, &quiet).last().unwrap().abs() < 1e-6);
+        // La curva estática con rodilla suave es continua y llega a la misma pendiente.
+        let soft = CompParams { knee_db: 6.0, ..c };
+        assert!(soft.gain_reduction_db(-23.0) < 1e-9 && soft.gain_reduction_db(-17.0) > 0.0);
+        assert!((soft.gain_reduction_db(-6.0206) - c.gain_reduction_db(-6.0206)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compresor_ataque_y_liberacion_medidos() {
+        let c = comp(-20.0, 4.0, 10.0, 100.0);
+        let target = c.gain_reduction_db(-6.0206);
+        // Escalón: 0.5 durante 1 s y luego 0.01 (-40 dB, bajo el umbral).
+        let n1 = SR as usize;
+        let mut x = vec![0.5f32; n1];
+        x.extend(vec![0.01f32; n1]);
+        let gr = comp_gr(&c, &x);
+        // Constante de tiempo: 63.2 % al pasar el ataque, 36.8 % al pasar la liberación.
+        let a = gr[(0.010 * SR) as usize] / target;
+        assert!((a - 0.632).abs() < 0.01, "ataque: {a:.3} del objetivo");
+        let rl = gr[n1 + (0.100 * SR) as usize] / target;
+        assert!((rl - 0.368).abs() < 0.01, "liberación: {rl:.3} del objetivo");
+    }
+
+    #[test]
+    fn mezcla_con_bastidor_y_bypass() {
+        let mut p = Project::demo();
+        for s in &mut p.fx_slots {
+            s.enabled = false;
+        }
+        let (dry_l, _) = dsp::mixdown(&p);
+        // EQ plano encendido = mismo resultado exacto (no se procesa).
+        p.fx_slots[0].enabled = true;
+        p.fx_slots[0].params = FxParams::Eq(EqParams::default());
+        assert_eq!(dsp::mixdown(&p).0, dry_l);
+        // Con efectos reales la mezcla cambia, y la reproducción y la exportación (misma función)
+        // dan muestras idénticas en dos pasadas.
+        p.fx_slots[0].params = FxParams::Eq(EqParams::vocal_lift());
+        p.fx_slots[1].enabled = true;
+        let (a, _, rep) = dsp::mixdown_fx(&p);
+        let (b, _) = dsp::mixdown(&p);
+        assert_ne!(a, dry_l);
+        assert_eq!(a, b);
+        assert!(rep.gr_max_db > 0.0, "el compresor de la demo debería actuar");
+        assert_eq!(rep.gr_db.len(), a.len().div_ceil(fx::GR_BLOCK));
+    }
+
+    #[test]
+    fn operador_fx_set_con_deshacer_y_limites() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let mut hist = History::default();
+        let before = p.clone();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 0, "band": 3, "gain_db": 99.0, "freq": 2500.0})).unwrap();
+        hist.push("EQ".into(), before, None);
+        let FxParams::Eq(eq) = &p.fx_slots[0].params else { panic!("el slot 0 es el EQ") };
+        assert_eq!((eq.bands[3].gain_db, eq.bands[3].freq), (fx::EQ_GAIN_RANGE.1, 2500.0));
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 1, "ratio": 8.0, "attack_ms": 0.0})).unwrap();
+        let FxParams::Comp(cp) = &p.fx_slots[1].params else { panic!("el slot 1 es el compresor") };
+        assert_eq!((cp.ratio, cp.attack_ms), (8.0, fx::COMP_ATTACK_RANGE.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 0, "band": 99, "q": 1.0})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 2})).is_err());
+        hist.undo(&mut p);
+        assert_eq!(p.fx_slots[0], Project::demo().fx_slots[0]);
+        call(&reg, &mut p, &mut c, "core.mt.fx_reset", json!({"slot": 0})).unwrap();
+        assert_eq!(p.fx_slots[0].params, FxParams::Eq(EqParams::default()));
+    }
+
+    #[test]
+    fn sesion_guarda_parametros_y_abre_las_antiguas() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 1, "threshold_db": -30.0, "makeup_db": 3.0})).unwrap();
+        let path = tmp_path("fx_rack.lwx");
+        crate::core::session::save(&path, &p).unwrap();
+        let q = crate::core::session::load(&path).unwrap();
+        assert_eq!(q.fx_slots, p.fx_slots);
+        // Una sesión de antes del Issue #4 (sin "params") se abre con parámetros deducidos del nombre.
+        let bytes = std::fs::read(&path).unwrap();
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let mut h: serde_json::Value = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
+        for s in h["fx_slots"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("params");
+        }
+        let hj = serde_json::to_vec(&h).unwrap();
+        let mut old = bytes[..4].to_vec();
+        old.extend((hj.len() as u32).to_le_bytes());
+        old.extend(&hj);
+        old.extend(&bytes[8 + hlen..]);
+        let o = crate::core::session::parse(&old).unwrap();
+        assert!(matches!(o.fx_slots[0].params, FxParams::Eq(_)));
+        assert!(matches!(o.fx_slots[1].params, FxParams::Comp(_)));
+        assert!(matches!(o.fx_slots[2].params, FxParams::Denoise));
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -278,11 +278,28 @@ impl Track {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Un efecto del Bastidor (cadena del bus master). `params` dice qué es y cómo suena.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FxSlot {
     pub name: String,
-    pub detail: String,
     pub enabled: bool,
+    pub params: super::fx::FxParams,
+}
+
+impl FxSlot {
+    pub fn detail(&self) -> String {
+        self.params.summary()
+    }
+}
+
+/// Cadena del bastidor por defecto: EQ, compresor y reducción de ruido (esta aún sin procesar).
+pub fn default_fx_slots(on: bool) -> Vec<FxSlot> {
+    use super::fx::{CompParams, EqParams, FxParams};
+    vec![
+        FxSlot { name: "EQ Paramétrico 7 Bandas".into(), enabled: on, params: FxParams::Eq(EqParams::vocal_lift()) },
+        FxSlot { name: "Compresor Dinámico Studio".into(), enabled: on, params: FxParams::Comp(CompParams::default()) },
+        FxSlot { name: "Reducción de Ruido Adaptativa".into(), enabled: false, params: FxParams::Denoise },
+    ]
 }
 
 #[derive(Clone)]
@@ -402,11 +419,7 @@ impl Project {
             tracks: vec![],
             master_vol: 0.8,
             out_gain_db: 0.0,
-            fx_slots: vec![
-                FxSlot { name: "EQ Paramétrico 5-Bandas".into(), detail: "Realce Vocal +2.5 dB @ 3.2 kHz".into(), enabled: false },
-                FxSlot { name: "Compresor Dinámico Studio".into(), detail: "Ratio 4:1 · Umbral -16 dB".into(), enabled: false },
-                FxSlot { name: "Reducción de Ruido Adaptativa".into(), detail: "Atenuación -18 dB · FFT 2048".into(), enabled: false },
-            ],
+            fx_slots: default_fx_slots(false),
             tempo: 120.0,
             bars: 16,
             video_clips: vec![],
@@ -443,11 +456,7 @@ impl Project {
             tracks: vec![],
             master_vol: 0.8,
             out_gain_db: 0.0,
-            fx_slots: vec![
-                FxSlot { name: "EQ Paramétrico 5-Bandas".into(), detail: "Realce Vocal +2.5 dB @ 3.2 kHz".into(), enabled: true },
-                FxSlot { name: "Compresor Dinámico Studio".into(), detail: "Ratio 4:1 · Umbral -16 dB".into(), enabled: true },
-                FxSlot { name: "Reducción de Ruido Adaptativa".into(), detail: "Atenuación -18 dB · FFT 2048".into(), enabled: false },
-            ],
+            fx_slots: default_fx_slots(true),
             tempo: 92.0,
             bars: 16,
             video_clips: vec![],

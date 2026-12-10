@@ -9,6 +9,7 @@ pub mod caches;
 pub mod context;
 pub mod dsp;
 pub mod events;
+pub mod fx;
 pub mod history;
 pub mod loudness;
 pub mod meters;

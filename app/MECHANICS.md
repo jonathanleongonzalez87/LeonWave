@@ -56,3 +56,18 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Colores del espectrograma | >0.45 naranja, >0.2 bronce, >0.05 bronce oscuro | HTML `drawSpectrumView` |
 | Generador de tonos | 440 Hz, −6 dB, 2 s | **estimado** (inspirado en `Tones.xfm`) |
 | Atajos | Espacio reproducir, Ctrl+Z / Ctrl+Shift+Z, T/V/R herramientas, S ajuste, L bucle, Shift+R grabar, M marcador, Supr borrar, Ctrl+K dividir, Ctrl+1…6 salas, Ctrl+Espacio maximizar | HTML (Espacio, T, V, R, S, L, Shift+R); resto **estimado** |
+
+## Bastidor de efectos (Issue #4)
+| Valor | Número | Origen |
+|---|---|---|
+| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida | diseño |
+| Filtros del EQ | biquads de 2.º orden, fórmulas del «Audio EQ Cookbook» (R. Bristow-Johnson) | referencia pública |
+| Bandas del EQ | HP 80 Hz (apagado), estante grave 120 Hz, campanas 400 Hz / 1.2 kHz / 3.2 kHz, estante agudo 8 kHz, LP 18 kHz (apagado) | **estimado** |
+| Rangos del EQ | 20 Hz a 20 kHz, ±18 dB, Q 0.1 a 18; HP/LP y estantes con Q de Butterworth (0.707) | **estimado** |
+| Realce de la demo | +2.5 dB @ 3.2 kHz | texto del bastidor del diseño HTML |
+| Compresor de la demo | 4:1, umbral −16 dB | texto del bastidor del diseño HTML |
+| Ataque / liberación / rodilla por defecto | 10 ms / 120 ms / 6 dB | **estimado** |
+| Detector del compresor | pico enlazado en estéreo, envolvente en dB; ataque y liberación = constante de tiempo (63 %) | diseño (verificado en pruebas) |
+| Fundido al cambiar el buffer en plena reproducción | 20 ms, ganancias complementarias | **estimado** |
+| Medidor de reducción | un valor máximo cada 480 muestras (10 ms a 48 kHz), escala 0 a 24 dB | **estimado** |
+
