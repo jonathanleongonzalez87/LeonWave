@@ -777,7 +777,7 @@ impl LeonWaveApp {
             self.ctx.playing = false;
             self.was_playing = false;
             let len = l.len() as f64 / sr as f64;
-            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
+            self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
         }
         // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
         self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
@@ -839,7 +839,7 @@ impl LeonWaveApp {
                 if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
                     let len = l.len() as f64 / rate as f64;
                     let pos = self.audio.position().min(len);
-                    self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                    self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
                 }
                 ctx.request_repaint();
             }
@@ -973,7 +973,7 @@ impl LeonWaveApp {
                         if let Some(f) = self.project.file_mut(id) {
                             f.sample_rate = r.rate;
                             f.stereo = true;
-                            f.r = std::sync::Arc::new(vec![]);
+                            f.r = crate::core::samples::Samples::from_vec(vec![]);
                             // Reserva para ~5 min: evita copias grandes de memoria en pleno registro.
                             let (fl, fr) = f.channels_mut();
                             fl.reserve(r.rate as usize * 300);
@@ -1480,7 +1480,7 @@ impl LeonWaveApp {
             EditMode::NonDestructive => {
                 let (l, r) = dsp::mixdown(&self.project);
                 self.mix_dirty = false;
-                Some(PlayBuf { l: Arc::new(l), r: Arc::new(r), sr: SESSION_RATE, gain: 1.0 })
+                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 })
             }
         }
     }
@@ -2069,11 +2069,20 @@ impl LeonWaveApp {
             egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(16, 4)).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new(fmt_time(self.ctx.playhead)).size(24.0).strong().monospace().color(theme::ORANGE));
+                    let rate = self.project.frame_rate;
+                    // En Edición de Onda el timecode cuenta desde el inicio del archivo; en Multipista, desde el inicio de sesión.
+                    let tc0 = if self.ctx.mode == EditMode::Destructive { [0; 4] } else { self.project.tc_start };
+                    let tc = self.ctx.show_timecode;
+                    let main = if tc { rate.format_at(self.ctx.playhead, tc0) } else { fmt_time(self.ctx.playhead) };
+                    let r = ui.add(egui::Label::new(RichText::new(main).size(24.0).strong().monospace().color(theme::ORANGE)).sense(egui::Sense::click())).on_hover_text("Clic: alternar segundos / timecode");
+                    if r.clicked() {
+                        self.requests.push(inv("core.transport.time_display"));
+                    }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if self.ctx.mode == EditMode::Destructive { "HMS · archivo" } else { "HMS · sesión" }).size(10.0).color(theme::GRAY300));
+                        let unit = if self.ctx.mode == EditMode::Destructive { "archivo" } else { "sesión" };
+                        ui.label(RichText::new(if tc { format!("TC {} fps · {unit}", rate.label()) } else { format!("HMS · {unit}") }).size(10.0).color(theme::GRAY300));
                         ui.add_space(14.0);
-                        ui.label(RichText::new(fmt_time(len)).size(10.0).color(theme::GRAY300));
+                        ui.label(RichText::new(if tc { rate.format_at(len, tc0) } else { fmt_time(len) }).size(10.0).color(theme::GRAY300));
                     });
                 });
             });

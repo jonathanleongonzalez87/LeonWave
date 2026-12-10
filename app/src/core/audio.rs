@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::samples::Samples;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Preferencias de dispositivos (se guardan en `%APPDATA%\LeonWaveudio.json`). `None` = el del sistema.
@@ -87,8 +88,8 @@ pub fn input_info(name: Option<&str>) -> Result<(String, u16, u32), String> {
 }
 
 pub struct PlayBuf {
-    pub l: Arc<Vec<f32>>,
-    pub r: Arc<Vec<f32>>,
+    pub l: Samples,
+    pub r: Samples,
     pub sr: u32,
     pub gain: f32,
 }

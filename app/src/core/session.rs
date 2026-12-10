@@ -34,6 +34,11 @@ struct Header {
     master_vol: f32,
     out_gain_db: f32,
     next_id: u32,
+    /// Opcionales: las sesiones guardadas antes del timecode no los tienen.
+    #[serde(default)]
+    frame_rate: super::timecode::FrameRate,
+    #[serde(default = "default_tc_start")]
+    tc_start: [u32; 4],
     fx_slots: Vec<FxDto>,
     files: Vec<FileDto>,
     tracks: Vec<TrackDto>,
@@ -43,6 +48,19 @@ struct Header {
     #[serde(default)]
     video_lanes: u32,
     ext: BTreeMap<String, Value>,
+}
+
+fn default_tc_start() -> [u32; 4] {
+    super::timecode::DEFAULT_START
+}
+
+/// Un inicio dañado vuelve al valor por defecto en vez de rechazar la sesión.
+fn valid_tc_start(r: super::timecode::FrameRate, tc: [u32; 4]) -> [u32; 4] {
+    if tc[0] < 24 && tc[1] < 60 && tc[2] < 60 && (tc[3] as i64) < r.timebase() {
+        tc
+    } else {
+        super::timecode::DEFAULT_START
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,6 +159,8 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         master_vol: p.master_vol,
         out_gain_db: p.out_gain_db,
         next_id: p.next_id,
+        frame_rate: p.frame_rate,
+        tc_start: p.tc_start,
         fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail.clone(), enabled: f.enabled }).collect(),
         files: p
             .files
@@ -384,6 +404,8 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         bars: h.bars,
         video_clips,
         video_lanes: h.video_lanes.min(MAX_VIDEO_LANES),
+        frame_rate: h.frame_rate,
+        tc_start: valid_tc_start(h.frame_rate, h.tc_start),
         ext: h.ext,
         next_id: h.next_id.max(max_id),
     })

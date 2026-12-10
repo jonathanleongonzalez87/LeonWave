@@ -29,6 +29,15 @@ fn clip_mut<'a>(cx: &'a mut OpCx, a: &Value) -> Result<&'a mut Clip, String> {
     cx.project.clip_mut(t, c).ok_or_else(|| "El clip ya no existe".to_string())
 }
 
+/// Ajuste magnético: al cuadro de la sesión o a la cuadrícula de compases.
+pub fn snap_pos(p: &crate::core::project::Project, by_frame: bool, t: f64) -> f64 {
+    if by_frame {
+        p.frame_rate.snap(t)
+    } else {
+        snap_time(p.session_len(), t)
+    }
+}
+
 pub fn snap_time(session: f64, t: f64) -> f64 {
     let step = session / SNAP_DIVISIONS;
     (t / step).round() * step
@@ -148,7 +157,7 @@ impl Addon for MultitrackModule {
             let sequence = a.get("layout").and_then(|v| v.as_str()) == Some("sequence");
             let mut start = f(a, "time").unwrap_or(0.0).max(0.0);
             if cx.ctx.snap {
-                start = snap_time(cx.project.session_len(), start);
+                start = snap_pos(cx.project, cx.ctx.snap_frames, start);
             }
             let mut target = u(a, "track").filter(|t| cx.project.track(*t).is_some());
             let mut shared_track: Option<u32> = None;
@@ -225,7 +234,7 @@ impl Addon for MultitrackModule {
             let session = cx.project.session_len();
             let mut start = f(a, "start").unwrap_or(cx.ctx.playhead).clamp(0.0, session);
             if cx.ctx.snap {
-                start = snap_time(session, start);
+                start = snap_pos(cx.project, cx.ctx.snap_frames, start);
             }
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
@@ -242,7 +251,7 @@ impl Addon for MultitrackModule {
             let to_track = u(a, "to_track").unwrap_or(tid);
             let mut start = f(a, "start").ok_or("falta el inicio")?;
             if cx.ctx.snap && !b(a, "free").unwrap_or(false) {
-                start = snap_time(session, start);
+                start = snap_pos(cx.project, cx.ctx.snap_frames, start);
             }
             let src = cx.project.track_mut(tid).ok_or("pista inexistente")?;
             let idx = src.clips.iter().position(|c| c.id == cid).ok_or("clip inexistente")?;

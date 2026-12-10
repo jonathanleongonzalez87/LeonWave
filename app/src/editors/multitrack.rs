@@ -804,7 +804,7 @@ impl Editor for MultitrackEditor {
                     if lanes.contains(pos) {
                         let target = row_rects.iter().find(|(_, r)| pos.y >= r.min.y && pos.y < r.max.y).map(|(id, _)| *id);
                         let time = tm.t(pos.x).max(0.0);
-                        let shown = if cx.ctx.snap { crate::core::modules::multitrack::snap_time(session, time) } else { time };
+                        let shown = if cx.ctx.snap { crate::core::modules::multitrack::snap_pos(cx.project, cx.ctx.snap_frames, time) } else { time };
                         let pl = ui.painter_at(lanes);
                         let zone = match target {
                             Some(id) => row_rects.iter().find(|(t, _)| *t == id).map(|(_, r)| r.intersect(lanes)).unwrap_or(lanes),
