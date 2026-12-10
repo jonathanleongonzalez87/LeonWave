@@ -17,7 +17,7 @@ oír el resultado, sin depender solo de parámetros abstractos de efectos.
 | Envolventes (automatización) | `project::Env`, `modules/env.rs` | Nodos (tiempo, valor) con interpolación lineal. Se reutiliza para posición X/Y, envío a reverb, etc. |
 | Sesiones `.lwx` | `core/session.rs` | DTO con `#[serde(default)]`: sesiones viejas abren sin escena. |
 | Frecuencia de la sesión | `SESSION_RATE` = 48 kHz | Todo el DSP espacial corre a 48 kHz, con parámetros calculados desde `sr` (sirve para otras tasas). |
-| Dibujo | `egui::Painter` | La vista superior 2D se dibuja con el painter, sin dependencias nuevas. |
+| Dibujo | `egui::Painter` | Las vistas ortográficas y la 3D (proyección en perspectiva propia) se dibujan con el painter, sin dependencias nuevas. |
 
 **Restricciones que salen de la inspección**
 
@@ -44,7 +44,7 @@ lee el modelo dentro de `mixdown_fx`.
 | Occlusion, Doppler | fase 2 | Oclusión por obstáculos; Doppler por línea de retardo variable (sin pitch-shift redundante). |
 | Spatial Audio Engine | `core/spatial/render.rs` | Lo llama `mixdown_fx`: procesa cada fuente y el bus de reverberación de la escena. |
 | Automation Controller | `Env` existente + `modules/odeon.rs` | Operadores `core.odeon.*` y envolventes de parámetros espaciales. |
-| Scene View | `editors/odeon.rs` | Vista superior 2D, propiedades, barra de entorno. |
+| Scene View | `editors/odeon.rs`, `editors/odeon_view.rs` | Visores (Superior, Frontal, Lateral, 3D, 4 vistas), propiedades, barra de entorno. |
 
 ### Modelo de datos
 
@@ -119,8 +119,16 @@ Siempre `d ≥ min_dist` (no hay ganancia infinita) y ganancia ≤ 0 dB.
 
 - **Barra superior:** entorno (presets), Simple/Avanzado, bypass, restablecer. A/B en fase 2.
 - **Izquierda:** fuentes (pistas con espacialización), oyente, Solo/Mute de la pista, «Hacer fuente».
-- **Centro:** vista superior en metros: cuadrícula, zoom (rueda), desplazamiento (botón medio),
-  arrastre de fuentes y del oyente, línea y distancia fuente–oyente, contorno de la sala.
+- **Centro:** visor en metros con selector de vista (se recuerda por área), Issue #127:
+  - **Superior (X/Y), Frontal (X/Z) y Lateral (Y/Z):** cuadrícula, zoom (rueda), desplazamiento
+    (botón derecho o central), doble clic encuadra sala, oyente y fuentes. Arrastrar cambia solo los
+    dos ejes del plano: en Frontal y Lateral se edita la altura directamente.
+  - **3D:** sala en alambre (piso; paredes y techo si es cerrada), ejes, oyente con su orientación,
+    fuentes como esferas con línea y sombra al piso, trayectorias. Cámara orbital: botón derecho gira,
+    central desplaza, rueda acerca, doble clic vuelve al encuadre. Arrastrar mueve sobre el plano
+    horizontal a su altura; con Mayús, solo la altura. Lo que queda detrás de la cámara se recorta.
+  - **4 vistas:** Superior, 3D, Frontal y Lateral a la vez, cada una con su propio encuadre.
+  - Un arrastre es un paso de deshacer; cambiar de vista no cambia el sonido.
 - **Derecha:** propiedades de lo seleccionado: X/Y/Z, distancia y azimut (de solo lectura, derivados),
   ganancia, envío, dispersión.
 - **Abajo:** Dry/Wet, salida, RT60 efectivo.
@@ -156,7 +164,7 @@ compartida, 18 presets de entorno, Dry/Wet, persistencia, deshacer, automatizaci
 Varias escenas y entornos independientes; reflexiones tempranas (fuentes imagen) y materiales
 por banda (coeficientes documentados como aproximación artística); convolución particionada con
 IR en WAV (#29); directividad; oclusión con obstáculos simples; Doppler (#122); grabar trayectorias
-arrastrando durante la reproducción; interpolación constante y suave en `Env`; A/B; vista 3D.
+arrastrando durante la reproducción; interpolación constante y suave en `Env`; A/B.
 
 ### Fase 3 — Simulación profesional
 

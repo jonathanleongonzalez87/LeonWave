@@ -17,6 +17,19 @@ fn num(a: &Value, k: &str, lo: f32, hi: f32) -> Result<f32, String> {
     Ok((v as f32).clamp(lo, hi))
 }
 
+/// Altura máxima (±) de fuentes y oyente, en metros.
+const MAX_HEIGHT: f32 = 50.0;
+
+/// Posición [x, y] o [x, y, z] en metros (la vista 3D y las vistas Frontal y Lateral mandan la altura).
+fn position(v: Option<&Value>) -> Result<Vec<f32>, String> {
+    let arr = v.and_then(|v| v.as_array()).ok_or("falta la posición [x, y] o [x, y, z]")?;
+    let p: Vec<f32> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| v as f32).collect();
+    if p.len() != arr.len() || !(2..=3).contains(&p.len()) {
+        return Err("posición inválida: se esperan [x, y] o [x, y, z] en metros".into());
+    }
+    Ok(p.iter().enumerate().map(|(i, v)| if i < 2 { v.clamp(-MAX_COORD, MAX_COORD) } else { v.clamp(-MAX_HEIGHT, MAX_HEIGHT) }).collect())
+}
+
 fn source_mut<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(String, &'a mut Source), String> {
     let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
     let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
@@ -68,14 +81,13 @@ impl Addon for OdeonModule {
             };
             let msg = match field.as_str() {
                 "pos" => {
-                    let arr = a.get("value").and_then(|v| v.as_array()).ok_or("falta la posición [x, y]")?;
-                    let xy: Vec<f32> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-MAX_COORD, MAX_COORD)).collect();
-                    if xy.len() != 2 || arr.len() != 2 {
-                        return Err("posición inválida: se esperan [x, y] en metros".into());
+                    let xyz = position(a.get("value"))?;
+                    set_axis(&mut src.x_env, &mut src.pos[0], xyz[0]);
+                    set_axis(&mut src.y_env, &mut src.pos[1], xyz[1]);
+                    if let Some(z) = xyz.get(2) {
+                        src.pos[2] = *z;
                     }
-                    set_axis(&mut src.x_env, &mut src.pos[0], xy[0]);
-                    set_axis(&mut src.y_env, &mut src.pos[1], xy[1]);
-                    format!("{name}: posición {:.2}, {:.2} m", xy[0], xy[1])
+                    format!("{name}: posición {:.2}, {:.2}, {:.2} m", xyz[0], xyz[1], src.pos[2])
                 }
                 "x" => {
                     let v = num(a, "value", -MAX_COORD, MAX_COORD)?;
@@ -88,7 +100,7 @@ impl Addon for OdeonModule {
                     format!("{name}: Y {v:.2} m")
                 }
                 "z" => {
-                    src.pos[2] = num(a, "value", -50.0, 50.0)?;
+                    src.pos[2] = num(a, "value", -MAX_HEIGHT, MAX_HEIGHT)?;
                     format!("{name}: Z {:.2} m", src.pos[2])
                 }
                 "gain_db" => {
@@ -129,13 +141,13 @@ impl Addon for OdeonModule {
 
         r.operator(op("set_listener", "Mover oyente", |cx, a| {
             let l = &mut cx.project.spatial.listener;
-            if let Some(arr) = a.get("pos").and_then(|v| v.as_array()) {
-                let xy: Vec<f32> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-MAX_COORD, MAX_COORD)).collect();
-                if xy.len() != 2 || arr.len() != 2 {
-                    return Err("posición inválida: se esperan [x, y] en metros".into());
+            if a.get("pos").is_some() {
+                let xyz = position(a.get("pos"))?;
+                l.pos[0] = xyz[0];
+                l.pos[1] = xyz[1];
+                if let Some(z) = xyz.get(2) {
+                    l.pos[2] = *z;
                 }
-                l.pos[0] = xy[0];
-                l.pos[1] = xy[1];
             }
             if a.get("yaw").is_some() {
                 l.yaw_deg = num(a, "yaw", -180.0, 180.0)?;
@@ -144,6 +156,7 @@ impl Addon for OdeonModule {
             match s(a, "field") {
                 Some("x") => l.pos[0] = num(a, "value", -MAX_COORD, MAX_COORD)?,
                 Some("y") => l.pos[1] = num(a, "value", -MAX_COORD, MAX_COORD)?,
+                Some("z") => l.pos[2] = num(a, "value", -MAX_HEIGHT, MAX_HEIGHT)?,
                 Some("yaw") => l.yaw_deg = num(a, "value", -180.0, 180.0)?,
                 Some(other) => return Err(format!("campo del oyente desconocido: {other}")),
                 None => {}

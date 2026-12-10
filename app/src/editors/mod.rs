@@ -9,6 +9,7 @@ pub mod kratos;
 pub mod mixer;
 pub mod multitrack;
 pub mod odeon;
+pub mod odeon_view;
 pub mod timeline;
 pub mod video;
 pub mod waveform;

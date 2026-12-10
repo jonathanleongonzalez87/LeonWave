@@ -34,7 +34,7 @@ src/
 │     ├─ transport.rs      core.transport.*
 │     ├─ wave.rs           core.wave.*   (destructivo)
 │     ├─ multitrack.rs     core.mt.*     (no destructivo)
-│     └─ odeon.rs          core.odeon.*  (Odeón: escena acústica)
+│     └─ odeon.rs          core.odeon.*  (Odeón: escena acústica; visores en editors/odeon_view.rs)
 ├─ editors/                editores del núcleo (core.editors.*): waveform, multitrack, mixer,
 │                          effects, files, inspector, console, addons_ui (+ timeline util)
 ├─ workspaces/             Node (árbol de divisiones), Area, Workspace, presets, guardar/cargar
