@@ -777,7 +777,7 @@ impl LeonWaveApp {
             self.ctx.playing = false;
             self.was_playing = false;
             let len = l.len() as f64 / sr as f64;
-            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
+            self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
         }
         // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
         self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
@@ -839,7 +839,7 @@ impl LeonWaveApp {
                 if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
                     let len = l.len() as f64 / rate as f64;
                     let pos = self.audio.position().min(len);
-                    self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                    self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
                 }
                 ctx.request_repaint();
             }
@@ -973,7 +973,7 @@ impl LeonWaveApp {
                         if let Some(f) = self.project.file_mut(id) {
                             f.sample_rate = r.rate;
                             f.stereo = true;
-                            f.r = std::sync::Arc::new(vec![]);
+                            f.r = crate::core::samples::Samples::from_vec(vec![]);
                             // Reserva para ~5 min: evita copias grandes de memoria en pleno registro.
                             let (fl, fr) = f.channels_mut();
                             fl.reserve(r.rate as usize * 300);
