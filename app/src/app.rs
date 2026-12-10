@@ -744,6 +744,25 @@ impl LeonWaveApp {
             self.was_playing = false;
             self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, 0.0), false);
         }
+        // Pad de Olympus: los parámetros viajan al motor cada cuadro; la captura se pide y se recoge aquí.
+        let pad = self.ctx.kratos.pad();
+        if let Some(src) = self.ctx.kratos.take_voice_src() {
+            self.audio.voice_source(src);
+        }
+        self.audio.voice_params(pad.gate, pad.pitch_st(), pad.level(), pad.style);
+        if let Some(on) = self.ctx.kratos.take_capture_req() {
+            if on {
+                self.audio.voice_capture(true);
+            } else {
+                let d = self.audio.voice_capture(false);
+                let (mut l, mut r): (Vec<f32>, Vec<f32>) = d.into_iter().unzip();
+                crate::core::kratos::trim_silence(&mut l, &mut r, self.audio.device_rate);
+                self.ctx.kratos.set_captured(if l.len() > self.audio.device_rate as usize / 20 { Some((self.audio.device_rate, l, r)) } else { None });
+            }
+        }
+        if pad.gate || self.ctx.kratos.capturing() {
+            ctx.request_repaint();
+        }
         if self.ctx.kratos.view(|v| v.preview().is_some()) {
             if !self.audio.is_playing() {
                 self.ctx.kratos.set_preview_done();

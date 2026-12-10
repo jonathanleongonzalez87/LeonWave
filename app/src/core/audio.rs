@@ -107,6 +107,16 @@ struct Shared {
     click_accent: AtomicU32,
     /// Monitoreo de la entrada: cola (L, R) que llena la captura y vacía la salida.
     mon: MonitorTap,
+    /// Voz de rendimiento (Kratos): parámetros en vivo y muestra nueva pendiente.
+    voice_gate: AtomicBool,
+    voice_pitch: AtomicU32,
+    voice_level: AtomicU32,
+    voice_style: AtomicU32,
+    voice_new: AtomicBool,
+    voice_src: Mutex<Option<super::voice::VoiceSrc>>,
+    /// Captura de la salida de la voz (para guardar la interpretación).
+    cap_on: AtomicBool,
+    cap: Mutex<Vec<(f32, f32)>>,
 }
 
 /// Puente entre la captura de entrada y la salida para oír lo que se graba.
@@ -211,6 +221,35 @@ impl AudioEngine {
     pub fn monitor_tap(&self) -> MonitorTap {
         self.shared.mon.clone()
     }
+    /// Muestra para la voz de Kratos (la toma el hilo de audio en el siguiente bloque).
+    pub fn voice_source(&self, src: super::voice::VoiceSrc) {
+        if let Ok(mut s) = self.shared.voice_src.lock() {
+            *s = Some(src);
+            self.shared.voice_new.store(true, Ordering::Relaxed);
+        }
+    }
+    pub fn voice_params(&self, gate: bool, pitch_st: f32, level: f32, style: u8) {
+        self.shared.voice_gate.store(gate, Ordering::Relaxed);
+        self.shared.voice_pitch.store(pitch_st.to_bits(), Ordering::Relaxed);
+        self.shared.voice_level.store(level.to_bits(), Ordering::Relaxed);
+        self.shared.voice_style.store(style as u32, Ordering::Relaxed);
+    }
+    /// Empieza (o termina) la captura de lo que toca la voz. Al terminar devuelve lo capturado.
+    pub fn voice_capture(&self, on: bool) -> Vec<(f32, f32)> {
+        if on {
+            if let Ok(mut c) = self.shared.cap.lock() {
+                c.clear();
+            }
+            self.shared.cap_on.store(true, Ordering::Relaxed);
+            vec![]
+        } else {
+            self.shared.cap_on.store(false, Ordering::Relaxed);
+            self.shared.cap.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default()
+        }
+    }
+    pub fn voice_capturing(&self) -> bool {
+        self.shared.cap_on.load(Ordering::Relaxed)
+    }
     pub fn set_monitor(&self, on: bool) {
         self.shared.mon.on.store(on, Ordering::Relaxed);
         if !on {
@@ -251,6 +290,7 @@ where
     // Estado del generador de clics (vive en el hilo de audio).
     let (mut seen_n, mut seen_a, mut last_beat) = (0u32, 0u32, i64::MIN);
     let (mut click_left, mut click_len, mut click_freq, mut click_phase) = (0usize, 1usize, 1000.0f32, 0.0f32);
+    let mut voice = super::voice::Voice::default();
     device
         .build_output_stream(
             cfg,
@@ -267,6 +307,18 @@ where
                 let met = shared.met_on.load(Ordering::Relaxed);
                 let bpm = f64_load(&shared.met_bpm).max(20.0);
                 let mut mon = if shared.mon.on.load(Ordering::Relaxed) { shared.mon.q.try_lock().ok() } else { None };
+                if shared.voice_new.swap(false, Ordering::Relaxed) {
+                    if let Ok(mut s) = shared.voice_src.try_lock() {
+                        if let Some(src) = s.take() {
+                            voice.set_source(src);
+                        }
+                    } else {
+                        shared.voice_new.store(true, Ordering::Relaxed);
+                    }
+                }
+                let vp = super::voice::VoiceParams { gate: shared.voice_gate.load(Ordering::Relaxed), pitch_st: f32::from_bits(shared.voice_pitch.load(Ordering::Relaxed)), level: f32::from_bits(shared.voice_level.load(Ordering::Relaxed)), style: shared.voice_style.load(Ordering::Relaxed) as u8, looping: true };
+                let voice_live = voice.has_source() && (vp.gate || voice.is_active());
+                let mut cap = if shared.cap_on.load(Ordering::Relaxed) { shared.cap.try_lock().ok() } else { None };
                 let (nn, na) = (shared.click_n.load(Ordering::Relaxed), shared.click_accent.load(Ordering::Relaxed));
                 if buf.is_none() {
                     last_beat = i64::MIN;
@@ -319,6 +371,14 @@ where
                             r += mr;
                         }
                     }
+                    let (vl, vr) = if voice_live { voice.next(&vp, rate) } else { (0.0, 0.0) };
+                    if let Some(c) = cap.as_mut() {
+                        if c.len() < rate as usize * 120 {
+                            c.push((vl, vr));
+                        }
+                    }
+                    l += vl;
+                    r += vr;
                     if click_left > 0 {
                         let env = click_left as f32 / click_len as f32;
                         let v = (click_phase * std::f32::consts::TAU).sin() * env * 0.5;

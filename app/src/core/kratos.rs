@@ -197,7 +197,9 @@ pub fn detect_hits(l: &[f32], r: &[f32], rate: u32) -> Vec<(f64, f64)> {
             out.push((start, end));
         }
     }
-    if out.len() <= 1 {
+    // Un sonido continuo (ambiente, ruido) no es una serie de golpes: si las regiones cubren casi todo, se deja entero.
+    let covered: f64 = out.iter().map(|(s, e)| e - s).sum();
+    if out.len() <= 1 || covered > dur * 0.6 {
         whole
     } else {
         out
@@ -274,6 +276,53 @@ struct Inner {
     stop_req: bool,
     /// Posición de la preescucha en el archivo (segundos) para dibujar el cursor.
     preview: Option<(f64, f64)>,
+    /// Pad de rendimiento (Olympus): posición 0..1, pulsado, estilo, auto y muestra pendiente de enviar al motor.
+    pad: Pad,
+    voice_src: Option<super::voice::VoiceSrc>,
+    voice_key: Option<(usize, i64, i64)>,
+    /// Captura de la interpretación: orden pendiente (true = empezar, false = terminar) y resultado.
+    capture_req: Option<bool>,
+    capturing: bool,
+    captured: Option<(u32, Vec<f32>, Vec<f32>)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pad {
+    pub x: f32,
+    pub y: f32,
+    pub gate: bool,
+    pub style: u8,
+    pub auto: bool,
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, gate: false, style: super::voice::STYLE_REGULAR, auto: false }
+    }
+}
+
+impl Pad {
+    /// X = pitch (−12..+12 semitonos), Y = nivel.
+    pub fn pitch_st(&self) -> f32 {
+        (self.x.clamp(0.0, 1.0) - 0.5) * 24.0
+    }
+    pub fn level(&self) -> f32 {
+        self.y.clamp(0.0, 1.0).powf(1.2)
+    }
+}
+
+/// Recorta silencio al principio y al final (bajo −60 dB) con un margen corto.
+pub fn trim_silence(l: &mut Vec<f32>, r: &mut Vec<f32>, rate: u32) {
+    let thr = 0.001f32;
+    let n = l.len().min(r.len());
+    let first = (0..n).find(|&i| l[i].abs() > thr || r[i].abs() > thr);
+    let last = (0..n).rev().find(|&i| l[i].abs() > thr || r[i].abs() > thr);
+    if let (Some(a), Some(b)) = (first, last) {
+        let pad = (rate as usize) / 50;
+        let (a, b) = (a.saturating_sub(pad), (b + pad).min(n - 1));
+        *l = l[a..=b].to_vec();
+        *r = r[a..=b].to_vec();
+    }
 }
 
 /// Estado compartido de Kratos (se clona barato: es un `Arc`).
@@ -417,6 +466,52 @@ impl Kratos {
         let mut g = self.lock();
         g.stop_req = true;
         g.preview = None;
+    }
+
+    // ---- Pad de rendimiento ----
+    pub fn pad(&self) -> Pad {
+        self.lock().pad
+    }
+    pub fn set_pad(&self, f: impl FnOnce(&mut Pad)) {
+        f(&mut self.lock().pad);
+    }
+    /// Prepara la muestra del pad: el trozo [start, end) del sonido cargado. Solo reenvía si cambió.
+    pub fn pad_source(&self, start: f64, end: f64) {
+        let mut g = self.lock();
+        let Some(loaded) = g.loaded.clone() else { return };
+        let key = (loaded.asset, (start * 1000.0) as i64, (end * 1000.0) as i64);
+        if g.voice_key == Some(key) {
+            return;
+        }
+        let (l, r) = prepare_slice(&loaded, start, end);
+        if l.len() < 64 {
+            return;
+        }
+        g.voice_src = Some(super::voice::VoiceSrc { l: Arc::new(l), r: Arc::new(r), rate: loaded.rate });
+        g.voice_key = Some(key);
+    }
+    pub fn take_voice_src(&self) -> Option<super::voice::VoiceSrc> {
+        self.lock().voice_src.take()
+    }
+    pub fn request_capture(&self, on: bool) {
+        let mut g = self.lock();
+        g.capture_req = Some(on);
+        g.capturing = on;
+    }
+    pub fn take_capture_req(&self) -> Option<bool> {
+        self.lock().capture_req.take()
+    }
+    pub fn capturing(&self) -> bool {
+        self.lock().capturing
+    }
+    pub fn set_captured(&self, c: Option<(u32, Vec<f32>, Vec<f32>)>) {
+        self.lock().captured = c;
+    }
+    pub fn captured_secs(&self) -> Option<f64> {
+        self.lock().captured.as_ref().map(|(r, l, _)| l.len() as f64 / *r as f64)
+    }
+    pub fn take_captured(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
+        self.lock().captured.take()
     }
     pub fn take_play_req(&self) -> Option<(Vec<f32>, Vec<f32>, u32)> {
         self.lock().play_req.take()

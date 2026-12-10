@@ -107,7 +107,7 @@ impl Editor for KratosEditor {
         });
 
         // ---- Zona principal: lista y detalle ----
-        let detail_h = 210.0_f32.min(main.height() * 0.5);
+        let detail_h = 290.0_f32.min(main.height() * 0.62);
         let list = Rect::from_min_max(main.min, pos2(main.max.x, main.max.y - detail_h));
         let detail = Rect::from_min_max(pos2(main.min.x, list.max.y), main.max);
         p.line_segment([pos2(detail.min.x, detail.min.y), pos2(detail.max.x, detail.min.y)], Stroke::new(1.0, LINE));
@@ -172,7 +172,9 @@ impl Editor for KratosEditor {
                 }
             }
         });
-        let wave = Rect::from_min_size(dui.cursor().min, vec2(detail.width() - 24.0, (detail.height() - 70.0).max(40.0)));
+        // El pad de rendimiento ocupa la derecha del detalle; la onda, el resto.
+        let pad_w = 250.0_f32.min(detail.width() * 0.4);
+        let wave = Rect::from_min_size(dui.cursor().min, vec2((detail.width() - 24.0 - pad_w).max(120.0), (detail.height() - 70.0).max(40.0)));
         let wresp = dui.allocate_rect(wave, Sense::click());
         let wp = dui.painter_at(wave);
         wp.rect_filled(wave, CornerRadius::same(6), PANEL);
@@ -241,6 +243,71 @@ impl Editor for KratosEditor {
                 ui.label(RichText::new(format!("{hits_n} golpes detectados: clic en uno para elegirlo")).size(10.5).color(MUTED));
             }
         });
+        // ---- Olympus Performance Core: pad X (pitch) / Y (nivel) ----
+        let pad_rect = Rect::from_min_max(pos2(detail.max.x - pad_w - 6.0, detail.min.y + 34.0), pos2(detail.max.x - 12.0, detail.min.y + 34.0 + (detail.height() - 100.0).clamp(80.0, 170.0)));
+        let mut pad = kr.pad();
+        p.text(pos2(pad_rect.min.x, pad_rect.min.y - 12.0), Align2::LEFT_CENTER, "PERFORMANCE CORE", FontId::proportional(10.0), MUTED);
+        p.rect_filled(pad_rect, CornerRadius::same(8), PANEL);
+        p.rect_stroke(pad_rect, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        for k in 1..4 {
+            let f = k as f32 / 4.0;
+            p.line_segment([pos2(pad_rect.min.x + f * pad_rect.width(), pad_rect.min.y), pos2(pad_rect.min.x + f * pad_rect.width(), pad_rect.max.y)], Stroke::new(1.0, theme::with_a(LINE, 0.6)));
+            p.line_segment([pos2(pad_rect.min.x, pad_rect.min.y + f * pad_rect.height()), pos2(pad_rect.max.x, pad_rect.min.y + f * pad_rect.height())], Stroke::new(1.0, theme::with_a(LINE, 0.6)));
+        }
+        let presp = ui.interact(pad_rect, ui.id().with("kratos-pad"), Sense::click_and_drag());
+        let pressed = presp.is_pointer_button_down_on();
+        let ready = loaded.is_some();
+        if pressed && ready {
+            if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+                pad.x = ((pp.x - pad_rect.min.x) / pad_rect.width()).clamp(0.0, 1.0);
+                pad.y = (1.0 - (pp.y - pad_rect.min.y) / pad_rect.height()).clamp(0.0, 1.0);
+            }
+            // Cada pulsación suena sobre el golpe elegido (o el archivo entero).
+            let range = loaded.as_ref().and_then(|l| sel_hit.and_then(|i| l.hits.get(i).copied()).or_else(|| Some((0.0, l.l.len() as f64 / l.rate as f64))));
+            if let Some((s, e)) = range {
+                kr.pad_source(s, e);
+            }
+        } else if pad.auto && ready {
+            // Auto Perform: el cursor recorre el pad solo, en una trayectoria suave.
+            let t = ui.input(|i| i.time) as f32;
+            pad.x = 0.5 + 0.38 * (t * 0.7).sin();
+            pad.y = 0.55 + 0.30 * (t * 0.43 + 1.0).sin();
+            if let Some(l) = &loaded {
+                let (s, e) = sel_hit.and_then(|i| l.hits.get(i).copied()).unwrap_or((0.0, l.l.len() as f64 / l.rate as f64));
+                kr.pad_source(s, e);
+            }
+        }
+        pad.gate = ready && (pressed || pad.auto);
+        kr.set_pad(|p| *p = pad);
+        let cur = pos2(pad_rect.min.x + pad.x * pad_rect.width(), pad_rect.max.y - pad.y * pad_rect.height());
+        let pp = ui.painter_at(pad_rect);
+        pp.line_segment([pos2(cur.x, pad_rect.min.y), pos2(cur.x, pad_rect.max.y)], Stroke::new(1.0, theme::orange_a(0.35)));
+        pp.line_segment([pos2(pad_rect.min.x, cur.y), pos2(pad_rect.max.x, cur.y)], Stroke::new(1.0, theme::orange_a(0.35)));
+        pp.circle_filled(cur, if pad.gate { 11.0 } else { 7.0 }, theme::orange_a(if pad.gate { 0.35 } else { 0.15 }));
+        pp.circle_filled(cur, 4.5, FIRE);
+        pp.text(pos2(pad_rect.center().x, pad_rect.max.y - 9.0), Align2::CENTER_CENTER, if ready { "Mantén el clic y arrastra para tocar" } else { "Elige un sonido" }, FontId::proportional(9.5), theme::with_a(MUTED, 0.8));
+        let semis = pad.pitch_st();
+        p.text(pos2(pad_rect.min.x, pad_rect.max.y + 10.0), Align2::LEFT_CENTER, format!("PITCH {semis:+.1} st   NIVEL {:.0}%", pad.y * 100.0), FontId::proportional(10.0), MUTED);
+        // Estilos, Auto Perform y captura.
+        let mut brow = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(pad_rect.min.x, pad_rect.max.y + 20.0), vec2(pad_w - 6.0, 24.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("kratos-pad-btns"));
+        for (label, style) in [("Regular", 0u8), ("Noisy", 1), ("Windy", 2)] {
+            if theme::button(&mut brow, label, pad.style == style).on_hover_text(match style { 1 => "Realza agudos y satura: más rasgado", 2 => "Pasa-bajos suave: aire y viento", _ => "La muestra sin procesar" }).clicked() {
+                kr.set_pad(|p| p.style = style);
+            }
+        }
+        if theme::button(&mut brow, "Auto", pad.auto).on_hover_text("Auto Perform: el pad se mueve solo").clicked() {
+            kr.set_pad(|p| p.auto = !p.auto);
+        }
+        let mut crow = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(pad_rect.min.x, pad_rect.max.y + 46.0), vec2(pad_w - 6.0, 24.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("kratos-pad-cap"));
+        let capturing = kr.capturing();
+        if theme::button(&mut crow, if capturing { "■ Terminar captura" } else { "● Capturar" }, capturing).on_hover_text("Graba lo que toques en el pad para añadirlo a la sesión").clicked() {
+            kr.request_capture(!capturing);
+        }
+        if let Some(secs) = kr.captured_secs() {
+            if !capturing && theme::button(&mut crow, &format!("+ Captura ({secs:.1} s)"), false).on_hover_text("Añade la interpretación capturada a la sesión").clicked() {
+                cx.invoke("core.kratos.add_capture", json!({}));
+            }
+        }
         ui.ctx().data_mut(|d| match sel_hit {
             Some(v) => d.insert_temp(hit_id, v),
             None => d.remove::<usize>(hit_id),

@@ -1156,3 +1156,52 @@ fn kratos_prueba_con_el_pack_real() {
         }
     }
 }
+
+#[test]
+fn kratos_esta_registrado_como_panel() {
+    let (reg, _h, _l) = setup();
+    let ids: Vec<String> = reg.editors.iter().map(|e| e.id.clone()).collect();
+    println!("{ids:?}");
+    assert!(ids.iter().any(|i| crate::workspaces::layout::short_id(i) == "kratos"), "{ids:?}");
+}
+
+#[test]
+fn kratos_voz_pitch_bucle_y_liberacion() {
+    use crate::core::voice::{Voice, VoiceParams, VoiceSrc};
+    let rate = 48_000u32;
+    // Muestra real simulada: seno de 500 Hz, 0.5 s.
+    let s: Vec<f32> = (0..rate as usize / 2).map(|i| (i as f32 / rate as f32 * 500.0 * std::f32::consts::TAU).sin() * 0.8).collect();
+    let src = VoiceSrc { l: std::sync::Arc::new(s.clone()), r: std::sync::Arc::new(s), rate };
+    let freq = |pitch: f32| {
+        let mut v = Voice::default();
+        v.set_source(src.clone());
+        let p = VoiceParams { gate: true, pitch_st: pitch, level: 1.0, ..Default::default() };
+        let out: Vec<f32> = (0..rate as usize / 4).map(|_| v.next(&p, rate).0).collect();
+        // Cruces por cero ascendentes entre 0.1 y 0.2 s (el ataque ya pasó).
+        let seg = &out[4800..9600];
+        let z = seg.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        z as f32 / 0.1
+    };
+    let (f0, f12) = (freq(0.0), freq(12.0));
+    assert!((f12 / f0 - 2.0).abs() < 0.15, "una octava arriba debe duplicar la frecuencia: {f0} → {f12}");
+    // Bucle: sostener 2 s sobre una muestra de 0.5 s no produce saltos bruscos (fundido cruzado).
+    let mut v = Voice::default();
+    v.set_source(src.clone());
+    let p = VoiceParams { gate: true, level: 1.0, ..Default::default() };
+    let out: Vec<f32> = (0..rate as usize * 2).map(|_| v.next(&p, rate).0).collect();
+    let jump = out.windows(2).skip(2000).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(jump < 0.25, "salto en el bucle: {jump}");
+    // Al soltar, se apaga con fundido y queda en silencio.
+    let off = VoiceParams { gate: false, ..p };
+    let tail: Vec<f32> = (0..rate as usize).map(|_| v.next(&off, rate).0).collect();
+    assert!(tail[tail.len() - 100..].iter().all(|x| x.abs() < 1e-3) && !v.is_active());
+    // Los estilos no pasan de 0 dBFS y siguen sonando.
+    for style in [1u8, 2] {
+        let mut v = Voice::default();
+        v.set_source(src.clone());
+        let p = VoiceParams { gate: true, level: 1.0, style, ..Default::default() };
+        let o: Vec<f32> = (0..rate as usize / 2).map(|_| v.next(&p, rate).0).collect();
+        let pk = o.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(pk > 0.05 && pk <= 1.0, "estilo {style}: pico {pk}");
+    }
+}
