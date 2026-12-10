@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Track};
+use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_VIDEO_LANES};
 
 const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
@@ -22,6 +22,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
 const MAX_TRACKS: usize = 1024;
 const MAX_CLIPS: usize = 100_000;
+const MAX_VIDEO_CLIPS: usize = 4096;
 const MAX_NAME: usize = 256;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +37,11 @@ struct Header {
     fx_slots: Vec<FxDto>,
     files: Vec<FileDto>,
     tracks: Vec<TrackDto>,
+    /// Opcional: las sesiones guardadas antes de la pista de video no lo tienen.
+    #[serde(default)]
+    video_clips: Vec<VideoClipDto>,
+    #[serde(default)]
+    video_lanes: u32,
     ext: BTreeMap<String, Value>,
 }
 
@@ -74,9 +80,35 @@ struct TrackDto {
     arm: bool,
     fx: bool,
     phase: bool,
+    #[serde(default)]
+    input: u8,
     pan: f32,
     vol: f32,
     clips: Vec<ClipDto>,
+    #[serde(default)]
+    vol_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    pan_env: Vec<(f64, f32)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VideoClipDto {
+    id: u32,
+    title: String,
+    path: String,
+    start: f64,
+    offset: f64,
+    len: f64,
+    src_len: f64,
+    fps: f64,
+    width: u32,
+    height: u32,
+    codec: String,
+    audio_clip: Option<u32>,
+    #[serde(default)]
+    lane: u32,
+    #[serde(default)]
+    group: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,6 +122,12 @@ struct ClipDto {
     gain: f32,
     fade_in: f64,
     fade_out: f64,
+    #[serde(default)]
+    group: Option<u32>,
+    #[serde(default)]
+    vol_env: Vec<(f64, f32)>,
+    #[serde(default)]
+    pan_env: Vec<(f64, f32)>,
 }
 
 /// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
@@ -130,15 +168,20 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 arm: t.arm,
                 fx: t.fx,
                 phase: t.phase,
+                input: t.input,
                 pan: t.pan,
                 vol: t.vol,
+                vol_env: t.vol_env.nodes.clone(),
+                pan_env: t.pan_env.nodes.clone(),
                 clips: t
                     .clips
                     .iter()
-                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out })
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone() })
                     .collect(),
             })
             .collect(),
+        video_clips: p.video_clips.iter().map(|v| VideoClipDto { id: v.id, title: v.title.clone(), path: v.path.clone(), start: v.start, offset: v.offset, len: v.len, src_len: v.src_len, fps: v.fps, width: v.width, height: v.height, codec: v.codec.clone(), audio_clip: v.audio_clip, lane: v.lane, group: v.group }).collect(),
+        video_lanes: p.video_lanes,
         ext: p.ext.clone(),
     };
     let json = serde_json::to_vec(&header).map_err(|e| format!("no se pudo preparar la sesión: {e}"))?;
@@ -293,12 +336,41 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo });
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0) });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0) });
+    }
+
+    // Clips de video: datos externos, se validan igual que los de audio.
+    let mut video_clips = vec![];
+    if h.video_clips.len() > MAX_VIDEO_CLIPS {
+        return Err("sesión dañada: demasiados clips de video".into());
+    }
+    let mut vids = HashSet::new();
+    for v in &h.video_clips {
+        if !vids.insert(v.id) {
+            return Err("sesión dañada: clips de video con el mismo id".into());
+        }
+        max_id = max_id.max(v.id);
+        let (start, offset, len, src_len, fps) = (fin(v.start, "inicio de video")?, fin(v.offset, "desfase de video")?, fin(v.len, "duración de video")?, fin(v.src_len, "duración del video fuente")?, fin(v.fps, "tasa del video")?);
+        if start < 0.0 || offset < 0.0 || len <= 0.0 || src_len <= 0.0 || start > 86_400.0 || offset > 86_400.0 || len > src_len || src_len > 86_400.0 || !(1.0..=240.0).contains(&fps) || v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 || v.path.len() > 1024 {
+            return Err(format!("sesión dañada: el clip de video «{}» tiene valores inválidos", v.title));
+        }
+        video_clips.push(VideoClip { id: v.id, title: text(&v.title, "título de video")?, path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec, "códec")?, audio_clip: v.audio_clip, lane: v.lane.min(MAX_VIDEO_LANES - 1), group: v.group });
+    }
+
+    // Sesiones anteriores a los grupos: el video y su audio enlazado quedan agrupados.
+    for v in video_clips.iter_mut() {
+        if let (None, Some(ac)) = (v.group, v.audio_clip) {
+            let found = tracks.iter_mut().flat_map(|t| t.clips.iter_mut()).find(|c| c.id == ac && c.group.is_none());
+            if let Some(c) = found {
+                c.group = Some(v.id);
+                v.group = Some(v.id);
+            }
+        }
     }
 
     Ok(Project {
@@ -310,6 +382,8 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         fx_slots: h.fx_slots.iter().map(|f| Ok(FxSlot { name: text(&f.name, "efecto")?, detail: text(&f.detail, "efecto")?, enabled: f.enabled })).collect::<Result<_, String>>()?,
         tempo: h.tempo,
         bars: h.bars,
+        video_clips,
+        video_lanes: h.video_lanes.min(MAX_VIDEO_LANES),
         ext: h.ext,
         next_id: h.next_id.max(max_id),
     })

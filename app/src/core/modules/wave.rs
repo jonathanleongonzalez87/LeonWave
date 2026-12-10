@@ -122,6 +122,23 @@ impl Addon for WaveModule {
             Ok(format!("{name} en {}", dsp::fmt_time(t)))
         }).category("Edición").shortcut("M"))?;
 
+        // Archivo > Nuevo audio: un archivo vacío (estéreo) listo para editar o para grabar sobre él.
+        r.operator(op("new_audio", "Nuevo audio", |cx, a| {
+            if cx.project.files.len() >= 4096 {
+                return Err("demasiados archivos en la sesión".into());
+            }
+            let rate = f(a, "rate").map(|v| v as u32).filter(|v| (8_000..=384_000).contains(v)).unwrap_or(crate::core::project::SESSION_RATE);
+            let n = cx.project.files.len() + 1;
+            let name = format!("Audio nuevo {n}.wav");
+            let id = cx.project.alloc_id();
+            let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+            cx.project.files.push(AudioFile::new(id, &name, color, rate, vec![], Some(vec![])));
+            cx.ctx.active_file = id;
+            cx.ctx.selection = (0.0, 0.0);
+            cx.ctx.playhead = 0.0;
+            Ok(format!("{name}: archivo vacío ({rate} Hz); graba con Shift+R o pega audio"))
+        }).category("Archivo"))?;
+
         r.operator(op("import", "Importar audio", |cx, a| {
             let path = s(a, "path").ok_or("falta la ruta")?;
             let w = crate::core::audio_io::read(std::path::Path::new(path))?;

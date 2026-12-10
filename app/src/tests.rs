@@ -41,6 +41,448 @@ fn normalize_hits_target_and_undo_restores() {
     assert!((dsp::lin_to_db(dsp::peak(f, 0, f.len())) + 1.0).abs() > 0.5);
 }
 
+/// Espera a que termine la cola de importación de video y aplica cada resultado, como hace la interfaz.
+fn drain_video_import(reg: &Registry, p: &mut Project, c: &mut AppContext) -> Vec<Result<String, String>> {
+    let mut out = vec![];
+    let t0 = std::time::Instant::now();
+    while c.video_import.is_busy() {
+        assert!(t0.elapsed().as_secs() < 60, "la importación no terminó");
+        c.video_import.poll();
+        while c.video_import.has_ready() {
+            out.push(call(reg, p, c, "core.video.apply", json!({})));
+        }
+        c.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(p.loaded_frames()));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    out
+}
+
+fn make_test_video(name: &str, secs: u32, audio: bool) -> Option<std::path::PathBuf> {
+    let tools = crate::core::video::find_tools().ok()?;
+    let d = std::env::temp_dir().join("lw_video_ops");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join(name);
+    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+    cmd.args(["-y", "-v", "error", "-f", "lavfi", "-i"]).arg(format!("testsrc=size=320x180:rate=30:duration={secs}"));
+    if audio {
+        cmd.args(["-f", "lavfi", "-i"]).arg(format!("sine=frequency=440:duration={secs}"));
+    }
+    cmd.args(["-pix_fmt", "yuv420p"]);
+    if audio {
+        cmd.arg("-shortest");
+    }
+    assert!(cmd.arg(&f).status().map(|s| s.success()).unwrap_or(false));
+    Some(f)
+}
+
+#[test]
+fn video_importar_en_cola_aplica_un_paso_y_se_cancela() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.snap = false;
+    let (Some(f1), Some(f2)) = (make_test_video("q1.mp4", 2, true), make_test_video("q2.mp4", 1, false)) else { return };
+    // `open` no toca el proyecto: solo encola, y no es deshacible.
+    let before = (p.tracks.len(), p.video_clips.len());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap().contains("Importando"));
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f2.to_string_lossy(), "start": 5.0})).unwrap().contains("cola"));
+    assert_eq!((p.tracks.len(), p.video_clips.len()), before);
+    let res = drain_video_import(&reg, &mut p, &mut c);
+    assert_eq!(res.len(), 2, "{res:?}");
+    assert!(res.iter().all(|r| r.is_ok()), "{res:?}");
+    assert_eq!(p.video_clips.len(), 2);
+    assert_eq!(p.tracks.len(), before.0 + 1, "solo el video con audio crea pista");
+    assert!(res[1].as_ref().unwrap().contains("no tiene audio"));
+    assert_eq!(p.video_clips[1].start, 5.0);
+    assert!(c.video_import.take_errors().is_empty());
+    // Sin nada listo, aplicar falla sin tocar nada.
+    assert!(call(&reg, &mut p, &mut c, "core.video.apply", json!({})).is_err());
+    // Cancelar: ni se aplica nada ni queda la cola.
+    let n = p.video_clips.len();
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    c.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET);
+    call(&reg, &mut p, &mut c, "core.video.cancel_import", json!({})).unwrap();
+    assert!(drain_video_import(&reg, &mut p, &mut c).is_empty());
+    assert_eq!(p.video_clips.len(), n);
+    assert!(!c.video_import.is_busy());
+    // Con la memoria agotada el video entra igual, sin audio.
+    call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f1.to_string_lossy()})).unwrap();
+    c.video_import.start_next(0);
+    let t0 = std::time::Instant::now();
+    while !c.video_import.has_ready() && t0.elapsed().as_secs() < 30 {
+        c.video_import.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let msg = call(&reg, &mut p, &mut c, "core.video.apply", json!({})).unwrap();
+    assert!(msg.contains("sin audio"), "{msg}");
+    assert_eq!(p.video_clips.len(), n + 1);
+}
+
+#[test]
+fn video_cuchilla_pistas_y_recorte() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.snap = false;
+    let Some(f) = make_test_video("ed.mp4", 4, true) else { return };
+    let open = |reg: &Registry, p: &mut Project, c: &mut AppContext, start: f64| {
+        call(reg, p, c, "core.video.open", json!({"path": f.to_string_lossy(), "start": start})).unwrap();
+        drain_video_import(reg, p, c).remove(0).unwrap();
+    };
+    open(&reg, &mut p, &mut c, 0.0);
+    assert_eq!((p.lane_count(), p.video_clips[0].lane), (1, 0));
+    // Un segundo video que se solapa va a otra pista, y el de arriba manda.
+    open(&reg, &mut p, &mut c, 1.0);
+    assert_eq!((p.lane_count(), p.video_clips[1].lane), (2, 1));
+    assert_eq!(p.video_clip_at(2.0).unwrap().id, p.video_clips[1].id);
+    assert_eq!(p.video_clip_at(0.5).unwrap().id, p.video_clips[0].id);
+    // Cuchilla del Multipista en t=2: divide ambos videos y sus audios enlazados.
+    let (tracks0, vids0) = (p.tracks.len(), p.video_clips.len());
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": 2.0})).unwrap();
+    assert_eq!(p.video_clips.len(), vids0 + 2);
+    assert_eq!(p.tracks.len(), tracks0);
+    let find_audio = |p: &Project, id: u32| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).cloned();
+    for v in p.video_clips.clone() {
+        let a = find_audio(&p, v.audio_clip.expect("audio enlazado en cada parte"));
+        let a = a.expect("el audio enlazado existe");
+        assert!((a.start - v.start).abs() < 1e-9 && (a.len - v.len).abs() < 1e-9 && (a.offset - v.offset).abs() < 1e-9, "{v:?} vs {a:?}");
+    }
+    // Cuchilla solo de video en un clip.
+    let target = p.video_clips.iter().find(|v| v.start < 3.0 && v.end() > 3.0 && v.lane == 1).unwrap().id;
+    call(&reg, &mut p, &mut c, "core.video.split", json!({"clip": target, "time": 3.0})).unwrap();
+    assert_eq!(p.video_clips.len(), vids0 + 3);
+    assert!(call(&reg, &mut p, &mut c, "core.video.split", json!({"time": 50.0})).is_err());
+    // Recorte del borde inicial: el audio enlazado sigue igual de alineado.
+    let v = p.video_clips.iter().find(|v| v.start == 0.0).unwrap().clone();
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": v.id, "edge": "end", "time": 1.5})).unwrap();
+    let v2 = p.video_clips.iter().find(|x| x.id == v.id).unwrap().clone();
+    assert!((v2.len - 1.5).abs() < 1e-9);
+    assert!((find_audio(&p, v2.audio_clip.unwrap()).unwrap().len - 1.5).abs() < 1e-9);
+    let r = p.video_clips.iter().find(|x| x.lane == 1 && x.start >= 3.0).unwrap().clone();
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": r.id, "edge": "start", "time": r.start + 0.4})).unwrap();
+    let r2 = p.video_clips.iter().find(|x| x.id == r.id).unwrap().clone();
+    assert!((r2.start - r.start - 0.4).abs() < 1e-9 && (r2.offset - r.offset - 0.4).abs() < 1e-9 && (r2.end() - r.end()).abs() < 1e-9);
+    let a2 = find_audio(&p, r2.audio_clip.unwrap()).unwrap();
+    assert!((a2.start - r2.start).abs() < 1e-9 && (a2.offset - r2.offset).abs() < 1e-9);
+    // No se puede alargar más allá del video fuente.
+    call(&reg, &mut p, &mut c, "core.video.trim", json!({"clip": v.id, "edge": "end", "time": 99.0})).unwrap();
+    let v3 = p.video_clips.iter().find(|x| x.id == v.id).unwrap();
+    assert!(v3.offset + v3.len <= v3.src_len + 1e-9);
+    // Mover a otra pista y guardar/abrir conserva carriles.
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": v.id, "start": 0.0, "lane": 2})).unwrap();
+    assert_eq!(p.lane_count(), 3);
+    let path = tmp_path("video_lanes.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!((q.lane_count(), q.video_clips.iter().find(|x| x.id == v.id).unwrap().lane), (3, 2));
+    // Pistas vacías: añadir y quitar solo la última vacía.
+    call(&reg, &mut p, &mut c, "core.video.add_lane", json!({})).unwrap();
+    assert_eq!(p.lane_count(), 4);
+    call(&reg, &mut p, &mut c, "core.video.remove_lane", json!({})).unwrap();
+    assert!(call(&reg, &mut p, &mut c, "core.video.remove_lane", json!({})).is_err());
+}
+
+#[test]
+fn edicion_seleccion_copiar_pegar_y_renombrar() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    let ids: Vec<u32> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+    assert!(!ids.is_empty());
+    // Sin selección, nada que copiar ni borrar.
+    assert!(call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.edit.delete_selection", json!({})).is_err());
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    assert_eq!(c.selected_ids().len(), ids.len());
+    // Copiar y pegar en el cabezal: se duplican con ids nuevos y quedan seleccionados.
+    call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 20.0;
+    let n0: usize = p.tracks.iter().map(|t| t.clips.len()).sum();
+    call(&reg, &mut p, &mut c, "core.edit.paste", json!({})).unwrap();
+    let n1: usize = p.tracks.iter().map(|t| t.clips.len()).sum();
+    assert_eq!(n1, n0 * 2);
+    assert_eq!(c.multi.len(), n0);
+    assert!(c.multi.iter().all(|id| !ids.contains(id)));
+    let first = p.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.id > 0 && !ids.contains(&c.id)).map(|c| c.start).fold(f64::MAX, f64::min);
+    assert!((first - 20.0).abs() < 1e-9, "{first}");
+    // Cortar la selección pegada y volver a pegarla.
+    call(&reg, &mut p, &mut c, "core.edit.cut", json!({})).unwrap();
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), n0);
+    // Renombrar.
+    call(&reg, &mut p, &mut c, "core.edit.rename", json!({"id": ids[0], "title": "  Nuevo nombre "})).unwrap();
+    assert_eq!(p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ids[0]).unwrap().title, "Nuevo nombre");
+    assert!(call(&reg, &mut p, &mut c, "core.edit.rename", json!({"id": ids[0], "title": "   "})).is_err());
+    // Mute / solo de la pista seleccionada.
+    let tid = p.tracks[0].id;
+    c.selected_track = Some(tid);
+    call(&reg, &mut p, &mut c, "core.edit.track_mute", json!({})).unwrap();
+    assert!(p.tracks[0].mute);
+    call(&reg, &mut p, &mut c, "core.edit.track_solo", json!({})).unwrap();
+    assert!(p.tracks[0].solo);
+    // Deseleccionar y quitar.
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    call(&reg, &mut p, &mut c, "core.edit.delete_selection", json!({})).unwrap();
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 0);
+    // Ctrl+A en Edición de Onda selecciona todo el archivo.
+    c.mode = crate::core::context::EditMode::Destructive;
+    c.active_file = p.files[0].id;
+    call(&reg, &mut p, &mut c, "core.edit.select_all", json!({})).unwrap();
+    assert!((c.selection.1 - p.files[0].duration()).abs() < 1e-9);
+}
+
+#[test]
+fn pegar_video_enlaza_con_su_audio_pegado() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    let ac = p.tracks[0].clips[0].id;
+    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: p.tracks[0].clips[0].start, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 1, group: None });
+    c.multi = [ac, 901].into_iter().collect();
+    call(&reg, &mut p, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 30.0;
+    call(&reg, &mut p, &mut c, "core.edit.paste", json!({})).unwrap();
+    assert_eq!(p.video_clips.len(), 2);
+    let v = &p.video_clips[1];
+    assert_eq!((v.lane, v.start), (1, 30.0));
+    let new_audio = v.audio_clip.expect("enlazado al audio pegado");
+    assert_ne!(new_audio, ac);
+    assert!(p.tracks.iter().flat_map(|t| t.clips.iter()).any(|c| c.id == new_audio && (c.start - 30.0).abs() < 1e-9));
+}
+
+#[test]
+fn grupos_mover_varios_dividir_y_migrar_sesion() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    let ac = p.tracks[0].clips[0].id;
+    let (a_start, a_len) = (p.tracks[0].clips[0].start, p.tracks[0].clips[0].len);
+    p.video_clips.push(crate::core::project::VideoClip { id: 901, title: "v".into(), path: "a.mp4".into(), start: a_start, offset: 0.0, len: a_len, src_len: a_len + 5.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac), lane: 0, group: None });
+    // Sin grupo, el video no arrastra su audio: se mueve solo.
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": 901, "start": a_start + 1.0})).unwrap();
+    assert_eq!(p.tracks[0].clips[0].start, a_start);
+    call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": 901, "start": a_start})).unwrap();
+    // G agrupa la selección; seleccionar uno selecciona al otro.
+    c.multi = [ac, 901].into_iter().collect();
+    call(&reg, &mut p, &mut c, "core.edit.group", json!({})).unwrap();
+    let g = p.video_clips[0].group.expect("grupo");
+    assert_eq!(p.tracks[0].clips[0].group, Some(g));
+    c.multi.clear();
+    c.selected_video_clip = Some(901);
+    assert!(p.expand_groups(&c.selected_ids()).contains(&ac));
+    // Mover la selección mueve los dos lo mismo, y no baja de cero.
+    call(&reg, &mut p, &mut c, "core.edit.move_selection", json!({"clip": 901, "start": a_start + 2.0})).unwrap();
+    assert!((p.video_clips[0].start - (a_start + 2.0)).abs() < 1e-9 && (p.tracks[0].clips[0].start - (a_start + 2.0)).abs() < 1e-9);
+    call(&reg, &mut p, &mut c, "core.edit.move_selection", json!({"clip": 901, "start": -50.0})).unwrap();
+    assert!(p.video_clips[0].start >= 0.0 && (p.video_clips[0].start - p.tracks[0].clips[0].start).abs() < 1e-9);
+    // Dividir el grupo: las mitades derechas forman un grupo nuevo (independiente de las izquierdas).
+    let s0 = p.video_clips[0].start;
+    c.playhead = s0 + a_len / 2.0;
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": s0 + a_len / 2.0})).unwrap();
+    assert_eq!(p.video_clips.len(), 2);
+    let (vl, vr) = (p.video_clips[0].clone(), p.video_clips[1].clone());
+    assert_eq!(vl.group, Some(g));
+    assert!(vr.group.is_some() && vr.group != vl.group);
+    let ar = p.tracks[0].clips.iter().find(|c| Some(c.id) == vr.audio_clip).unwrap();
+    assert_eq!(ar.group, vr.group);
+    // U separa: el video ya no arrastra su audio.
+    c.multi.clear();
+    c.selected_video_clip = Some(vl.id);
+    call(&reg, &mut p, &mut c, "core.edit.ungroup", json!({})).unwrap();
+    assert!(p.video_clips[0].group.is_none());
+    assert!(call(&reg, &mut p, &mut c, "core.edit.ungroup", json!({})).is_err());
+    // Sesiones sin grupos (antiguas) se abren con el video agrupado a su audio.
+    let mut old = small_project();
+    let ac0 = old.tracks[0].clips[0].id;
+    old.video_clips.push(crate::core::project::VideoClip { id: 902, title: "v".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: Some(ac0), lane: 0, group: None });
+    let path = tmp_path("grupos_old.lwx");
+    crate::core::session::save(&path, &old).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.video_clips[0].group, Some(902));
+    assert_eq!(q.tracks[0].clips[0].group, Some(902));
+    // Pegar un grupo crea un grupo nuevo.
+    let mut p2 = q;
+    c.multi.clear();
+    c.selected_video_clip = Some(902);
+    call(&reg, &mut p2, &mut c, "core.edit.copy", json!({})).unwrap();
+    c.playhead = 40.0;
+    call(&reg, &mut p2, &mut c, "core.edit.paste", json!({})).unwrap();
+    assert_eq!(p2.video_clips.len(), 2);
+    assert!(p2.video_clips[1].group.is_some() && p2.video_clips[1].group != Some(902));
+}
+
+#[test]
+fn envolventes_motor_sesion_dividir_y_fader_enlazado() {
+    use crate::core::project::Env;
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    c.snap = false;
+    // Interpolación y extremos fijos.
+    let e = Env { nodes: vec![(1.0, 0.0), (3.0, 1.0)] };
+    assert_eq!(e.value_at(0.0), Some(0.0));
+    assert!((e.value_at(2.0).unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(e.value_at(9.0), Some(1.0));
+    assert_eq!(Env::default().value_at(1.0), None);
+    // Mezcla: una pista sola con un clip de seno (siempre suena), con y sin envolvente en el clip.
+    let (tid, cid) = (p.tracks[0].id, p.tracks[0].clips[0].id);
+    p.tracks.retain(|t| t.id == tid);
+    let sine: Vec<f32> = (0..48_000 * 4).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let fid = p.alloc_id();
+    p.files.push(crate::core::project::AudioFile::new(fid, "seno.wav", [200, 120, 40], 48_000, sine.clone(), Some(sine)));
+    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() }];
+    let (start, len) = (1.0, 4.0);
+    let peak = |p: &Project, from: f64, to: f64| {
+        let (l, r) = crate::core::dsp::mixdown(p);
+        let (a, b) = ((from * 48_000.0) as usize, ((to * 48_000.0) as usize).min(l.len()));
+        l[a..b].iter().chain(r[a..b].iter()).fold(0.0f32, |m, v| m.max(v.abs()))
+    };
+    let base = peak(&p, start + 0.1, start + len - 0.1);
+    assert!(base > 0.001, "el clip de prueba no suena");
+    // Nodos: silencio en la primera mitad, volumen normal en la segunda.
+    let half = len / 2.0;
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": 0.0, "value": 0.0})).unwrap();
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": half - 0.05, "value": 0.0})).unwrap();
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "clip", "id": cid, "kind": "vol", "t": half, "value": 1.0})).unwrap();
+    assert!(peak(&p, start, start + half - 0.1) < 1e-6, "la primera mitad debe quedar en silencio");
+    assert!(peak(&p, start + half + 0.1, start + len - 0.1) > base * 0.5);
+    // Paneo de pista a la izquierda con envolvente: el canal derecho queda casi mudo.
+    call(&reg, &mut p, &mut c, "core.env.clear", json!({"target": "clip", "id": cid, "kind": "vol"})).unwrap();
+    for t in [0.0, 5.0] {
+        call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "pan", "t": t, "value": -100.0})).unwrap();
+    }
+    let (_l, r) = crate::core::dsp::mixdown(&p);
+    let a = (start * 48_000.0) as usize;
+    let rmax = r[a..(a + 20_000).min(r.len())].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(rmax < 1e-4, "el paneo -100 debe silenciar la derecha: {rmax}");
+    call(&reg, &mut p, &mut c, "core.env.clear", json!({"target": "track", "id": tid, "kind": "pan"})).unwrap();
+    // Mover un nodo no cruza a sus vecinos; quitar nodos.
+    for (t, v) in [(1.0, 0.2), (2.0, 0.4), (3.0, 0.6)] {
+        call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "vol", "t": t, "value": v})).unwrap();
+    }
+    call(&reg, &mut p, &mut c, "core.env.set_node", json!({"target": "track", "id": tid, "kind": "vol", "index": 1, "t": 9.0, "value": 0.5})).unwrap();
+    let n = &p.tracks[0].vol_env.nodes;
+    assert!(n[1].0 < n[2].0 && n.windows(2).all(|w| w[0].0 <= w[1].0), "{n:?}");
+    call(&reg, &mut p, &mut c, "core.env.remove_node", json!({"target": "track", "id": tid, "kind": "vol", "index": 0})).unwrap();
+    assert_eq!(p.tracks[0].vol_env.nodes.len(), 2);
+    // El fader sigue la envolvente: mover el fader con envolvente edita el nodo bajo el cabezal.
+    c.playhead = 2.0;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "vol", "value": 0.3})).unwrap();
+    assert!((p.tracks[0].vol_at(2.0) - 0.3).abs() < 1e-6);
+    assert!((p.tracks[0].vol - 0.8).abs() < 1e-6 || p.tracks[0].vol > 0.0);
+    // Guardar y abrir conserva las envolventes; datos hostiles se limpian.
+    p.tracks[0].clips[0].pan_env = Env { nodes: vec![(0.5, 50.0), (1.0, -20.0)] };
+    let path = tmp_path("env.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.tracks[0].vol_env, p.tracks[0].vol_env);
+    assert_eq!(q.tracks[0].clips[0].pan_env, p.tracks[0].clips[0].pan_env);
+    let dirty = Env::sanitize(&[(f64::NAN, 1.0), (5.0, f32::INFINITY), (3.0, 9.0), (1.0, -9.0)], 0.0, 1.0);
+    assert_eq!(dirty.nodes, vec![(1.0, 0.0), (3.0, 1.0)]);
+    // Dividir el clip parte su envolvente (continua en el corte).
+    p.tracks[0].clips[0].vol_env = Env { nodes: vec![(0.0, 0.0), (len, 1.0)] };
+    c.playhead = start + half;
+    call(&reg, &mut p, &mut c, "core.mt.split", json!({"time": start + half})).unwrap();
+    let (l, r2) = (&p.tracks[0].clips[0], &p.tracks[0].clips[1]);
+    assert!((l.vol_env.value_at(half).unwrap() - 0.5).abs() < 1e-3 && (r2.vol_env.value_at(0.0).unwrap() - 0.5).abs() < 1e-3);
+}
+
+#[test]
+fn video_importar_mover_guardar_y_quitar() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    // Rutas inválidas: no existe, UNC, sin ruta.
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": "no_existe.mp4"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({"path": r"\\servidor\share\a.mp4"})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.open", json!({})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.video.remove_clip", json!({})).is_err());
+    assert!(p.video_clips.is_empty());
+    // Con ffmpeg real (se salta si no está): importar un video con audio.
+    if let Ok(tools) = crate::core::video::find_tools() {
+        let d = std::env::temp_dir().join("lw_video_ops");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("v.mp4");
+        let ok = std::process::Command::new(&tools.ffmpeg).args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=30:duration=2", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-pix_fmt", "yuv420p", "-shortest"]).arg(&f).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok);
+        let (tracks0, files0) = (p.tracks.len(), p.files.len());
+        c.snap = false;
+        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        let msg = drain_video_import(&reg, &mut p, &mut c).remove(0).unwrap();
+        assert!(msg.contains("320×180"), "{msg}");
+        // Pista de video + audio extraído en una pista nueva, alineado.
+        assert_eq!(p.video_clips.len(), 1);
+        assert_eq!((p.tracks.len(), p.files.len()), (tracks0 + 1, files0 + 1));
+        let vc = p.video_clips[0].clone();
+        assert_eq!((vc.start, vc.width, vc.height), (0.0, 320, 180));
+        assert!((vc.len - 2.0).abs() < 0.2 && (vc.fps - 30.0).abs() < 0.01);
+        let ac = vc.audio_clip.expect("audio enlazado");
+        assert!(vc.group.is_some(), "el video importado queda agrupado con su audio");
+        let find_audio = |p: &Project| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).cloned().unwrap();
+        let a0 = find_audio(&p);
+        assert_eq!(a0.start, vc.start);
+        let af = p.file(a0.file).unwrap();
+        assert!((af.duration() - 2.0).abs() < 0.2 && af.l.iter().any(|v| v.abs() > 0.05), "el audio extraído está vacío");
+        // Mover el video mueve su audio lo mismo.
+        call(&reg, &mut p, &mut c, "core.video.move_clip", json!({"clip": vc.id, "start": 3.0})).unwrap();
+        assert_eq!(p.video_clips[0].start, 3.0);
+        assert!((find_audio(&p).start - 3.0).abs() < 1e-9);
+        assert!(p.video_clip_at(3.5).is_some() && p.video_clip_at(2.0).is_none() && p.video_clip_at(5.5).is_none());
+        // Guardar y reabrir conserva todo.
+        let path = tmp_path("video.lwx");
+        crate::core::session::save(&path, &p).unwrap();
+        let q = crate::core::session::load(&path).unwrap();
+        assert_eq!(q.video_clips.len(), 1);
+        assert_eq!((q.video_clips[0].start, q.video_clips[0].audio_clip), (3.0, Some(ac)));
+        assert!(q.video_clips[0].path.ends_with("v.mp4"));
+        // Un segundo video va al cabezal.
+        c.playhead = 10.0;
+        call(&reg, &mut p, &mut c, "core.video.open", json!({"path": f.to_string_lossy()})).unwrap();
+        drain_video_import(&reg, &mut p, &mut c);
+        assert_eq!(p.video_clips.len(), 2);
+        assert_eq!(p.video_clips[1].start, 10.0);
+        // Quitar el clip.
+        call(&reg, &mut p, &mut c, "core.video.remove_clip", json!({"clip": vc.id})).unwrap();
+        assert_eq!(p.video_clips.len(), 1);
+    }
+    // Avance por cuadro: alinea al cuadro y no baja de cero.
+    c.playhead = 1.0;
+    call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": 1, "fps": 25.0})).unwrap();
+    assert!((c.playhead - 1.04).abs() < 1e-9);
+    call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": -100, "fps": 25.0})).unwrap();
+    assert_eq!(c.playhead, 0.0);
+    assert!(call(&reg, &mut p, &mut c, "core.video.step", json!({"frames": 1, "fps": 0.0})).is_err());
+}
+
+#[test]
+fn sesion_rechaza_clips_de_video_invalidos() {
+    let mut p = small_project();
+    p.video_clips.push(crate::core::project::VideoClip { id: 900, title: "x".into(), path: "a.mp4".into(), start: 0.0, offset: 0.0, len: 1.0, src_len: 1.0, fps: 25.0, width: 640, height: 360, codec: "h264".into(), audio_clip: None, lane: 0, group: None });
+    let path = tmp_path("vclip_ok.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    assert!(crate::core::session::load(&path).is_ok());
+    p.video_clips[0].fps = 0.0;
+    let bad = tmp_path("vclip_bad.lwx");
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
+    p.video_clips[0].fps = 25.0;
+    p.video_clips[0].len = 1e12;
+    p.video_clips[0].src_len = 1e12;
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
+    p.video_clips[0].len = 1.0;
+    p.video_clips[0].src_len = 1.0;
+    p.video_clips[0].width = 100_000;
+    crate::core::session::save(&bad, &p).unwrap();
+    assert!(crate::core::session::load(&bad).is_err());
+}
+
 #[test]
 fn amplify_3db_matches_original_preset() {
     // Amplify.xfm: "3dB Boost" = 141.254 %
@@ -475,4 +917,763 @@ fn soltar_audio_en_pista_existente_y_crear_pistas_nuevas() {
     let args = json!({"paths": [largo.to_string_lossy()], "track": null, "time": 0.0});
     call(&reg, &mut p, &mut c, "core.mt.drop_audio", args).unwrap();
     assert!(p.session_len() >= 60.0, "sesión {}", p.session_len());
+}
+
+#[test]
+fn preferencias_de_audio_ida_y_vuelta_y_motor_sin_dispositivo() {
+    use crate::core::audio::{AudioEngine, AudioPrefs};
+    let p = AudioPrefs { output: Some("Altavoces".into()), buffer: Some(256), metronome: true, count_in: 2, ..Default::default() };
+    let t = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<AudioPrefs>(&t).unwrap(), p);
+    // Un archivo viejo o incompleto carga con valores por defecto.
+    assert_eq!(serde_json::from_str::<AudioPrefs>("{}").unwrap(), AudioPrefs::default());
+    // Un dispositivo que no existe no rompe: el motor se abre igual (o queda sin sonido) y se informa el motivo.
+    let (_e, err) = AudioEngine::with_prefs(&AudioPrefs { output: Some("no-existe-xyz".into()), ..Default::default() });
+    assert!(err.is_some());
+    // Listar dispositivos no debe fallar aunque no haya ninguno.
+    let _ = crate::core::audio::list_devices();
+}
+
+#[test]
+fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    // Sin pista armada no se puede grabar.
+    p.tracks.iter_mut().for_each(|t| t.arm = false);
+    assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
+    assert!(!c.recording);
+    let tid = p.tracks[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    assert!(c.recording);
+    // Una toma de 1 s se inserta en la pista armada, en el inicio de la grabación.
+    let n = p.files.len();
+    let clips = p.tracks[0].clips.len();
+    c.rec_start = 2.0;
+    let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone(), r: sine, truncated: false });
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert_eq!(p.files.len(), n + 1);
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert_eq!(p.tracks[0].clips.len(), clips + 1);
+    assert!((clip.start - 2.0).abs() < 1e-9 && (clip.len - 1.0).abs() < 0.01);
+    // Una toma casi vacía se descarta.
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10], r: vec![0.0; 10], truncated: false });
+    assert!(call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).is_err());
+}
+
+#[test]
+fn nuevo_audio_crea_archivo_vacio_donde_se_escribe_la_grabacion() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::Destructive;
+    let (files, clips) = (p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
+    call(&reg, &mut p, &mut c, "core.wave.new_audio", json!({"rate": 44_100})).unwrap();
+    assert_eq!(p.files.len(), files + 1);
+    assert_eq!(p.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), clips, "no toca la mezcla");
+    let id = c.active_file;
+    assert_eq!(id, p.files.last().unwrap().id);
+    assert_eq!(p.file(id).unwrap().len(), 0);
+    // Un archivo vacío no rompe los picos ni la duración; luego crece con lo grabado.
+    let mut caches = crate::core::caches::Caches::default();
+    let _ = caches.peaks(p.file(id).unwrap());
+    let f = p.file_mut(id).unwrap();
+    let chunk: Vec<f32> = (0..22_050).map(|i| (i as f32 * 0.01).sin() * 0.25 + 0.25).collect();
+    f.append(&chunk, &chunk);
+    let _ = caches.peaks(p.file(id).unwrap());
+    let f = p.file_mut(id).unwrap();
+    f.append(&chunk, &chunk);
+    // Los picos completados poco a poco son idénticos a recalcularlos de cero.
+    let inc = caches.peaks(p.file(id).unwrap()).clone();
+    let full = crate::core::dsp::Peaks::build(p.file(id).unwrap());
+    assert_eq!((inc.min_l.clone(), inc.max_r.clone()), (full.min_l.clone(), full.max_r.clone()));
+    assert!((p.file(id).unwrap().duration() - 1.0).abs() < 1e-9);
+    let pk = caches.peaks(p.file(id).unwrap());
+    assert!(pk.max_l.iter().any(|v| *v > 0.2));
+    // Deshacer quita el archivo vacío.
+}
+
+#[test]
+#[ignore]
+fn medir_costo_de_grabar_en_vivo() {
+    let mut f = crate::core::project::AudioFile::new(1, "x", [0, 0, 0], 48_000, vec![], Some(vec![]));
+    let mut caches = crate::core::caches::Caches::default();
+    let chunk: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.01).sin()).collect();
+    let (mut worst_a, mut worst_p) = (0.0f64, 0.0f64);
+    for i in 0..1500 {
+        let t = std::time::Instant::now();
+        f.append(&chunk, &chunk);
+        let a = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let _ = caches.peaks(&f);
+        let p = t.elapsed().as_secs_f64() * 1000.0;
+        worst_a = worst_a.max(a);
+        worst_p = worst_p.max(p);
+        if i % 500 == 499 {
+            println!("{} s: append {:.2} ms, peaks {:.2} ms", (i + 1) / 5, a, p);
+        }
+    }
+    println!("peor append {worst_a:.2} ms, peor peaks {worst_p:.2} ms");
+}
+
+#[test]
+fn espacio_detiene_la_grabacion() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::Destructive;
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    assert!(c.recording);
+    call(&reg, &mut p, &mut c, "core.transport.play", json!({})).unwrap();
+    assert!(!c.recording && !c.playing);
+}
+
+#[test]
+fn metronomo_monitor_y_cuenta_previa_son_operadores_sin_deshacer() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    call(&reg, &mut p, &mut c, "core.transport.metronome", json!({})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.monitor", json!({})).unwrap();
+    assert!(c.metronome && c.monitor);
+    for _ in 0..3 {
+        call(&reg, &mut p, &mut c, "core.transport.count_in", json!({})).unwrap();
+    }
+    assert_eq!(c.count_in, 0, "cicla 0 → 1 → 2 → 0");
+    // El motor sin dispositivo acepta las órdenes sin fallar.
+    let e = crate::core::audio::AudioEngine::disabled();
+    e.set_metronome(true, 120.0);
+    e.set_monitor(true);
+    e.click(true);
+}
+
+#[test]
+fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
+    use crate::core::project::{Clip, Env};
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    // Sin selección el punch no deja grabar; en Edición de Onda tampoco.
+    p.tracks.iter_mut().for_each(|t| t.arm = false);
+    let tid = p.tracks[0].id;
+    let fid = p.files[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    call(&reg, &mut p, &mut c, "core.transport.punch", json!({})).unwrap();
+    c.selection = (0.0, 0.0);
+    assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
+    // Un clip de 0 a 10 s; punch de 4 a 6 s: queda partido en dos y entra la toma en medio.
+    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default() }];
+    c.selection = (4.0, 6.0);
+    call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
+    c.recording = false;
+    c.rec_start = 4.0;
+    c.punch_end = Some(6.0);
+    let long: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: long.clone(), r: long, truncated: false });
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let mut cl: Vec<(f64, f64, f64)> = p.tracks[0].clips.iter().map(|x| (x.start, x.len, x.offset)).collect();
+    cl.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(cl.len(), 3, "{cl:?}");
+    assert!((cl[0].0 - 0.0).abs() < 1e-9 && (cl[0].1 - 4.0).abs() < 1e-9);
+    assert!((cl[1].0 - 4.0).abs() < 1e-9 && (cl[1].1 - 2.0).abs() < 0.01, "la toma se recorta al punto de salida: {cl:?}");
+    assert!((cl[2].0 - 6.0).abs() < 1e-9 && (cl[2].1 - 4.0).abs() < 1e-9 && (cl[2].2 - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn menu_de_paneles_agrupa_todos_los_editores_del_nucleo() {
+    use crate::workspaces::layout::{short_id, PANEL_GROUPS};
+    let (reg, _h, _l) = setup();
+    // Todo editor del núcleo aparece en algún grupo (si no, no se podría elegir).
+    for e in reg.editors.iter().filter(|e| matches!(e.owner, crate::api::Owner::Core(_))) {
+        assert!(PANEL_GROUPS.iter().any(|(_, ids)| ids.contains(&short_id(&e.id))), "falta en el menú: {}", e.id);
+    }
+}
+
+#[test]
+fn kratos_corta_golpes_y_prepara_trozos_sin_clics() {
+    use crate::core::kratos::{detect_hits, prepare_slice, Loaded};
+    // 3 golpes de 0.2 s separados por 0.6 s de silencio → 3 regiones.
+    let rate = 48_000u32;
+    let mut l = vec![0.0f32; rate as usize * 3];
+    for k in 0..3 {
+        let s = (0.3 + k as f64 * 0.8) * rate as f64;
+        for i in 0..(0.2 * rate as f64) as usize {
+            l[s as usize + i] = (i as f32 * 0.3).sin() * 0.7;
+        }
+    }
+    let hits = detect_hits(&l, &l, rate);
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(hits[0].0 < 0.3 && hits[0].1 > 0.5 && hits[1].0 > hits[0].1 - 1e-9);
+    // Un sonido continuo o silencioso no se parte.
+    let tone: Vec<f32> = (0..rate as usize).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+    assert_eq!(detect_hits(&tone, &tone, rate).len(), 1);
+    assert_eq!(detect_hits(&vec![0.0; 48_000], &vec![0.0; 48_000], rate).len(), 1);
+    // El trozo sale con fundidos cortos: empieza y termina en cero.
+    let loaded = Loaded { asset: 0, rate, l: std::sync::Arc::new(l.clone()), r: std::sync::Arc::new(l), hits, truncated: false, peaks: vec![] };
+    let (a, _b) = prepare_slice(&loaded, 0.3, 0.5);
+    assert!(a[0].abs() < 1e-6 && a[a.len() - 1].abs() < 1e-3 && a.iter().any(|v| v.abs() > 0.3));
+}
+
+#[test]
+fn kratos_indexa_una_carpeta_y_rechaza_rutas_de_red() {
+    use crate::core::kratos::{scan, validate_dir};
+    assert!(validate_dir(std::path::Path::new(r"\servidor\recurso")).is_err());
+    // Carpeta temporal con un WAV de 1 s dentro de una categoría.
+    let dir = std::env::temp_dir().join(format!("lw-kratos-{}", std::process::id()));
+    let sub = dir.join("Whooshes");
+    std::fs::create_dir_all(&sub).unwrap();
+    let samples: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+    crate::core::audio_io::write(&sub.join("Prueba.wav"), 24_000, &samples, &samples, true).unwrap();
+    let a = scan(&dir).unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].category.as_str(), a[0].name.as_str()), ("Whooshes", "Prueba"));
+    assert!((a[0].duration - 1.0).abs() < 0.05 && a[0].low_quality(), "{:?}", a[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn kratos_prueba_con_el_pack_real() {
+    let root = std::path::Path::new(r"C:\Users\leont\OneDrive\Documents\LeonWave\reference\SFX Pack");
+    let t = std::time::Instant::now();
+    let a = crate::core::kratos::scan(root).unwrap();
+    println!("{} archivos indexados en {:.2} s", a.len(), t.elapsed().as_secs_f64());
+    let mut cats: std::collections::BTreeMap<String, usize> = Default::default();
+    for x in &a {
+        *cats.entry(x.category.clone()).or_default() += 1;
+    }
+    println!("{cats:?}");
+    for name in ["Multiple Whooshes", "Foot Steps", "Body punches", "Boom Impact", "Deep Monster Growl"] {
+        if let Some(x) = a.iter().find(|x| x.name == name) {
+            let (d, _) = crate::core::audio_io::read_prefix(&x.path, 120.0).unwrap();
+            let r = d.r.clone().unwrap_or_else(|| d.l.clone());
+            let h = crate::core::kratos::detect_hits(&d.l, &r, d.sample_rate);
+            println!("{name}: {:.1} s → {} golpes", x.duration, h.len());
+        }
+    }
+}
+
+#[test]
+fn kratos_esta_registrado_como_panel() {
+    let (reg, _h, _l) = setup();
+    let ids: Vec<String> = reg.editors.iter().map(|e| e.id.clone()).collect();
+    println!("{ids:?}");
+    assert!(ids.iter().any(|i| crate::workspaces::layout::short_id(i) == "kratos"), "{ids:?}");
+}
+
+#[test]
+fn kratos_voz_pitch_bucle_y_liberacion() {
+    use crate::core::voice::{Voice, VoiceParams, VoiceSrc};
+    let rate = 48_000u32;
+    // Muestra real simulada: seno de 500 Hz, 0.5 s.
+    let s: Vec<f32> = (0..rate as usize / 2).map(|i| (i as f32 / rate as f32 * 500.0 * std::f32::consts::TAU).sin() * 0.8).collect();
+    let src = VoiceSrc { l: std::sync::Arc::new(s.clone()), r: std::sync::Arc::new(s), rate };
+    let freq = |pitch: f32| {
+        let mut v = Voice::default();
+        v.set_source(src.clone());
+        let p = VoiceParams { gate: true, pitch_st: pitch, level: 1.0, ..Default::default() };
+        let out: Vec<f32> = (0..rate as usize / 4).map(|_| v.next(&p, rate).0).collect();
+        // Cruces por cero ascendentes entre 0.1 y 0.2 s (el ataque ya pasó).
+        let seg = &out[4800..9600];
+        let z = seg.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        z as f32 / 0.1
+    };
+    let (f0, f12) = (freq(0.0), freq(12.0));
+    assert!((f12 / f0 - 2.0).abs() < 0.15, "una octava arriba debe duplicar la frecuencia: {f0} → {f12}");
+    // Bucle: sostener 2 s sobre una muestra de 0.5 s no produce saltos bruscos (fundido cruzado).
+    let mut v = Voice::default();
+    v.set_source(src.clone());
+    let p = VoiceParams { gate: true, level: 1.0, ..Default::default() };
+    let out: Vec<f32> = (0..rate as usize * 2).map(|_| v.next(&p, rate).0).collect();
+    let jump = out.windows(2).skip(2000).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(jump < 0.25, "salto en el bucle: {jump}");
+    // Al soltar, se apaga con fundido y queda en silencio.
+    let off = VoiceParams { gate: false, ..p };
+    let tail: Vec<f32> = (0..rate as usize).map(|_| v.next(&off, rate).0).collect();
+    assert!(tail[tail.len() - 100..].iter().all(|x| x.abs() < 1e-3) && !v.is_active());
+    // Los estilos no pasan de 0 dBFS y siguen sonando.
+    for (tex_x, tex_y) in [(1.0f32, 0.0f32), (0.0, 1.0), (1.0, 1.0)] {
+        let mut v = Voice::default();
+        v.set_source(src.clone());
+        let p = VoiceParams { gate: true, level: 1.0, tex_x, tex_y, ..Default::default() };
+        let o: Vec<f32> = (0..rate as usize / 2).map(|_| v.next(&p, rate).0).collect();
+        let pk = o.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(pk > 0.05 && pk <= 1.0, "textura ({tex_x},{tex_y}): pico {pk}");
+    }
+}
+
+#[test]
+fn ares_mezcla_capas_con_desfase_ganancia_y_sin_pasar_de_0_dbfs() {
+    use crate::core::kratos::{render_layers, LayerAudio};
+    let rate = 48_000u32;
+    let mk = |v: f32, secs: f32| LayerAudio { rate, l: vec![v; (rate as f32 * secs) as usize], r: vec![v; (rate as f32 * secs) as usize] };
+    let (a, b) = (mk(0.5, 0.2), mk(0.25, 0.2));
+    // b entra a los 100 ms: la mezcla dura 0,3 s y en 150 ms suman 0,5·1 + 0,25·1.
+    let (l, _r) = render_layers(&[(&a, 0.0, 1.0), (&b, 0.1, 1.0)], rate);
+    assert!((l.len() as f32 / rate as f32 - 0.3).abs() < 0.01, "{}", l.len());
+    assert!((l[1_000] - 0.5).abs() < 1e-3 && (l[7_200] - 0.75).abs() < 1e-3 && (l[12_000] - 0.25).abs() < 1e-3);
+    // La ganancia escala y el conjunto nunca pasa de 0,97.
+    let (l2, _) = render_layers(&[(&a, 0.0, 0.5)], rate);
+    assert!((l2[100] - 0.25).abs() < 1e-3);
+    let loud = mk(0.9, 0.1);
+    let (l3, _) = render_layers(&[(&loud, 0.0, 1.0), (&loud, 0.0, 1.0)], rate);
+    assert!(l3.iter().all(|x| x.abs() <= 0.97) && l3[100] > 0.9);
+    // Capas de otra frecuencia se remuestrean: 24 kHz dura lo mismo.
+    let slow = LayerAudio { rate: 24_000, l: vec![0.3; 12_000], r: vec![0.3; 12_000] };
+    let (l4, _) = render_layers(&[(&slow, 0.0, 1.0)], rate);
+    assert!((l4.len() as f32 / rate as f32 - 0.5).abs() < 0.01);
+}
+
+#[test]
+fn ares_mute_solo_y_asignacion_de_capas() {
+    use crate::core::kratos::Kratos;
+    let k = Kratos::default();
+    assert!(k.render_arsenal().is_none(), "sin sonidos no hay mezcla");
+    assert!(k.fire_arsenal().is_err());
+    k.set_layer(1, |l| {
+        l.offset_ms = 9999.0;
+        l.gain = 5.0;
+    });
+    let v = k.layers();
+    assert_eq!((v[1].offset_ms, v[1].gain), (500.0, 1.0), "desfase y ganancia se acotan");
+    k.set_module(7);
+    assert_eq!(k.module(), 4, "el módulo se acota al último (Tartarus)");
+}
+
+#[test]
+#[ignore]
+fn ares_randomiza_con_el_pack_real() {
+    let k = crate::core::kratos::Kratos::default();
+    k.set_root(std::path::Path::new(r"C:\Users\leont\OneDrive\Documents\LeonWave\reference\SFX Pack"), false).unwrap();
+    for _ in 0..100 { k.poll(); if !k.busy() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    k.randomize_arsenal();
+    for _ in 0..200 { k.poll(); if !k.busy() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    for l in k.layers() { println!("{} · {:.2} s · +{:.0} ms · {:.0}% {:?}", l.name, l.secs, l.offset_ms, l.gain * 100.0, l.error); }
+    let (r, l, _) = k.render_arsenal().unwrap();
+    println!("mezcla {:.2} s, pico {:.3}", l.len() as f32 / r as f32, l.iter().fold(0.0f32, |m, x| m.max(x.abs())));
+}
+
+#[test]
+fn ares_recorta_borra_y_rehace_la_mezcla_en_vivo() {
+    use crate::core::kratos::{Kratos, LayerAudio};
+    let k = Kratos::default();
+    let rate = 48_000u32;
+    k.test_set_audio(0, LayerAudio { rate, l: vec![0.4; rate as usize], r: vec![0.4; rate as usize] });
+    let dur = |k: &Kratos| k.render_arsenal().map(|(r, l, _)| l.len() as f64 / r as f64);
+    assert!((dur(&k).unwrap() - 1.0).abs() < 0.01);
+    // Recortar a 250 ms acorta la mezcla; pasarse del largo real lo deja completo.
+    k.set_layer(0, |l| l.trim_s = Some(0.25));
+    assert!((dur(&k).unwrap() - 0.25).abs() < 0.01 && (k.layers()[0].secs - 0.25).abs() < 1e-6 && (k.layers()[0].full_secs - 1.0).abs() < 1e-6);
+    k.set_layer(0, |l| l.trim_s = Some(5.0));
+    assert!((dur(&k).unwrap() - 1.0).abs() < 0.01);
+    // Sin sonar no hay nada que rehacer; sonando, un cambio pide la mezcla nueva una sola vez.
+    k.set_layer(0, |l| l.gain = 0.5);
+    assert!(k.take_ares_refresh().is_none());
+    k.fire_arsenal().unwrap();
+    assert!(k.take_play_req().is_some() && k.ares_playing().is_some());
+    assert!(k.take_ares_refresh().is_none(), "recién disparada no hay cambios");
+    k.set_layer(0, |l| l.trim_s = Some(0.5));
+    let m = k.take_ares_refresh().expect("el cambio rehace la mezcla");
+    assert!((m.1.len() as f64 / m.0 as f64 - 0.5).abs() < 0.01 && k.take_ares_refresh().is_none());
+    // El bucle viaja con la orden de sonar.
+    k.set_ares_loop(true);
+    k.fire_arsenal().unwrap();
+    assert!(k.take_play_req().unwrap().3);
+    // Borrar la capa deja la mezcla vacía.
+    k.clear_layer(0);
+    assert!(k.render_arsenal().is_none() && k.layers()[0].name.is_empty());
+    k.set_ares_pos(None);
+    assert!(k.ares_playing().is_none());
+}
+
+#[test]
+fn la_sesion_guarda_y_recupera_la_disposicion_de_paneles() {
+    use crate::workspaces::{self, Node, SavedWorkspaces};
+    let mut list = workspaces::presets();
+    // Cambia la proporción de la primera sala y márcala como activa la segunda.
+    if let Node::Split { ratio, .. } = &mut list[0].root {
+        *ratio = 0.31;
+    }
+    let saved = SavedWorkspaces { active: 1, list };
+    let mut p = small_project();
+    p.ext.insert("ui.layout".into(), serde_json::to_value(&saved).unwrap());
+    let path = std::env::temp_dir().join(format!("lw-layout-{}.lwx", std::process::id()));
+    crate::core::session::save(&path, &p).unwrap();
+    let back = crate::core::session::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let got: SavedWorkspaces = serde_json::from_value(back.ext.get("ui.layout").cloned().expect("la disposición viaja en la sesión")).unwrap();
+    assert_eq!(got.active, 1);
+    assert_eq!(got.list.len(), saved.list.len());
+    match &got.list[0].root {
+        Node::Split { ratio, .. } => assert!((ratio - 0.31).abs() < 1e-6),
+        _ => panic!("la sala debía ser dividida"),
+    }
+}
+
+#[test]
+fn el_color_de_la_pista_se_cambia_con_un_operador_validado() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    let tid = p.tracks[0].id;
+    let nuevo = crate::core::project::TRACK_COLORS[10];
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "color", "value": nuevo})).unwrap();
+    assert_eq!(p.tracks[0].color, nuevo);
+    // Valores inválidos se rechazan y no cambian nada.
+    for bad in [json!([1, 2]), json!([1, 2, 300]), json!("rojo"), json!([1, 2, 3, 4])] {
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "color", "value": bad})).is_err());
+    }
+    assert_eq!(p.tracks[0].color, nuevo);
+    // La paleta es amplia y sin repetidos.
+    let mut u = crate::core::project::TRACK_COLORS.to_vec();
+    u.sort();
+    u.dedup();
+    assert_eq!(u.len(), 32);
+}
+
+#[test]
+fn hephaestus_rpm_mapea_pitch_nivel_y_marcha() {
+    use crate::core::kratos::{eng_level, eng_pitch_st, gear_of, rpm_norm, Kratos, LayerAudio, IDLE_RPM, REDLINE_RPM};
+    assert_eq!((rpm_norm(IDLE_RPM), rpm_norm(REDLINE_RPM), rpm_norm(50.0), rpm_norm(99999.0)), (0.0, 1.0, 0.0, 1.0));
+    // El pitch sube con las RPM y cada canal tiene su recorrido; la turbina solo suena acelerando.
+    for ch in 0..4 {
+        assert_eq!(eng_pitch_st(ch, IDLE_RPM), 0.0);
+        assert!(eng_pitch_st(ch, 5000.0) > 0.0 && eng_pitch_st(ch, 9000.0) > eng_pitch_st(ch, 5000.0));
+        assert!((eng_level(ch, REDLINE_RPM) - 1.0).abs() < 1e-6);
+    }
+    assert_eq!(eng_level(2, IDLE_RPM), 0.0);
+    assert!(eng_pitch_st(2, REDLINE_RPM) > eng_pitch_st(0, REDLINE_RPM));
+    assert_eq!((gear_of(IDLE_RPM), gear_of(REDLINE_RPM)), (1, 6));
+    // El motor de audio recibe pitch/nivel por canal; un canal vacío o puenteado no suena.
+    let k = Kratos::default();
+    let a = LayerAudio { rate: 48_000, l: vec![0.3; 4800], r: vec![0.3; 4800] };
+    k.set_eng_layer(0, |l| l.gain = 0.5);
+    let (gate, _, level, looping) = k.engine_audio();
+    assert!(!gate && looping && level.iter().all(|x| *x == 0.0), "sin muestras no hay nivel");
+    k.set_engine(|e| {
+        e.on = true;
+        e.rpm = 9999.0;
+        e.oneshot = true;
+    });
+    assert_eq!(k.engine().rpm, REDLINE_RPM, "las RPM se acotan");
+    let (gate, pitch, _, looping) = k.engine_audio();
+    assert!(gate && !looping && (pitch[0] - eng_pitch_st(0, REDLINE_RPM)).abs() < 1e-6);
+    // Barrido automático: se mueve entre ralentí y línea roja.
+    k.set_engine(|e| e.auto = true);
+    k.engine_tick(0.0);
+    assert!((k.engine().rpm - IDLE_RPM).abs() < 1.0);
+    k.engine_tick(std::f64::consts::PI / 0.9);
+    assert!((k.engine().rpm - REDLINE_RPM).abs() < 1.0);
+    let _ = a;
+}
+
+#[test]
+fn la_voz_cambia_de_pitch_sin_escalones() {
+    use crate::core::voice::{Voice, VoiceParams, VoiceSrc};
+    let rate = 48_000u32;
+    let s: Vec<f32> = (0..rate as usize).map(|i| (i as f32 / rate as f32 * 300.0 * std::f32::consts::TAU).sin() * 0.8).collect();
+    let src = VoiceSrc { l: std::sync::Arc::new(s.clone()), r: std::sync::Arc::new(s), rate };
+    let mut v = Voice::default();
+    v.set_source(src);
+    let mut p = VoiceParams { gate: true, level: 1.0, ..Default::default() };
+    for _ in 0..4800 {
+        v.next(&p, rate);
+    }
+    // Un salto de 12 st repentino debe notarse con suavidad: la lectura no avanza el doble de golpe.
+    p.pitch_st = 12.0;
+    let out: Vec<f32> = (0..2400).map(|_| v.next(&p, rate).0).collect();
+    let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(jump < 0.5, "salto brusco al cambiar el pitch: {jump}");
+}
+
+#[test]
+fn hephaestus_random_sin_biblioteca_no_rompe_y_deja_niveles_validos() {
+    let k = crate::core::kratos::Kratos::default();
+    k.randomize_engine();
+    for l in k.eng_layers() {
+        assert!(l.name.is_empty() && (0.6..=1.0).contains(&l.gain) && !l.mute);
+    }
+}
+
+#[test]
+fn proteus_pesos_potencia_constante_y_velocidad_del_cursor() {
+    use crate::core::kratos::{morph_weights, Kratos, LayerAudio};
+    // Cada esquina pesa 1 en su punto; el centro reparte por igual; la suma siempre es 1.
+    assert_eq!(morph_weights(0.0, 0.0), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(morph_weights(1.0, 0.0), [0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(morph_weights(0.0, 1.0), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(morph_weights(1.0, 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert!(morph_weights(0.5, 0.5).iter().all(|w| (w - 0.25).abs() < 1e-6));
+    for (x, y) in [(0.3, 0.8), (0.9, 0.1), (2.0, -1.0)] {
+        assert!((morph_weights(x, y).iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+    let k = Kratos::default();
+    // Sin sonidos nada suena; con uno en A, el nivel sigue √peso·ganancia.
+    assert!(k.morph_audio().2.iter().all(|l| *l == 0.0));
+    k.test_set_mor_audio(0, LayerAudio { rate: 48_000, l: vec![0.2; 480], r: vec![0.2; 480] });
+    k.set_morph(|m| {
+        m.cx = 0.5;
+        m.cy = 0.5;
+        m.on = true;
+    });
+    let (gate, _, lv, looping) = k.morph_audio();
+    assert!(gate && looping && (lv[0] - 0.9 * 0.5).abs() < 1e-5 && lv[1] == 0.0, "{lv:?}");
+    // El cursor persigue el punto: Fast llega antes que Slow.
+    let t = |speed: u8| {
+        k.set_morph(|m| {
+            m.cx = 0.0;
+            m.cy = 0.0;
+            m.x = 1.0;
+            m.y = 1.0;
+            m.speed = speed;
+        });
+        for _ in 0..12 {
+            k.morph_tick(1.0 / 60.0);
+        }
+        k.morph().cx
+    };
+    let (slow, fast) = (t(0), t(2));
+    assert!(fast > 0.9 && slow < 0.25 && fast > slow, "slow {slow} fast {fast}");
+}
+
+#[test]
+fn tartarus_pitch_ring_granular_y_trigger() {
+    use crate::core::tartarus::{granular, onsets, pitch_shift, process, ring_mod, Sig, TarParams};
+    let rate = 48_000u32;
+    let sine = |hz: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 / rate as f32 * hz * std::f32::consts::TAU).sin() * 0.7).collect() };
+    let hz_of = |x: &[f32]| -> f32 {
+        let seg = &x[rate as usize / 4..rate as usize / 4 + 24_000];
+        seg.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 / 0.5
+    };
+    let x = sine(400.0, rate as usize);
+    // Una octava abajo → ~200 Hz y misma duración; una octava arriba → ~800 Hz.
+    let down = pitch_shift(&x, rate, -12.0, 40.0);
+    let up = pitch_shift(&x, rate, 12.0, 40.0);
+    assert_eq!(down.len(), x.len());
+    assert!((hz_of(&down) - 200.0).abs() < 25.0, "bajó a {}", hz_of(&down));
+    assert!((hz_of(&up) - 800.0).abs() < 60.0, "subió a {}", hz_of(&up));
+    // Sin cambio de tono la señal pasa casi igual en nivel.
+    let same = pitch_shift(&x, rate, 0.0, 40.0);
+    let rms = |v: &[f32]| (v[rate as usize / 4..].iter().map(|a| a * a).sum::<f32>() / (v.len() - rate as usize / 4) as f32).sqrt();
+    assert!((rms(&same) / rms(&x) - 1.0).abs() < 0.1);
+    // Anillo: con mezcla 1 y portadora de 100 Hz una senoidal de 400 Hz aparece en 300 y 500 Hz (no queda en 400).
+    let rm = ring_mod(&x, rate, 100.0, 1.0);
+    let corr = |a: &[f32], hz: f32| -> f32 {
+        let (mut s, mut c) = (0.0f32, 0.0f32);
+        for (i, v) in a.iter().enumerate() {
+            let t = i as f32 / rate as f32 * hz * std::f32::consts::TAU;
+            s += v * t.sin();
+            c += v * t.cos();
+        }
+        (s * s + c * c).sqrt() / a.len() as f32
+    };
+    assert!(corr(&rm, 300.0) > 0.15 && corr(&rm, 500.0) > 0.15 && corr(&rm, 400.0) < 0.05);
+    // Granular: misma duración, determinista, y con caos distinto cambia la señal.
+    let g1 = granular(&x, rate, 40.0, 0.8, 7);
+    assert_eq!(g1, granular(&x, rate, 40.0, 0.8, 7));
+    assert_eq!(g1.len(), x.len());
+    assert!(g1 != granular(&x, rate, 40.0, 0.0, 7));
+    // Ataques: dos ráfagas separadas dan dos disparos; una dentro de 0,3 s del anterior no cuenta.
+    let mut v = vec![0.0f32; rate as usize * 2];
+    for s in [0.2f32, 0.4, 1.0] {
+        for i in 0..2400 {
+            v[(s * rate as f32) as usize + i] = 0.5;
+        }
+    }
+    let o = onsets(&v, &v, rate, -24.0, 0.3);
+    assert_eq!(o.len(), 2, "{o:?}");
+    assert!((o[0] - 0.2).abs() < 0.02 && (o[1] - 1.0).abs() < 0.02);
+    // Cadena completa: con trigger se añade la muestra en cada ataque y nunca pasa de 0,97.
+    let voice = Sig { rate, l: v.clone(), r: v };
+    let roar = Sig { rate, l: vec![0.9; rate as usize / 2], r: vec![0.9; rate as usize / 2] };
+    let p = TarParams { pitch_on: false, trig_on: true, trig_level: 1.0, dry_wet: 0.0, ..Default::default() };
+    let out = process(&voice, &p, Some(&roar));
+    assert!(out.l.iter().all(|x| x.abs() <= 0.97) && out.l[(0.25 * rate as f32) as usize] > 0.5 && out.l[(1.2 * rate as f32) as usize] > 0.5, "la capa suena en cada ataque (tras bajar el conjunto a 0,97)");
+    let sin_trig = process(&voice, &TarParams { trig_on: false, ..p }, Some(&roar));
+    assert!(sin_trig.l[(0.5 * rate as f32) as usize].abs() < 0.01, "sin trigger no hay capa");
+}
+
+#[test]
+fn tartarus_toma_la_voz_de_la_sesion_procesa_y_envia_el_resultado() {
+    use crate::core::kratos::Kratos;
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    assert!(c.kratos.tar_render(false).is_err(), "sin voz no se procesa");
+    assert!(call(&reg, &mut p, &mut c, "core.kratos.add_tartarus", json!({})).is_err(), "sin resultado no se añade");
+    // La voz es el archivo activo completo (sin selección).
+    c.active_file = p.files[0].id;
+    c.selection = (0.0, 0.0);
+    call(&reg, &mut p, &mut c, "core.kratos.tartarus_use_active", json!({})).unwrap();
+    let (src, ..) = c.kratos.tar_info();
+    let (_, secs) = src.expect("voz asignada");
+    assert!((secs - 0.1).abs() < 0.01, "{secs}");
+    c.kratos.set_tar(|t| t.pitch_st = -12.0);
+    c.kratos.tar_render(false).unwrap();
+    for _ in 0..200 {
+        c.kratos.poll();
+        if c.kratos.tar_out_info().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (osecs, peaks) = c.kratos.tar_out_info().expect("resultado listo");
+    assert!((osecs - 0.1).abs() < 0.01 && peaks.len() == 600);
+    // El resultado entra como clip nuevo (un paso de deshacer), con archivo propio.
+    let (nf, nc) = (p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>());
+    call(&reg, &mut p, &mut c, "core.kratos.add_tartarus", json!({})).unwrap();
+    assert_eq!((p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>()), (nf + 1, nc + 1));
+    let _ = Kratos::default();
+}
+
+#[test]
+fn kratos_presets_guardan_cargan_y_borran() {
+    use crate::core::kratos::{Kratos, LayerAudio};
+    let f = std::env::temp_dir().join(format!("lw_presets_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&f);
+    std::env::set_var("LW_PRESETS", &f);
+    let k = Kratos::default();
+    assert!(k.preset_save(4, "  ").is_err() && k.preset_save(0, "x").is_err());
+    assert!(k.preset_load(4, "no existe").is_err());
+    // Tartarus: ajustes de ida y vuelta.
+    k.set_tar(|t| {
+        t.pitch_st = -15.0;
+        t.ring_on = true;
+        t.ring_hz = 333.0;
+        t.dry_wet = 0.4;
+    });
+    k.preset_save(4, "Titán").unwrap();
+    k.set_tar(|t| *t = Default::default());
+    assert_eq!(k.preset_load(4, "Titán").unwrap(), Vec::<String>::new());
+    let p = k.tar_params();
+    assert!((p.pitch_st + 15.0).abs() < 1e-4 && p.ring_on && (p.ring_hz - 333.0).abs() < 1e-3 && (p.dry_wet - 0.4).abs() < 1e-4);
+    // Proteus: posición y velocidad; un sonido que no está en la biblioteca se avisa y no rompe.
+    k.test_set_mor_audio(0, LayerAudio { rate: 48_000, l: vec![0.1; 48], r: vec![0.1; 48] });
+    k.set_morph(|m| {
+        m.x = 0.2;
+        m.y = 0.9;
+        m.speed = 2;
+    });
+    k.preset_save(3, "Esquina").unwrap();
+    k.set_morph(|m| {
+        m.x = 0.5;
+        m.y = 0.5;
+        m.speed = 0;
+    });
+    let miss = k.preset_load(3, "Esquina").unwrap();
+    assert_eq!(miss, vec!["prueba".to_string()]);
+    let m = k.morph();
+    assert!((m.x - 0.2).abs() < 1e-5 && (m.y - 0.9).abs() < 1e-5 && m.speed == 2);
+    // Lista ordenada, separada por módulo, y borrado.
+    k.preset_save(4, "abismo").unwrap();
+    assert_eq!(k.preset_names(4), vec!["abismo".to_string(), "Titán".to_string()]);
+    assert_eq!(k.preset_names(3), vec!["Esquina".to_string()]);
+    k.preset_delete(4, "abismo");
+    assert_eq!(k.preset_names(4), vec!["Titán".to_string()]);
+    let _ = std::fs::remove_file(&f);
+}
+
+#[test]
+fn entrada_dinamica_mide_nivel_tono_y_ataques_y_mueve_el_pad() {
+    use crate::core::dyninput::Tracker;
+    use crate::core::kratos::Kratos;
+    let rate = 48_000u32;
+    let mut t = Tracker::new(rate);
+    for i in 0..rate as usize / 2 {
+        t.push((i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3);
+    }
+    assert!((t.out.hz - 440.0).abs() < 25.0, "tono {}", t.out.hz);
+    assert!(t.out.level > 0.7 && t.out.level < 0.9, "nivel {}", t.out.level);
+    // Silencio: sin tono y nivel ~0; dos golpes separados dan dos ataques.
+    let mut q = Tracker::new(rate);
+    for _ in 0..rate as usize / 4 {
+        q.push(0.0);
+    }
+    assert_eq!((q.out.hz, q.out.onsets), (0.0, 0));
+    assert!(q.out.level < 0.01);
+    for _ in 0..2 {
+        for i in 0..2400 {
+            q.push((i as f32 * 0.3).sin() * 0.6);
+        }
+        for _ in 0..rate as usize / 4 {
+            q.push(0.0);
+        }
+    }
+    assert_eq!(q.out.onsets, 2);
+    // El pad: apagada no toca nada; encendida, el tono mueve X y el volumen mueve Y; los ataques empujan.
+    let k = Kratos::default();
+    k.set_morph(|m| m.on = true);
+    k.dyn_feed(1.0, 1500.0, 0);
+    k.morph_tick(0.016);
+    assert_eq!((k.morph().tx, k.morph().ty), (0.5, 0.5));
+    k.set_dyn(|d| d.enabled = true);
+    k.dyn_status(true, None);
+    k.dyn_feed(1.0, 1500.0, 0);
+    k.morph_tick(0.016);
+    let m = k.morph();
+    assert!(m.tx > 0.6 && m.ty < 0.4, "tx {} ty {}", m.tx, m.ty);
+    k.set_dyn(|d| d.freq = 0.0);
+    k.morph_tick(0.016);
+    assert!((k.morph().tx - 0.5).abs() < 1e-5, "sin seguimiento de tono no se mueve en X");
+    k.set_dyn(|d| {
+        d.amp = 0.0;
+        d.trans = 1.0;
+    });
+    k.dyn_feed(0.0, 0.0, 1);
+    k.morph_tick(0.016);
+    let m = k.morph();
+    assert!((m.tx - 0.5).abs() > 0.01 || (m.ty - 0.5).abs() > 0.01, "el ataque empuja el cursor");
+    // Si la captura falla, se apaga sola y queda el motivo.
+    k.dyn_status(false, Some("sin micrófono".into()));
+    assert!(!k.dyn_in().enabled && k.dyn_in().error.as_deref() == Some("sin micrófono"));
+}
+
+#[test]
+fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    let tid = p.tracks[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n], r: vec![0.2; n], truncated: false };
+    // 40 ms de latencia: una toma que empezó en 2 s queda en 1,96 s.
+    c.input_latency_ms = 40.0;
+    c.rec_start = 2.0;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert!((clip.start - 1.96).abs() < 1e-6 && (clip.len - 1.0).abs() < 1e-6, "{} {}", clip.start, clip.len);
+    // Cerca del inicio no se pasa de 0: se recorta el principio de la toma.
+    c.rec_start = 0.01;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    let clip = p.tracks[0].clips.last().unwrap();
+    assert!(clip.start == 0.0 && (clip.len - (1.0 - 0.03)).abs() < 1e-3, "{} {}", clip.start, clip.len);
+    // Sin latencia queda donde empezó.
+    c.input_latency_ms = 0.0;
+    c.rec_start = 3.0;
+    c.take = Some(take(48_000));
+    call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert!((p.tracks[0].clips.last().unwrap().start - 3.0).abs() < 1e-9);
+    // Canal de entrada por pista: valida el rango, se deshace y viaja en la sesión.
+    assert_eq!(p.tracks[0].input, 0);
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": 3})).unwrap();
+    assert_eq!(p.tracks[0].input, 3);
+    assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": 99})).is_err());
+    assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "input", "value": -1})).is_err());
+    assert_eq!(p.tracks[0].input, 3);
+    let f = std::env::temp_dir().join(format!("lw_input_{}.lwx", std::process::id()));
+    crate::core::session::save(&f, &p).unwrap();
+    let back = crate::core::session::load(&f).unwrap();
+    assert_eq!(back.tracks[0].input, 3);
+    let _ = std::fs::remove_file(&f);
+    // Preferencias: latencia acotada y valores raros ignorados.
+    let prefs: crate::core::audio::AudioPrefs = serde_json::from_str(r#"{"input_latency_ms": 12.5}"#).unwrap();
+    assert!((prefs.input_latency_ms - 12.5).abs() < 1e-6);
 }

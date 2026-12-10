@@ -34,14 +34,15 @@ pub fn snap_time(session: f64, t: f64) -> f64 {
     (t / step).round() * step
 }
 
-fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> bool {
+/// Divide un clip de audio en `at`; devuelve el id de la parte derecha.
+pub(super) fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> Option<u32> {
     let margin = SPLIT_MARGIN_FRAC * cx.project.session_len();
     let new_id = cx.project.alloc_id();
-    let Some(t) = cx.project.track_mut(track) else { return false };
-    let Some(idx) = t.clips.iter().position(|c| c.id == clip) else { return false };
+    let t = cx.project.track_mut(track)?;
+    let idx = t.clips.iter().position(|c| c.id == clip)?;
     let c = t.clips[idx].clone();
     if at <= c.start + margin || at >= c.end() - margin {
-        return false;
+        return None;
     }
     let left_len = at - c.start;
     let mut right = c.clone();
@@ -51,10 +52,16 @@ fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> bool {
     right.offset = c.offset + left_len;
     right.len = c.len - left_len;
     right.fade_in = 0.0;
+    let (lv, rv) = c.vol_env.split(left_len);
+    let (lp, rp) = c.pan_env.split(left_len);
+    t.clips[idx].vol_env = lv;
+    t.clips[idx].pan_env = lp;
+    right.vol_env = rv;
+    right.pan_env = rp;
     t.clips[idx].len = left_len;
     t.clips[idx].fade_out = 0.0;
     t.clips.insert(idx + 1, right);
-    true
+    Some(new_id)
 }
 
 impl Addon for MultitrackModule {
@@ -62,14 +69,70 @@ impl Addon for MultitrackModule {
         AddonManifest { id: "mt".into(), name: "Multipista y mezcla".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Pistas, clips no destructivos, mezclador y bastidor de efectos.".into(), permissions: vec![], stage: Stage::Core }
     }
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
+        // Inserta la toma terminada (ctx.take) como medio nuevo y clip en la pista armada.
+        r.operator(op("add_take", "Insertar toma grabada", |cx, _| {
+            let take = cx.ctx.take.take().ok_or("no hay toma pendiente")?;
+            if take.l.len() < (take.rate as usize / 20) {
+                return Err("La toma es demasiado corta; se descartó".into());
+            }
+            if take.l.len() > audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(cx.project.loaded_frames()) {
+                return Err("No hay memoria suficiente en la sesión para la toma".into());
+            }
+            if cx.project.files.len() >= 4096 {
+                return Err("demasiados archivos en la sesión".into());
+            }
+            let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
+            let mut take = take;
+            // Punch: la toma termina en el punto de salida y reemplaza lo que había en el rango.
+            let punch = cx.ctx.punch_end.take().map(|end| (cx.ctx.rec_start, end));
+            if let Some((s, e)) = punch {
+                let keep = (((e - s).max(0.0)) * take.rate as f64) as usize;
+                take.l.truncate(keep);
+                take.r.truncate(keep);
+                if take.l.len() < take.rate as usize / 20 {
+                    return Err("La toma del punch es demasiado corta; se descartó".into());
+                }
+            }
+            // Compensación de latencia de entrada: la toma se adelanta lo que tardó en llegar el sonido.
+            let lat = (cx.ctx.input_latency_ms.clamp(0.0, 500.0) as f64) / 1000.0;
+            let mut start = cx.ctx.rec_start.clamp(0.0, 86_400.0) - lat;
+            if start < 0.0 {
+                let cut = ((-start * take.rate as f64) as usize).min(take.l.len());
+                take.l.drain(..cut);
+                take.r.drain(..cut);
+                start = 0.0;
+                if take.l.len() < take.rate as usize / 20 {
+                    return Err("La toma es demasiado corta tras compensar la latencia; se descartó".into());
+                }
+            }
+            let n = cx.project.files.len() + 1;
+            let fid = cx.project.alloc_id();
+            let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+            let name = format!("Toma {n}.wav");
+            let file = AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r));
+            let dur = file.duration();
+            cx.project.files.push(file);
+            let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
+            cx.project.bars = cx.project.bars.max(need.min(1024));
+            let cid = cx.project.alloc_id();
+            let extra = cx.project.alloc_id();
+            let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
+            if let Some((s, e)) = punch {
+                punch_cut(tr, start, start + dur.min(e - s), extra);
+            }
+            tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+            cx.ctx.selected_clip = Some((tid, cid));
+            Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }))
+        }).category("Clip"))?;
+
         r.operator(op("add_track", "Añadir pista", |cx, _| {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();
             let color = PALETTE[(n - 1) % PALETTE.len()];
-            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
-        }).category("Multipista").shortcut("Ctrl+Shift+N"))?;
+        }).category("Multipista").shortcut("Ctrl+Q"))?;
 
         r.operator(op("drop_audio", "Soltar audio en la sesión", |cx, a| {
             // Fuentes: rutas de disco (se leen) y/o medios que ya están en la sesión.
@@ -131,7 +194,7 @@ impl Addon for MultitrackModule {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
-                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, pan: 0.0, vol: 0.8, clips: vec![] });
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
                         tid
                     }
                 };
@@ -139,7 +202,7 @@ impl Addon for MultitrackModule {
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
-                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
                 }
                 if sequence {
                     start += len;
@@ -167,7 +230,7 @@ impl Addon for MultitrackModule {
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
             let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
-            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0 });
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
             Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
@@ -200,17 +263,39 @@ impl Addon for MultitrackModule {
                 (Some(t), Some(c)) => vec![(t, c)],
                 _ => cx.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.id, c.id))).collect(),
             };
+            let all = u(a, "clip").is_none();
             let mut n = 0;
+            // Mapa audio dividido -> su parte derecha, para dividir también el video enlazado.
+            let mut done: Vec<(u32, u32)> = vec![];
             for (t, c) in targets {
-                if split_clip(cx, t, c, at) {
+                if let Some(new_id) = split_clip(cx, t, c, at) {
                     n += 1;
+                    done.push((c, new_id));
                 }
             }
+            let mut rights: Vec<u32> = done.iter().map(|d| d.1).collect();
+            let vids: Vec<(u32, Option<u32>)> = cx.project.video_clips.iter().filter(|v| at > v.start && at < v.end()).filter_map(|v| match cx.project.linked_audio(v).and_then(|ac| done.iter().find(|d| d.0 == ac)) {
+                Some(d) => Some((v.id, Some(d.1))),
+                None if all => Some((v.id, None)),
+                None => None,
+            }).collect();
+            for (vid, right_audio) in vids {
+                let mode = match right_audio {
+                    Some(id) => super::video::AudioSplit::Done(id),
+                    None => super::video::AudioSplit::Do,
+                };
+                if let Some(r) = super::video::split_video(cx, vid, at, mode) {
+                    n += 1;
+                    // La parte derecha del audio ya está en `rights`; solo se suma el video.
+                    rights.push(r[0]);
+                }
+            }
+            super::video::regroup_rights(cx, &rights);
             if n == 0 {
                 return Err("Coloca el cabezal sobre un clip para dividirlo".into());
             }
             Ok(format!("Cuchilla: {n} clip(s) dividido(s) sin alterar el original"))
-        }).category("Clip").shortcut("Ctrl+K"))?;
+        }).category("Clip").shortcut("S"))?;
 
         r.operator(op("delete_clip", "Quitar clip", |cx, a| {
             let (t, c) = sel_clip(cx, a)?;
@@ -222,6 +307,7 @@ impl Addon for MultitrackModule {
 
         r.operator(op("set_track", "Ajustar pista", |cx, a| {
             let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let playhead = cx.ctx.playhead;
             let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
             let field = s(a, "field").ok_or("falta el campo")?;
             let toggle = |x: &mut bool| {
@@ -235,12 +321,40 @@ impl Addon for MultitrackModule {
                 "fx" => format!("{}: inserciones {}", t.name, if toggle(&mut t.fx) { "ON" } else { "en bypass" }),
                 "phase" => format!("{}: fase {}", t.name, if toggle(&mut t.phase) { "invertida" } else { "normal" }),
                 "vol" => {
-                    t.vol = f(a, "value").ok_or("falta valor")?.clamp(0.0, 1.0) as f32;
-                    format!("{}: {}", t.name, dsp::fmt_db(dsp::fader_db(t.vol)))
+                    let v = f(a, "value").ok_or("falta valor")?.clamp(0.0, 1.0) as f32;
+                    // Con envolvente, mover el fader edita el nodo bajo el cabezal (el fader sigue a la línea).
+                    if t.vol_env.is_empty() {
+                        t.vol = v;
+                    } else {
+                        t.vol_env.set_node(playhead, v, 0.05);
+                    }
+                    format!("{}: {}", t.name, dsp::fmt_db(dsp::fader_db(v)))
                 }
                 "pan" => {
-                    t.pan = f(a, "value").ok_or("falta valor")?.clamp(-100.0, 100.0) as f32;
-                    format!("{}: paneo {:.0}", t.name, t.pan)
+                    let v = f(a, "value").ok_or("falta valor")?.clamp(-100.0, 100.0) as f32;
+                    if t.pan_env.is_empty() {
+                        t.pan = v;
+                    } else {
+                        t.pan_env.set_node(playhead, v, 0.05);
+                    }
+                    format!("{}: paneo {:.0}", t.name, v)
+                }
+                "color" => {
+                    let arr = a.get("value").and_then(|v| v.as_array()).ok_or("falta el color [r,g,b]")?;
+                    let c: Vec<u8> = arr.iter().filter_map(|x| x.as_u64().filter(|n| *n <= 255).map(|n| n as u8)).collect();
+                    if c.len() != 3 || arr.len() != 3 {
+                        return Err("color inválido: se esperan 3 valores 0–255".into());
+                    }
+                    t.color = [c[0], c[1], c[2]];
+                    format!("{}: color cambiado", t.name)
+                }
+                "input" => {
+                    let n = f(a, "value").ok_or("falta el canal")?;
+                    if !(0.0..=32.0).contains(&n) {
+                        return Err("canal de entrada fuera de rango (0–32)".into());
+                    }
+                    t.input = n as u8;
+                    if t.input == 0 { format!("{}: entrada automática (1+2)", t.name) } else { format!("{}: entrada canal {}", t.name, t.input) }
                 }
                 "name" => {
                     t.name = s(a, "value").ok_or("falta valor")?.to_string();
@@ -320,4 +434,39 @@ impl Addon for MultitrackModule {
         }).category("Efectos"))?;
         Ok(())
     }
+}
+
+/// Quita de la pista lo que hay en [s, e): recorta, parte o elimina los clips que lo cruzan (el audio original no se toca).
+/// `new_id` es el id para la mitad derecha si un clip queda partido en dos.
+pub fn punch_cut(t: &mut Track, s: f64, e: f64, new_id: u32) {
+    let mut out: Vec<Clip> = vec![];
+    for c in t.clips.drain(..) {
+        if c.end() <= s || c.start >= e {
+            out.push(c);
+            continue;
+        }
+        if c.start < s {
+            let mut left = c.clone();
+            left.len = s - c.start;
+            left.fade_out = 0.0;
+            left.vol_env = c.vol_env.split(s - c.start).0;
+            left.pan_env = c.pan_env.split(s - c.start).0;
+            out.push(left);
+        }
+        if c.end() > e {
+            let mut right = c.clone();
+            if c.start < s {
+                right.id = new_id;
+            }
+            let cut = (e - c.start).max(0.0);
+            right.start = e.max(c.start);
+            right.offset = c.offset + cut.max(0.0);
+            right.len = c.end() - right.start;
+            right.fade_in = 0.0;
+            right.vol_env = c.vol_env.split(cut).1;
+            right.pan_env = c.pan_env.split(cut).1;
+            out.push(right);
+        }
+    }
+    t.clips = out;
 }

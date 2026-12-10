@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::addons::host::AddonHost;
 use crate::api::{AddonAction, Invocation, OpCx, Owner, Request};
-use crate::core::audio::{AudioEngine, PlayBuf};
+use crate::core::audio::{AudioEngine, AudioPrefs, DeviceList, PlayBuf};
 use crate::core::caches::Caches;
 use crate::core::context::{AppContext, EditMode, Tool};
 use crate::core::dsp::{self, fmt_time};
@@ -44,12 +44,27 @@ pub struct LeonWaveApp {
     hovered_area: Option<(u32, String)>,
     last_timeline_area: Option<u32>,
     requests: Vec<Request>,
+    /// Texto del cuadro «Renombrar clip» (id del clip, texto).
+    rename_buf: (u32, String),
     toast: Option<(String, f64)>,
     /// Cuándo apareció el aviso y cuándo cambió su texto por última vez (para animarlo).
     toast_t: (f64, f64),
     /// Varios archivos soltados: se pregunta si van en una pista o en pistas separadas.
     drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
+    recorder: Option<crate::core::record::Recorder>,
+    dyn_input: Option<crate::core::dyninput::DynInput>,
+    /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
+    rec_file: Option<u32>,
+    /// Cuenta previa: 0 = no, 1 = sonando, 2 = terminada; y cuándo toca el próximo clic.
+    count_state: u8,
+    /// Punch: 0 = libre, 1 = reproduciendo hasta el punto de entrada, 2 = grabando dentro del rango.
+    punch_state: u8,
+    count_next: f64,
+    rec_flush: f64,
+    /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
+    audio_prefs: AudioPrefs,
+    audio_win: Option<(DeviceList, AudioPrefs, String)>,
     mix_dirty: bool,
     last_mix_build: f64,
     was_playing: bool,
@@ -58,6 +73,8 @@ pub struct LeonWaveApp {
     screenshot: Option<PathBuf>,
     frame: u64,
     shot_requested: bool,
+    /// La ventana está en pantalla completa por el video (para enviar la orden solo al cambiar).
+    fs_applied: bool,
     persist: bool,
     rename: Option<(usize, String)>,
     logo: egui::TextureHandle,
@@ -92,8 +109,35 @@ struct Splash {
 }
 
 
+/// Segundos que suena la sesión antes del punto de entrada del punch.
+const PUNCH_PREROLL: f64 = 2.0;
+
+/// Clave de `Project::ext` donde la sesión guarda su disposición de paneles.
+const LAYOUT_KEY: &str = "ui.layout";
+
+/// Ícono de cada operador en los menús (los que no tienen, dejan el hueco para alinear).
+fn op_icon(id: &str) -> Option<Icon> {
+    Some(match id {
+        "core.wave.crop" => Icon::Crop,
+        "core.wave.delete" | "core.mt.delete_clip" => Icon::Trash,
+        "core.wave.add_marker" => Icon::Marker,
+        "core.wave.new_audio" | "core.mt.add_track" | "core.mt.add_clip" => Icon::Plus,
+        "core.wave.import" => Icon::Import,
+        "core.mt.split" => Icon::Split,
+        "core.wave.normalize" => Icon::Normalize,
+        "core.wave.silence" => Icon::Silence,
+        "core.wave.reverse" => Icon::Reverse,
+        "core.transport.play" => Icon::Play,
+        "core.transport.stop" => Icon::Stop,
+        "core.transport.to_start" => Icon::ToStart,
+        "core.transport.loop" => Icon::Loop,
+        "core.transport.record" => Icon::Record,
+        _ => return None,
+    })
+}
+
 impl LeonWaveApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool, video: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         let logo = theme::load_png(&cc.egui_ctx, "isotipo", theme::ISOTIPO_PNG);
         let splash = show_splash.then(|| Splash { tex: theme::load_png(&cc.egui_ctx, "splash", theme::SPLASH_PNG), hold: hold_splash });
@@ -105,14 +149,31 @@ impl LeonWaveApp {
         let (workspaces, active_ws) = match persist.then(workspaces::load).flatten() {
             Some(s) => {
                 let a = s.active.min(s.list.len() - 1);
-                (s.list, a)
+                let mut list = s.list;
+                // Salas predefinidas nuevas (p. ej. «Video») que la lista guardada todavía no tiene.
+                for p in workspaces::presets() {
+                    if !list.iter().any(|w| w.builtin && w.name == p.name) {
+                        list.push(p);
+                    }
+                }
+                (list, a)
             }
             None => (workspaces::presets(), 0),
         };
         let active_ws = start_ws.filter(|i| *i < workspaces.len()).unwrap_or(active_ws);
-        let audio = if persist { AudioEngine::new() } else { AudioEngine::disabled() };
+        let audio_prefs = if persist { AudioPrefs::load() } else { AudioPrefs::default() };
+        let (audio, audio_err) = if persist { AudioEngine::with_prefs(&audio_prefs) } else { (AudioEngine::disabled(), None) };
+        if let Some(e) = audio_err {
+            log.push(LogKind::Warn, format!("Dispositivo de audio elegido no disponible, se usa el del sistema: {e}"));
+        }
         log.push(LogKind::Info, format!("Salida de audio: {} ({} Hz)", audio.device_name, audio.device_rate));
         let mut ctx = AppContext::default();
+        if persist {
+            ctx.kratos.init();
+        }
+        ctx.metronome = audio_prefs.metronome;
+        ctx.monitor = audio_prefs.monitor;
+        ctx.count_in = audio_prefs.count_in;
         ctx.mode = workspaces[active_ws].mode;
         if ctx.mode == EditMode::NonDestructive {
             ctx.playhead = 0.18 * Project::demo_session_len();
@@ -132,10 +193,20 @@ impl LeonWaveApp {
             hovered_area: None,
             last_timeline_area: None,
             requests: vec![],
+            rename_buf: (0, String::new()),
             toast: None,
             toast_t: (0.0, 0.0),
             drop_ask: None,
             audio,
+            recorder: None,
+            dyn_input: None,
+            rec_file: None,
+            count_state: 0,
+            punch_state: 0,
+            count_next: 0.0,
+            rec_flush: 0.0,
+            audio_prefs,
+            audio_win: None,
             mix_dirty: true,
             last_mix_build: 0.0,
             was_playing: false,
@@ -144,6 +215,7 @@ impl LeonWaveApp {
             screenshot,
             frame: 0,
             shot_requested: false,
+            fs_applied: false,
             persist,
             rename: None,
             logo,
@@ -160,6 +232,9 @@ impl LeonWaveApp {
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
         if empty {
             app.replace_session(Project::empty(), None);
+        }
+        if let Some(p) = video {
+            app.run(Invocation { op: "core.video.open".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, 0.0);
         }
         app
     }
@@ -315,6 +390,10 @@ impl LeonWaveApp {
             if self.project.clip(t, c).is_none() {
                 self.ctx.selected_clip = None;
             }
+        }
+        if !self.ctx.multi.is_empty() {
+            let alive: std::collections::BTreeSet<u32> = self.project.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).chain(self.project.video_clips.iter().map(|v| v.id)).collect();
+            self.ctx.multi.retain(|id| alive.contains(id));
         }
         if let Some(f) = self.project.file(self.ctx.active_file) {
             let d = f.duration();
@@ -503,6 +582,9 @@ impl LeonWaveApp {
         }
         for f in files.into_iter().take(32) {
             match f.path {
+                Some(p) if crate::core::video::is_video(&p) && !crate::core::audio_io::is_openable(&p) => {
+                    self.run(Invocation { op: "core.video.open".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
+                }
                 Some(p) if crate::core::audio_io::is_openable(&p) => {
                     self.run(Invocation { op: "core.wave.import".into(), args: json!({"path": p.to_string_lossy()}), coalesce: None }, now);
                 }
@@ -566,6 +648,10 @@ impl LeonWaveApp {
             }
         };
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sesion.lwx").to_string();
+        // La sesión lleva su disposición de paneles (salas y sala activa) para abrirse como se dejó.
+        if let Ok(v) = serde_json::to_value(workspaces::SavedWorkspaces { active: self.active_ws, list: self.workspaces.clone() }) {
+            self.project.ext.insert(LAYOUT_KEY.into(), v);
+        }
         let old = std::mem::replace(&mut self.project.session_name, file_name.clone());
         match crate::core::session::save(&path, &self.project) {
             Ok(()) => {
@@ -589,7 +675,469 @@ impl LeonWaveApp {
     }
 
     /// Reemplaza la sesión actual: contexto, historial y cachés vuelven a empezar.
+    /// Cuadro «Renombrar clip» (F2): Enter acepta, Esc cancela.
+    /// Ventana «Dispositivos de audio»: salida, entrada y buffer. Aplicar reabre la salida y guarda.
+    fn audio_window(&mut self, ctx: &egui::Context) {
+        let Some((list, draft, msg)) = self.audio_win.as_mut() else { return };
+        let (mut apply, mut close, mut refresh) = (false, false, false);
+        let mut open = true;
+        let combo = |ui: &mut egui::Ui, id: &str, cur: &mut Option<String>, items: &[String], default: &Option<String>| {
+            let label = match cur {
+                Some(n) if items.contains(n) => n.clone(),
+                Some(n) => format!("{n} (desconectado)"),
+                None => format!("Predeterminado del sistema{}", default.as_ref().map(|d| format!(" · {d}")).unwrap_or_default()),
+            };
+            egui::ComboBox::from_id_salt(id).width(360.0).selected_text(label).show_ui(ui, |ui| {
+                ui.selectable_value(cur, None, "Predeterminado del sistema");
+                for n in items {
+                    ui.selectable_value(cur, Some(n.clone()), n);
+                }
+            });
+        };
+        egui::Window::new("Dispositivos de audio").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("Salida (reproducción)");
+            combo(ui, "aud-out", &mut draft.output, &list.outputs, &list.default_output);
+            ui.add_space(6.0);
+            ui.label("Entrada (grabación)");
+            combo(ui, "aud-in", &mut draft.input, &list.inputs, &list.default_input);
+            match crate::core::audio::input_info(draft.input.as_deref()) {
+                Ok((n, ch, sr)) => ui.label(RichText::new(format!("{n}: {ch} canal(es), {sr} Hz")).size(10.5).color(theme::GRAY300)),
+                Err(e) => ui.label(RichText::new(format!("Entrada no disponible: {e}")).size(10.5).color(theme::GRAY300)),
+            };
+            ui.add_space(6.0);
+            ui.label("Tamaño de buffer de salida (menor = menos latencia, más riesgo de cortes)");
+            let cur = draft.buffer.map(|b| format!("{b} muestras")).unwrap_or_else(|| "Automático".into());
+            egui::ComboBox::from_id_salt("aud-buf").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                ui.selectable_value(&mut draft.buffer, None, "Automático");
+                for b in crate::core::audio::BUFFER_SIZES {
+                    ui.selectable_value(&mut draft.buffer, Some(b), format!("{b} muestras"));
+                }
+            });
+            ui.add_space(6.0);
+            ui.label("Compensación de latencia de entrada (ms): adelanta las tomas grabadas");
+            ui.add(egui::DragValue::new(&mut draft.input_latency_ms).range(0.0..=500.0).speed(0.5).suffix(" ms")).on_hover_text("Se resta al punto donde se inserta la toma. Mide el desfase grabando un clic y ajusta hasta que coincida; 0 = sin compensar");
+            if !msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(msg.as_str()).size(10.5).color(theme::CREAM));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Aplicar", true).clicked() {
+                    apply = true;
+                }
+                if theme::button(ui, "Actualizar lista", false).clicked() {
+                    refresh = true;
+                }
+                if theme::button(ui, "Cerrar", false).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if refresh {
+            *list = crate::core::audio::list_devices();
+        }
+        if apply {
+            let d = draft.clone();
+            self.ctx.playing = false;
+            self.audio.stop();
+            let (engine, err) = AudioEngine::with_prefs(&d);
+            self.audio = engine;
+            self.mix_dirty = true;
+            let text = match &err {
+                Some(e) => format!("No se pudo usar el dispositivo elegido ({e}); se usa el del sistema."),
+                None => format!("Salida activa: {} ({} Hz)", self.audio.device_name, self.audio.device_rate),
+            };
+            if err.is_none() {
+                self.ctx.input_channels = crate::core::audio::input_info(d.input.as_deref()).map(|i| i.1).unwrap_or(2);
+                self.audio_prefs = d;
+                if self.persist {
+                    if let Err(e) = self.audio_prefs.save() {
+                        self.log.push(LogKind::Warn, format!("No se pudieron guardar las preferencias de audio: {e}"));
+                    }
+                }
+            }
+            if let Some((_, _, m)) = self.audio_win.as_mut() {
+                *m = text.clone();
+            }
+            self.log.push(LogKind::Info, text);
+        }
+        if close || !open {
+            self.audio_win = None;
+        }
+    }
+
+    /// Kratos: trae los resultados de los hilos y maneja la preescucha por el motor de audio.
+    fn kratos_tick(&mut self, ctx: &egui::Context, now: f64) {
+        self.ctx.kratos.poll();
+        if self.ctx.kratos.take_stop_req() && !self.ctx.playing {
+            self.audio.stop();
+        }
+        if let Some((l, r, sr, looping)) = self.ctx.kratos.take_play_req() {
+            // La preescucha corta la reproducción de la sesión (comparten salida).
+            self.ctx.playing = false;
+            self.was_playing = false;
+            let len = l.len() as f64 / sr as f64;
+            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
+        }
+        // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
+        self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
+        for i in 0..4 {
+            if let Some(src) = self.ctx.kratos.take_eng_src(i) {
+                self.audio.engine_source(i, src);
+            }
+        }
+        // Proteus: entrada dinámica (solo analiza el dispositivo de entrada mientras está activada).
+        let want = self.ctx.kratos.dyn_in().enabled;
+        if want && self.dyn_input.is_none() {
+            match crate::core::dyninput::DynInput::start(self.audio_prefs.input.as_deref()) {
+                Ok(d) => {
+                    self.dyn_input = Some(d);
+                    self.ctx.kratos.dyn_status(true, None);
+                }
+                Err(e) => {
+                    self.ctx.kratos.dyn_status(false, Some(e.clone()));
+                    self.toast(format!("Entrada dinámica: {e}"), now);
+                }
+            }
+        } else if !want && self.dyn_input.is_some() {
+            self.dyn_input = None;
+        }
+        if let Some(d) = &self.dyn_input {
+            if d.failed() {
+                self.ctx.kratos.dyn_status(false, Some("El dispositivo de entrada falló".into()));
+                self.dyn_input = None;
+            } else {
+                let f = d.read();
+                self.ctx.kratos.dyn_feed(f.level, f.hz, f.onsets);
+                ctx.request_repaint();
+            }
+        }
+        // Proteus: el cursor persigue su punto; las 4 esquinas suenan según sus pesos.
+        self.ctx.kratos.morph_tick(ctx.input(|i| i.stable_dt));
+        for i in 0..4 {
+            if let Some(src) = self.ctx.kratos.take_mor_src(i) {
+                self.audio.engine_source(4 + i, src);
+            }
+        }
+        let (mg, mp, ml, mlp) = self.ctx.kratos.morph_audio();
+        self.audio.engine_params(1, mg, mp, ml, mlp);
+        if mg {
+            ctx.request_repaint();
+        }
+        let (eg, ep, el, elp) = self.ctx.kratos.engine_audio();
+        self.audio.engine_params(0, eg, ep, el, elp);
+        if eg || self.ctx.kratos.engine().auto {
+            ctx.request_repaint();
+        }
+        // Ares: cabezal, bucle en vivo y cambios de capas sin cortar la reproducción.
+        if self.ctx.kratos.ares_playing().is_some() {
+            if !self.audio.is_playing() {
+                self.ctx.kratos.set_ares_pos(None);
+            } else {
+                self.audio.set_looping(self.ctx.kratos.ares_loop());
+                self.ctx.kratos.set_ares_pos(Some(self.audio.position()));
+                if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
+                    let len = l.len() as f64 / rate as f64;
+                    let pos = self.audio.position().min(len);
+                    self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                }
+                ctx.request_repaint();
+            }
+        }
+        // Pad de Olympus: los parámetros viajan al motor cada cuadro; la captura se pide y se recoge aquí.
+        let pad = self.ctx.kratos.pad();
+        if let Some(src) = self.ctx.kratos.take_voice_src() {
+            self.audio.voice_source(src);
+        }
+        self.audio.voice_params(pad.gate, pad.pitch_st(), pad.level(), pad.tx, pad.ty);
+        if let Some(on) = self.ctx.kratos.take_capture_req() {
+            if on {
+                self.audio.voice_capture(true);
+            } else {
+                let d = self.audio.voice_capture(false);
+                let (mut l, mut r): (Vec<f32>, Vec<f32>) = d.into_iter().unzip();
+                crate::core::kratos::trim_silence(&mut l, &mut r, self.audio.device_rate);
+                if l.len() > self.audio.device_rate as usize / 20 {
+                    let secs = l.len() as f64 / self.audio.device_rate as f64;
+                    self.ctx.kratos.set_captured(Some((self.audio.device_rate, l, r)));
+                    self.toast(format!("Captura lista ({secs:.1} s): pulsa «+ SESIÓN» para añadirla a la Multipista"), now);
+                } else {
+                    self.ctx.kratos.set_captured(None);
+                    self.toast("La captura quedó vacía: enciende el motor o toca un pad mientras captura", now);
+                }
+            }
+        }
+        if pad.gate || self.ctx.kratos.capturing() {
+            ctx.request_repaint();
+        }
+        if self.ctx.kratos.view(|v| v.preview().is_some()) {
+            if !self.audio.is_playing() {
+                self.ctx.kratos.set_preview_done();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if self.ctx.kratos.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Grabación: abre la captura al activar Grabar y, al detener, inserta la toma (un paso de deshacer).
+    fn record_tick(&mut self, now: f64) {
+        // Metrónomo y monitoreo siguen a los botones; se guardan en las preferencias al cambiar.
+        self.audio.set_metronome(self.ctx.metronome, self.project.tempo as f64);
+        self.audio.set_monitor(self.ctx.monitor);
+        self.ctx.input_latency_ms = self.audio_prefs.input_latency_ms;
+        if self.persist && self.ctx.input_channels == 0 {
+            self.ctx.input_channels = crate::core::audio::input_info(self.audio_prefs.input.as_deref()).map(|i| i.1).unwrap_or(2);
+        }
+        let (m, mo, ci) = (self.ctx.metronome, self.ctx.monitor, self.ctx.count_in);
+        if self.persist && (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) != (m, mo, ci) {
+            (self.audio_prefs.metronome, self.audio_prefs.monitor, self.audio_prefs.count_in) = (m, mo, ci);
+            let _ = self.audio_prefs.save();
+        }
+        if !self.persist {
+            return;
+        }
+        // Cuenta previa: clics al tempo de la sesión antes de empezar a grabar.
+        if self.ctx.recording && self.recorder.is_none() && self.count_state != 2 {
+            if self.count_state == 0 && self.ctx.count_in > 0 {
+                self.count_state = 1;
+                self.ctx.counting = self.ctx.count_in as u32 * 4;
+                self.count_next = now;
+            } else if self.count_state == 0 {
+                self.count_state = 2;
+            }
+            if self.count_state == 1 {
+                if now >= self.count_next {
+                    if self.ctx.counting > 0 {
+                        let idx = self.ctx.count_in as u32 * 4 - self.ctx.counting;
+                        self.audio.click(idx % 4 == 0);
+                        self.ctx.counting -= 1;
+                    } else {
+                        self.count_state = 2;
+                    }
+                    self.count_next += 60.0 / self.project.tempo.max(20.0) as f64;
+                }
+                if self.count_state == 1 {
+                    return;
+                }
+            }
+        }
+        if !self.ctx.recording {
+            self.count_state = 0;
+            self.ctx.counting = 0;
+        }
+        if !self.ctx.recording {
+            self.punch_state = 0;
+        }
+        if self.ctx.recording && self.recorder.is_none() && self.ctx.punch && self.ctx.mode == EditMode::NonDestructive {
+            let (s, _) = self.ctx.sel_sorted();
+            if self.punch_state == 0 {
+                // Se arranca unos segundos antes del punto de entrada para oír el contexto.
+                self.ctx.playhead = (s - PUNCH_PREROLL).max(0.0);
+                self.ctx.playing = true;
+                self.punch_state = 1;
+                return;
+            }
+            if !self.ctx.playing {
+                self.ctx.recording = false;
+                return;
+            }
+            if self.ctx.playhead < s {
+                return;
+            }
+        }
+        if self.ctx.recording && self.recorder.is_none() {
+            self.count_state = 0;
+            // Canal de entrada de la pista armada que recibirá la toma (en Edición de Onda no hay pista: 1+2).
+            let rec_channel = if self.ctx.mode == EditMode::NonDestructive { self.project.tracks.iter().find(|t| Some(t.id) == self.ctx.selected_track && t.arm).or_else(|| self.project.tracks.iter().find(|t| t.arm)).map(|t| t.input).unwrap_or(0) } else { 0 };
+            match crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap()), rec_channel) {
+                Ok(r) => {
+                    if self.ctx.mode == EditMode::NonDestructive {
+                        // En la Multipista se oye el resto de la sesión mientras se graba.
+                        self.ctx.playing = true;
+                    }
+                    self.ctx.rec_start = self.ctx.playhead;
+                    if self.punch_state == 1 {
+                        self.punch_state = 2;
+                        self.ctx.punch_end = Some(self.ctx.sel_sorted().1);
+                    }
+                    if self.ctx.mode == EditMode::Destructive {
+                        // Como en Audition: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
+                        let empty = self.project.file(self.ctx.active_file).map(|f| f.len() == 0).unwrap_or(false);
+                        if !empty {
+                            self.run(Invocation { op: "core.wave.new_audio".into(), args: json!({"rate": r.rate}), coalesce: None }, now);
+                        }
+                        let id = self.ctx.active_file;
+                        if let Some(f) = self.project.file_mut(id) {
+                            f.sample_rate = r.rate;
+                            f.stereo = true;
+                            f.r = std::sync::Arc::new(vec![]);
+                            // Reserva para ~5 min: evita copias grandes de memoria en pleno registro.
+                            let (fl, fr) = f.channels_mut();
+                            fl.reserve(r.rate as usize * 300);
+                            fr.reserve(r.rate as usize * 300);
+                        }
+                        self.rec_file = Some(id);
+                        self.rec_flush = now;
+                        self.ctx.playing = false;
+                    }
+                    self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
+                    self.ctx.rec_wave = Some(r.wave());
+                    self.ctx.rec_rate = r.rate;
+                    self.recorder = Some(r);
+                }
+                Err(e) => {
+                    self.ctx.recording = false;
+                    self.ctx.playing = false;
+                    self.log.push(LogKind::Warn, format!("No se pudo grabar: {e}"));
+                    self.toast(format!("No se pudo grabar: {e}"), now);
+                }
+            }
+        }
+        let mut low_mem = false;
+        if let Some(r) = &self.recorder {
+            let (pl, pr) = r.take_peaks();
+            self.ctx.rec_info = Some((r.seconds(), pl, pr));
+            // Edición de Onda: lo capturado se escribe en el archivo cada ~0.2 s y se ve crecer.
+            if let (Some(id), true) = (self.rec_file, now - self.rec_flush > 0.015) {
+                self.rec_flush = now;
+                let (l, rr) = r.drain();
+                let room = crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames());
+                if l.len() > room {
+                    low_mem = true;
+                    self.ctx.recording = false;
+                }
+                if let Some(f) = self.project.file_mut(id) {
+                    if l.len() <= room {
+                        f.append(&l, &rr);
+                    }
+                    self.ctx.playhead = f.duration();
+                }
+            }
+            if self.punch_state == 2 && self.ctx.punch_end.map(|e| self.ctx.playhead >= e).unwrap_or(false) {
+                self.ctx.recording = false;
+            }
+            if r.is_full() || r.failed() {
+                if r.failed() {
+                    self.toast("La entrada de audio se interrumpió; se guarda lo grabado", now);
+                }
+                self.ctx.recording = false;
+            }
+        } else {
+            self.ctx.rec_info = None;
+        }
+        if low_mem {
+            self.toast("No hay memoria suficiente en la sesión: se detiene la grabación", now);
+        }
+        if !self.ctx.recording {
+            if let (Some(r), Some(id)) = (self.recorder.take(), self.rec_file.take()) {
+                // Edición de Onda: lo que quedaba va al archivo y termina la grabación.
+                let take = r.finish();
+                self.ctx.rec_info = None;
+                self.ctx.rec_wave = None;
+                if let Some(f) = self.project.file_mut(id) {
+                    f.append(&take.l, &take.r);
+                    self.ctx.playhead = f.duration();
+                    self.ctx.selection = (0.0, 0.0);
+                    let msg = format!("Grabación lista: «{}» ({:.1} s){}", f.name, f.duration(), if take.truncated { " · cortada en el tope de 10 min" } else { "" });
+                    self.log.push(LogKind::Info, msg.clone());
+                    self.toast(msg, now);
+                }
+            } else if let Some(r) = self.recorder.take() {
+                self.ctx.take = Some(r.finish());
+                self.ctx.rec_info = None;
+                self.ctx.rec_wave = None;
+                self.ctx.playing = false;
+                self.run(Invocation { op: "core.mt.add_take".into(), args: json!({}), coalesce: None }, now);
+                self.ctx.take = None;
+            }
+        }
+    }
+
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.ctx.renaming else { return };
+        if self.rename_buf.0 != id {
+            let cur = self.project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).map(|c| c.title.clone()).or_else(|| self.project.video_clips.iter().find(|v| v.id == id).map(|v| v.title.clone()));
+            let Some(cur) = cur else {
+                self.ctx.renaming = None;
+                return;
+            };
+            self.rename_buf = (id, cur);
+        }
+        let (mut accept, mut cancel) = (false, false);
+        egui::Window::new("Renombrar clip").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.rename_buf.1).desired_width(260.0).char_limit(120));
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                accept = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Aceptar", true).clicked() {
+                    accept = true;
+                }
+                if theme::button(ui, "Cancelar", false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if accept {
+            let title = self.rename_buf.1.clone();
+            self.requests.push(Request::Invoke(Invocation { op: "core.edit.rename".into(), args: json!({"id": id, "title": title}), coalesce: None }));
+        }
+        if accept || cancel {
+            self.ctx.renaming = None;
+        }
+    }
+
+    /// Importación de video en segundo plano: aplica lo que terminó (un paso deshacible por video),
+    /// lanza el siguiente de la cola y dibuja el progreso con su botón de cancelar.
+    fn video_import_tick(&mut self, ctx: &egui::Context, now: f64) {
+        loop {
+            self.ctx.video_import.poll();
+            if !self.ctx.video_import.has_ready() {
+                break;
+            }
+            self.run(Invocation { op: "core.video.apply".into(), args: json!({}), coalesce: None }, now);
+        }
+        self.ctx.video_import.start_next(crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames()));
+        for e in self.ctx.video_import.take_errors() {
+            self.log.push(LogKind::Warn, e.clone());
+            self.toast(e, now);
+        }
+        let Some(st) = self.ctx.video_import.status() else { return };
+        let mut cancel = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("video-import")).fixed_pos(pos2(screen.max.x - 16.0, screen.max.y - 84.0)).pivot(Align2::RIGHT_BOTTOM).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::cream_a(0.2))).inner_margin(Margin::symmetric(12, 8)).corner_radius(6.0).show(ui, |ui| {
+                ui.set_width(260.0);
+                let more = if st.queued > 0 { format!(" (+{} en cola)", st.queued) } else { String::new() };
+                ui.label(RichText::new(format!("Importando video: {}{more}", st.label)).size(11.0).color(theme::CREAM));
+                let bar = match st.fraction {
+                    Some(fr) => egui::ProgressBar::new(fr).text(format!("Extrayendo audio {:.0} %", fr * 100.0)),
+                    None => egui::ProgressBar::new(0.0).text("Analizando el archivo…"),
+                };
+                ui.add(bar);
+                if theme::button(ui, "Cancelar", false).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.ctx.video_import.cancel_all();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+
     fn replace_session(&mut self, project: Project, path: Option<PathBuf>) {
+        // Un video a medio importar pertenece a la sesión anterior.
+        self.ctx.video_import.cancel_all();
         self.ctx.playing = false;
         self.ctx.recording = false;
         self.ctx.active_file = project.files.first().map(|f| f.id).unwrap_or(0);
@@ -611,6 +1159,23 @@ impl LeonWaveApp {
         self.overwrite_ask = None;
     }
 
+    /// Aplica la disposición guardada en la sesión; si está dañada o vacía, se deja la actual.
+    fn restore_layout(&mut self, v: serde_json::Value) {
+        let Ok(s) = serde_json::from_value::<workspaces::SavedWorkspaces>(v) else { return };
+        if s.list.is_empty() || s.list.len() > 64 {
+            return;
+        }
+        let mut list = s.list;
+        for p in workspaces::presets() {
+            if !list.iter().any(|w| w.builtin && w.name == p.name) {
+                list.push(p);
+            }
+        }
+        self.active_ws = s.active.min(list.len() - 1);
+        self.workspaces = list;
+        self.ctx.mode = self.workspaces[self.active_ws].mode;
+    }
+
     fn new_session(&mut self, now: f64) {
         self.replace_session(Project::empty(), None);
         self.log.push(LogKind::Info, "Sesión nueva");
@@ -623,7 +1188,11 @@ impl LeonWaveApp {
                 project.session_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&project.session_name).to_string();
                 self.log.push(LogKind::Info, format!("Sesión abierta: {}", path.display()));
                 self.toast(format!("Sesión abierta: {}", project.session_name), now);
+                let layout = project.ext.get(LAYOUT_KEY).cloned();
                 self.replace_session(project, Some(path));
+                if let Some(v) = layout {
+                    self.restore_layout(v);
+                }
             }
             Err(e) => {
                 self.log.push(LogKind::Error, format!("No se pudo abrir la sesión: {e}"));
@@ -981,6 +1550,7 @@ impl LeonWaveApp {
             }
         }
         self.was_playing = self.ctx.playing;
+        self.record_tick(now);
 
         // Medidores
         let dtf = dt as f32;
@@ -1063,6 +1633,19 @@ impl LeonWaveApp {
                 self.set_workspace(k, now);
             }
         }
+        // Portapapeles de clips (Multipista): egui entrega Ctrl+C / X / V como eventos, no como teclas.
+        if !files {
+            let (copy, cut, paste) = ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Copy)), i.events.iter().any(|e| matches!(e, egui::Event::Cut)), i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))));
+            for (hit, op) in [(copy, "core.edit.copy"), (cut, "core.edit.cut"), (paste, "core.edit.paste")] {
+                if hit {
+                    self.requests.push(Request::Invoke(Invocation { op: op.into(), args: json!({}), coalesce: None }));
+                }
+            }
+            // Supr quita los clips seleccionados (en Edición de Onda sigue borrando la selección de tiempo).
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Delete)) {
+                self.requests.push(Request::Invoke(Invocation { op: "core.edit.delete_selection".into(), args: json!({}), coalesce: None }));
+            }
+        }
         let mut binds = self.registry.keymap.clone();
         binds.sort_by_key(|b| std::cmp::Reverse(b.shortcut.ctrl as u8 + b.shortcut.shift as u8 + b.shortcut.alt as u8));
         for b in binds {
@@ -1085,11 +1668,8 @@ impl LeonWaveApp {
     fn op_item(&mut self, ui: &mut egui::Ui, id: &str, label: Option<&str>) {
         let Some(op) = self.registry.op(id) else { return };
         let ok = op.poll.as_ref().map(|p| p(&self.project, &self.ctx).is_ok()).unwrap_or(true);
-        let mut b = egui::Button::new(label.unwrap_or(&op.label));
-        if let Some(sc) = op.shortcut {
-            b = b.shortcut_text(sc.label());
-        }
-        let resp = ui.add_enabled(ok, b);
+        let sc = op.shortcut.map(|s| s.label());
+        let resp = theme::menu_item(ui, op_icon(&op.id), label.unwrap_or(&op.label), sc.as_deref(), ok, false);
         let resp = if let Owner::Addon(a) = &op.owner { resp.on_hover_text(format!("Aportado por el addon «{a}»")) } else { resp };
         if resp.clicked() {
             self.requests.push(Request::Invoke(Invocation { op: op.id.clone(), args: json!({}), coalesce: None }));
@@ -1110,58 +1690,62 @@ impl LeonWaveApp {
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.menu_button(RichText::new("Archivo").size(11.5).color(theme::GRAY300), |ui| {
                 if self.ctx.mode == EditMode::Destructive {
-                    if ui.add(egui::Button::new("Guardar archivo").shortcut_text("Ctrl+S")).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
+                    if theme::menu_item(ui, Some(Icon::Plus), "Nuevo audio", None, true, false).on_hover_text("Crea un archivo de audio vacío para grabar sobre él o pegar audio").clicked() {
+                        self.requests.push(Request::Invoke(Invocation { op: "core.wave.new_audio".into(), args: json!({}), coalesce: None }));
+                        ui.close_menu();
+                    }
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar archivo", Some("Ctrl+S"), true, false).on_hover_text("Edición de Onda guarda directo en el archivo abierto").clicked() {
                         self.requests.push(Request::SaveFile);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar archivo como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar archivo como...", Some("Ctrl+Shift+S"), true, false).clicked() {
                         self.requests.push(Request::SaveFileAs);
                         ui.close_menu();
                     }
                 } else {
-                    if ui.add(egui::Button::new("Nueva sesión").shortcut_text("Ctrl+N")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Plus), "Nueva sesión", Some("Ctrl+N"), true, false).clicked() {
                         self.requests.push(Request::NewSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Abrir sesión...").shortcut_text("Ctrl+O")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Folder), "Abrir sesión...", Some("Ctrl+O"), true, false).clicked() {
                         self.requests.push(Request::OpenSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar sesión").shortcut_text("Ctrl+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar sesión", Some("Ctrl+S"), true, false).clicked() {
                         self.requests.push(Request::SaveSession);
                         ui.close_menu();
                     }
-                    if ui.add(egui::Button::new("Guardar sesión como...").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Save), "Guardar sesión como...", Some("Ctrl+Shift+S"), true, false).clicked() {
                         self.requests.push(Request::SaveSessionAs);
                         ui.close_menu();
                     }
                 }
                 ui.separator();
-                if ui.add(egui::Button::new("Importar audio...").shortcut_text(if self.ctx.mode == EditMode::Destructive { "Ctrl+O" } else { "" })).clicked() {
+                if theme::menu_item(ui, Some(Icon::Import), "Importar audio...", Some(if self.ctx.mode == EditMode::Destructive { "Ctrl+O" } else { "" }), true, false).clicked() {
                     self.requests.push(Request::Import);
                     ui.close_menu();
                 }
-                if ui.button(if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV, FLAC, MP3)..." } else { "Exportar mezcla de la sesión (WAV, FLAC, MP3)..." }).clicked() {
+                if theme::menu_item(ui, Some(Icon::Export), if self.ctx.mode == EditMode::Destructive { "Exportar archivo activo (WAV, FLAC, MP3)..." } else { "Exportar mezcla de la sesión (WAV, FLAC, MP3)..." }, None, true, false).clicked() {
                     self.requests.push(Request::Export);
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("Guardar salas de trabajo").clicked() {
+                if theme::menu_item(ui, Some(Icon::Save), "Guardar salas de trabajo", None, true, false).clicked() {
                     self.save_workspaces(now);
                     ui.close_menu();
                 }
-                if ui.button("Salir").clicked() {
+                if theme::menu_item(ui, Some(Icon::Close), "Salir", None, true, false).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
             ui.menu_button(RichText::new("Edición").size(11.5).color(theme::GRAY300), |ui| {
                 let ul = self.history.undo.last().map(|e| format!("Deshacer: {}", e.label)).unwrap_or_else(|| "Deshacer".into());
-                if ui.add_enabled(!self.history.undo.is_empty(), egui::Button::new(ul).shortcut_text("Ctrl+Z")).clicked() {
+                if theme::menu_item(ui, Some(Icon::Undo), &ul, Some("Ctrl+Z"), !self.history.undo.is_empty(), false).clicked() {
                     self.requests.push(Request::Undo);
                     ui.close_menu();
                 }
                 let rl = self.history.redo.last().map(|e| format!("Rehacer: {}", e.label)).unwrap_or_else(|| "Rehacer".into());
-                if ui.add_enabled(!self.history.redo.is_empty(), egui::Button::new(rl).shortcut_text("Ctrl+Shift+Z")).clicked() {
+                if theme::menu_item(ui, Some(Icon::Redo), &rl, Some("Ctrl+Shift+Z"), !self.history.redo.is_empty(), false).clicked() {
                     self.requests.push(Request::Redo);
                     ui.close_menu();
                 }
@@ -1169,7 +1753,7 @@ impl LeonWaveApp {
                 self.op_item(ui, "core.wave.crop", None);
                 self.op_item(ui, "core.wave.delete", None);
                 self.op_item(ui, "core.wave.add_marker", None);
-                if ui.button("Seleccionar todo").clicked() {
+                if theme::menu_item(ui, Some(Icon::Select), "Seleccionar todo", None, true, false).clicked() {
                     let d = self.content_len();
                     self.ctx.selection = (0.0, d);
                     ui.close_menu();
@@ -1198,17 +1782,17 @@ impl LeonWaveApp {
             ui.menu_button(RichText::new("Vista").size(11.5).color(theme::GRAY300), |ui| {
                 for i in 0..self.workspaces.len() {
                     let name = self.workspaces[i].name.clone();
-                    if ui.add(egui::Button::new(name).selected(i == self.active_ws).shortcut_text(if i < 6 { format!("Ctrl+{}", i + 1) } else { String::new() })).clicked() {
+                    if theme::menu_item(ui, Some(Icon::Maximize), &name, Some(&if i < 6 { format!("Ctrl+{}", i + 1) } else { String::new() }), true, i == self.active_ws).clicked() {
                         self.set_workspace(i, now);
                         ui.close_menu();
                     }
                 }
                 ui.separator();
-                if ui.button("Nueva sala desde la actual").clicked() {
+                if theme::menu_item(ui, Some(Icon::Plus), "Nueva sala desde la actual", None, true, false).clicked() {
                     self.duplicate_ws(now);
                     ui.close_menu();
                 }
-                if ui.button("Restablecer salas predefinidas").clicked() {
+                if theme::menu_item(ui, Some(Icon::Swap), "Restablecer salas predefinidas", None, true, false).clicked() {
                     let user: Vec<Workspace> = self.workspaces.iter().filter(|w| !w.builtin).cloned().collect();
                     self.workspaces = workspaces::presets();
                     self.workspaces.extend(user);
@@ -1218,18 +1802,23 @@ impl LeonWaveApp {
                 }
             });
             ui.menu_button(RichText::new("Transporte").size(11.5).color(theme::GRAY300), |ui| {
+                if theme::menu_item(ui, Some(Icon::Mixer), "Dispositivos de audio…", None, true, false).on_hover_text("Elige la salida y la entrada de audio y el tamaño de buffer").clicked() {
+                    self.audio_win = Some((crate::core::audio::list_devices(), self.audio_prefs.clone(), String::new()));
+                    ui.close_menu();
+                }
+                ui.separator();
                 for id in ["core.transport.play", "core.transport.stop", "core.transport.to_start", "core.transport.loop", "core.transport.record"] {
                     self.op_item(ui, id, None);
                 }
             });
             ui.menu_button(RichText::new("Addons").size(11.5).color(theme::GRAY300), |ui| {
-                if ui.button("Abrir gestor de addons (sala Pruebas y Scripting)").clicked() {
+                if theme::menu_item(ui, Some(Icon::Puzzle), "Abrir gestor de addons (sala Pruebas y Scripting)", None, true, false).clicked() {
                     if let Some(i) = self.workspaces.iter().position(|w| w.name.starts_with("Pruebas")) {
                         self.set_workspace(i, now);
                     }
                     ui.close_menu();
                 }
-                if ui.button("Recargar carpeta de addons").clicked() {
+                if theme::menu_item(ui, Some(Icon::Swap), "Recargar carpeta de addons", None, true, false).clicked() {
                     self.requests.push(Request::Addon(AddonAction::Reload));
                     ui.close_menu();
                 }
@@ -1258,6 +1847,10 @@ impl LeonWaveApp {
             egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.15))).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(2)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for i in 0..self.workspaces.len() {
+                    // Eliminar una sala dentro del bucle acorta la lista: no seguir con índices viejos.
+                    if i >= self.workspaces.len() {
+                        break;
+                    }
                     let w = &self.workspaces[i];
                     let active = i == self.active_ws;
                     let icon = if w.mode == EditMode::Destructive { Icon::Wave } else { Icon::Tracks };
@@ -1367,7 +1960,7 @@ impl LeonWaveApp {
             let ctxtools: Vec<(Icon, &str, &str, Color32)> = if self.ctx.mode == EditMode::Destructive {
                 vec![(Icon::Crop, "Recortar a la selección", "core.wave.crop", theme::ORANGE), (Icon::Silence, "Silenciar selección (-∞ dB)", "core.wave.silence", theme::BRONZE), (Icon::Normalize, "Normalizar amplitud (-1.0 dBFS)", "core.wave.normalize", theme::ORANGE), (Icon::Reverse, "Invertir audio", "core.wave.reverse", theme::BRONZE)]
             } else {
-                vec![(Icon::Split, "Dividir clips en el cabezal (Ctrl+K)", "core.mt.split", theme::ORANGE), (Icon::Crossfade, "Fundidos de 1 s en el clip seleccionado", "crossfade", theme::BRONZE), (Icon::Envelope, "Normalizar clip seleccionado (no destructivo)", "core.mt.clip_normalize", theme::ORANGE)]
+                vec![(Icon::Split, "Dividir clips en el cabezal (S)", "core.mt.split", theme::ORANGE), (Icon::Crossfade, "Fundidos de 1 s en el clip seleccionado", "crossfade", theme::BRONZE), (Icon::Envelope, "Normalizar clip seleccionado (no destructivo)", "core.mt.clip_normalize", theme::ORANGE)]
             };
             for (icon, tip, op, col) in ctxtools {
                 if theme::icon_button(ui, icon, tip, false, col).clicked() {
@@ -1448,8 +2041,27 @@ impl LeonWaveApp {
             if tbtn(ui, Icon::Loop, "Bucle de reproducción (L)", 36.0, false, self.ctx.looping) {
                 self.requests.push(inv("core.transport.loop"));
             }
-            if tbtn(ui, Icon::Record, "Grabar (Shift+R)", 36.0, false, self.ctx.recording) {
+            for (label, tip, on, op) in [("Metr.", "Metrónomo (Ctrl+Shift+M): clic al tempo de la sesión al reproducir", self.ctx.metronome, "core.transport.metronome"), ("Monitor", "Oír la entrada mientras grabas (usa audífonos para evitar acople)", self.ctx.monitor, "core.transport.monitor")] {
+                if theme::button(ui, label, on).on_hover_text(tip).clicked() {
+                    self.requests.push(inv(op));
+                }
+            }
+            let ci_label = if self.ctx.count_in == 0 { "Cuenta: no".to_string() } else { format!("Cuenta: {} c.", self.ctx.count_in) };
+            if theme::button(ui, "Punch", self.ctx.punch).on_hover_text("Punch in/out: graba solo dentro de la selección de tiempo (marca el rango con el ratón)").clicked() {
+                self.requests.push(inv("core.transport.punch"));
+            }
+            if theme::button(ui, &ci_label, self.ctx.count_in > 0).on_hover_text("Cuenta previa: compases de clic antes de grabar (clic para cambiar 0 / 1 / 2)").clicked() {
+                self.requests.push(inv("core.transport.count_in"));
+            }
+            if tbtn(ui, Icon::Record, "Grabar (Shift+R): graba en la pista armada (R)", 36.0, false, self.ctx.recording) {
                 self.requests.push(inv("core.transport.record"));
+            }
+            if self.ctx.counting > 0 {
+                ui.label(RichText::new(format!("Cuenta previa… {}", self.ctx.counting)).size(11.0).color(theme::RED));
+            }
+            if let Some((secs, pl, pr)) = self.ctx.rec_info {
+                let db = |v: f32| if v > 1e-5 { 20.0 * v.log10() } else { -99.0 };
+                ui.label(RichText::new(format!("● REC {}  {:.0}/{:.0} dB", crate::core::dsp::fmt_time(secs), db(pl), db(pr))).size(11.0).color(theme::RED));
             }
             ui.add_space(12.0);
             // Código de tiempo
@@ -1539,6 +2151,16 @@ impl eframe::App for LeonWaveApp {
             self.shortcuts(ctx, now);
         }
 
+        // Pantalla completa de video: Esc sale; las barras se ocultan y la ventana ocupa todo el monitor.
+        if self.ctx.video_fullscreen.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ctx.video_fullscreen = None;
+        }
+        let fs = self.ctx.video_fullscreen.is_some();
+        if fs != self.fs_applied {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
+            self.fs_applied = fs;
+        }
+        if !fs {
         egui::TopBottomPanel::top("menubar").exact_height(40.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(12, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.1)))).show(ctx, |ui| {
             self.menu_bar(ui, now);
         });
@@ -1548,6 +2170,12 @@ impl eframe::App for LeonWaveApp {
         egui::TopBottomPanel::bottom("transport").exact_height(64.0).frame(egui::Frame::new().fill(theme::CARBON).inner_margin(Margin::symmetric(16, 0)).stroke(Stroke::new(1.0, theme::cream_a(0.15)))).show(ctx, |ui| {
             self.transport_bar(ui);
         });
+        }
+
+        self.video_import_tick(ctx, now);
+        self.kratos_tick(ctx, now);
+        self.rename_window(ctx);
+        self.audio_window(ctx);
 
         let mut actions = vec![];
         let mut faults = vec![];
@@ -1664,6 +2292,10 @@ impl eframe::App for LeonWaveApp {
         }
 
         if self.ctx.playing || self.meters.master[0] > 1e-4 || self.meters.master[1] > 1e-4 {
+            ctx.request_repaint();
+        }
+        // Grabando: la onda y el tiempo se redibujan ~30 veces por segundo aunque no haya movimiento del ratón.
+        if self.recorder.is_some() {
             ctx.request_repaint();
         }
 

@@ -1,4 +1,9 @@
 pub mod audio;
+pub mod record;
+pub mod kratos;
+pub mod voice;
+pub mod tartarus;
+pub mod dyninput;
 pub mod audio_io;
 pub mod caches;
 pub mod context;
@@ -11,4 +16,6 @@ pub mod project;
 pub mod registry;
 pub mod session;
 pub mod synth;
+pub mod video;
+pub mod video_import;
 pub mod wav;

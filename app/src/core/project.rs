@@ -37,6 +37,8 @@ pub struct AudioFile {
     pub version: u64,
     pub dirty: bool,
     pub markers: Vec<Marker>,
+    /// Si el archivo solo creció al final desde `(versión, largo)`, los picos se pueden completar sin recalcular todo.
+    pub grow: Option<(u64, usize)>,
 }
 
 impl AudioFile {
@@ -47,7 +49,7 @@ impl AudioFile {
             Some(r) => Arc::new(r),
             None => l.clone(),
         };
-        Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![] }
+        Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![], grow: None }
     }
     pub fn len(&self) -> usize {
         self.l.len()
@@ -58,8 +60,17 @@ impl AudioFile {
     pub fn to_index(&self, t: f64) -> usize {
         ((t.max(0.0) * self.sample_rate as f64) as usize).min(self.len())
     }
+    /// Añade audio al final (grabación en vivo). Conserva el origen del crecimiento para completar los picos.
+    pub fn append(&mut self, l: &[f32], r: &[f32]) {
+        let from = self.grow.unwrap_or((self.version, self.len()));
+        let (fl, fr) = self.channels_mut();
+        fl.extend_from_slice(l);
+        fr.extend_from_slice(r);
+        self.grow = Some(from);
+    }
     /// Acceso mutable a los dos canales; marca la versión nueva y "modificado".
     pub fn channels_mut(&mut self) -> (&mut Vec<f32>, &mut Vec<f32>) {
+        self.grow = None;
         self.version = next_version();
         self.dirty = true;
         if !self.stereo {
@@ -95,9 +106,50 @@ pub struct Clip {
     pub gain: f32,
     pub fade_in: f64,
     pub fade_out: f64,
+    /// Grupo (G / U): los clips del mismo grupo se seleccionan, mueven, copian y dividen juntos.
+    pub group: Option<u32>,
+    /// Envolventes del clip (tiempos relativos al inicio del clip): ganancia lineal 0..2 y paneo -100..100.
+    pub vol_env: Env,
+    pub pan_env: Env,
 }
 
 impl Clip {
+    pub fn end(&self) -> f64 {
+        self.start + self.len
+    }
+}
+
+/// Clip de la pista de video: un trozo de un video del disco colocado en la línea de tiempo.
+/// Los datos del video (tasa, tamaño, duración) se guardan para no tener que volver a leerlo al abrir.
+#[derive(Clone, Debug)]
+pub struct VideoClip {
+    pub id: u32,
+    pub title: String,
+    /// Ruta del video original (nunca se modifica).
+    pub path: String,
+    /// Inicio en la sesión (segundos).
+    pub start: f64,
+    /// Desde qué punto del video se muestra (segundos).
+    pub offset: f64,
+    pub len: f64,
+    /// Duración total del video fuente.
+    pub src_len: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    /// Clip de audio (id) extraído de este video: se mueve junto con él.
+    pub audio_clip: Option<u32>,
+    /// Pista (carril) de video, desde 0 (V1). En reproducción manda la más alta.
+    pub lane: u32,
+    /// Grupo al que pertenece (un video importado queda agrupado con su audio).
+    pub group: Option<u32>,
+}
+
+/// Máximo de pistas de video.
+pub const MAX_VIDEO_LANES: u32 = 8;
+
+impl VideoClip {
     pub fn end(&self) -> f64 {
         self.start + self.len
     }
@@ -113,14 +165,113 @@ pub struct Track {
     pub arm: bool,
     pub fx: bool,
     pub phase: bool,
+    /// Canal de entrada al grabar: 0 = automático (canales 1 y 2), n = el canal n como mono.
+    pub input: u8,
     /// -100 (izquierda) .. 100 (derecha)
     pub pan: f32,
     /// Posición del fader 0..1 (0.8 = 0 dB).
     pub vol: f32,
     pub clips: Vec<Clip>,
+    /// Envolventes de la pista (tiempos de la sesión): posición del fader 0..1 y paneo -100..100.
+    /// Con nodos, mandan sobre `vol` / `pan`, y el fader los sigue en el cabezal.
+    pub vol_env: Env,
+    pub pan_env: Env,
+}
+
+/// Nodos máximos por envolvente.
+pub const MAX_ENV_NODES: usize = 2048;
+
+/// Línea con nodos (tiempo, valor), ordenada por tiempo, con interpolación lineal y valores fijos fuera de los extremos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Env {
+    pub nodes: Vec<(f64, f32)>,
+}
+
+impl Env {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+    pub fn value_at(&self, t: f64) -> Option<f32> {
+        let n = &self.nodes;
+        let first = n.first()?;
+        let last = n.last()?;
+        if t <= first.0 {
+            return Some(first.1);
+        }
+        if t >= last.0 {
+            return Some(last.1);
+        }
+        let i = n.partition_point(|x| x.0 <= t);
+        let (a, b) = (n[i - 1], n[i]);
+        let k = ((t - a.0) / (b.0 - a.0).max(1e-12)) as f32;
+        Some(a.1 + (b.1 - a.1) * k)
+    }
+    /// Pone un nodo en `t`: si hay uno a menos de `tol` segundos lo cambia, si no lo inserta. Devuelve su posición.
+    pub fn set_node(&mut self, t: f64, v: f32, tol: f64) -> Option<usize> {
+        let t = t.max(0.0);
+        if let Some(i) = self.nodes.iter().position(|n| (n.0 - t).abs() < tol) {
+            self.nodes[i].1 = v;
+            return Some(i);
+        }
+        if self.nodes.len() >= MAX_ENV_NODES {
+            return None;
+        }
+        let i = self.nodes.partition_point(|x| x.0 < t);
+        self.nodes.insert(i, (t, v));
+        Some(i)
+    }
+    /// Mueve el nodo `i` sin cruzar a sus vecinos.
+    pub fn move_node(&mut self, i: usize, t: f64, v: f32) -> bool {
+        if i >= self.nodes.len() {
+            return false;
+        }
+        let lo = if i > 0 { self.nodes[i - 1].0 + 1e-4 } else { 0.0 };
+        let hi = if i + 1 < self.nodes.len() { self.nodes[i + 1].0 - 1e-4 } else { f64::MAX };
+        self.nodes[i] = (t.clamp(lo, hi.max(lo)), v);
+        true
+    }
+    /// Parte la envolvente en `at`: (izquierda, derecha con tiempos desde 0).
+    pub fn split(&self, at: f64) -> (Env, Env) {
+        if self.nodes.is_empty() {
+            return (Env::default(), Env::default());
+        }
+        let v = self.value_at(at).unwrap_or(0.0);
+        let mut l: Vec<(f64, f32)> = self.nodes.iter().copied().filter(|n| n.0 < at).collect();
+        l.push((at, v));
+        let mut r: Vec<(f64, f32)> = vec![(0.0, v)];
+        r.extend(self.nodes.iter().filter(|n| n.0 > at).map(|n| (n.0 - at, n.1)));
+        (Env { nodes: l }, Env { nodes: r })
+    }
+    /// El origen se corre `d` segundos hacia adelante (recorte del inicio): los tiempos bajan `d`.
+    pub fn shift_origin(&mut self, d: f64) {
+        if self.nodes.is_empty() || d == 0.0 {
+            return;
+        }
+        if d > 0.0 {
+            let v = self.value_at(d).unwrap_or(0.0);
+            self.nodes.retain(|n| n.0 > d);
+            self.nodes.insert(0, (d, v));
+        }
+        for n in self.nodes.iter_mut() {
+            n.0 = (n.0 - d).max(0.0);
+        }
+    }
+    /// Limpia datos externos: finitos, acotados, ordenados y sin exceso de nodos.
+    pub fn sanitize(nodes: &[(f64, f32)], lo: f32, hi: f32) -> Env {
+        let mut v: Vec<(f64, f32)> = nodes.iter().filter(|n| n.0.is_finite() && n.1.is_finite()).take(MAX_ENV_NODES).map(|n| (n.0.clamp(0.0, 86_400.0), n.1.clamp(lo, hi))).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Env { nodes: v }
+    }
 }
 
 impl Track {
+    /// Fader en el instante `t` de la sesión: el valor de la envolvente si la hay, si no el fijo.
+    pub fn vol_at(&self, t: f64) -> f32 {
+        self.vol_env.value_at(t).unwrap_or(self.vol)
+    }
+    pub fn pan_at(&self, t: f64) -> f32 {
+        self.pan_env.value_at(t).unwrap_or(self.pan)
+    }
     pub fn color32(&self) -> eframe::egui::Color32 {
         eframe::egui::Color32::from_rgb(self.color[0], self.color[1], self.color[2])
     }
@@ -144,6 +295,10 @@ pub struct Project {
     pub fx_slots: Vec<FxSlot>,
     pub tempo: f32,
     pub bars: u32,
+    /// Pista de video de la sesión (clips de video colocados en el tiempo).
+    pub video_clips: Vec<VideoClip>,
+    /// Pistas de video creadas (mínimo; las ocupadas siempre cuentan).
+    pub video_lanes: u32,
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
@@ -158,6 +313,14 @@ pub const PALETTE: [[u8; 3]; 6] = [
     [0xA7, 0x8B, 0xFA],
 ];
 
+/// Paleta ampliada para colorear pistas (4 filas × 8): cálidos vivos, fríos, tierras y neutros.
+pub const TRACK_COLORS: [[u8; 3]; 32] = [
+    [0xFD, 0x67, 0x24], [0xFF, 0x8A, 0x4C], [0xF5, 0x9E, 0x0B], [0xFB, 0xBF, 0x24], [0xEF, 0x44, 0x44], [0xFB, 0x71, 0x85], [0xF4, 0x72, 0xB6], [0xE8, 0x79, 0xF9],
+    [0xA7, 0x8B, 0xFA], [0x81, 0x8C, 0xF8], [0x38, 0xBD, 0xF8], [0x22, 0xD3, 0xEE], [0x2D, 0xD4, 0xBF], [0x10, 0xB9, 0x81], [0x34, 0xD3, 0x99], [0x84, 0xCC, 0x16],
+    [0xC5, 0x8F, 0x5E], [0x86, 0x56, 0x32], [0xD4, 0xA3, 0x73], [0xE9, 0xC4, 0x6A], [0xB4, 0x53, 0x09], [0x9A, 0x34, 0x12], [0x7C, 0x2D, 0x12], [0xA1, 0x62, 0x07],
+    [0xF2, 0xE8, 0xDA], [0xB5, 0xA8, 0x98], [0x6B, 0x62, 0x5A], [0x94, 0xA3, 0xB8], [0x64, 0x74, 0x8B], [0x0E, 0x74, 0x90], [0x04, 0x78, 0x57], [0x6D, 0x28, 0xD9],
+];
+
 impl Project {
     pub fn session_len(&self) -> f64 {
         self.bars as f64 * 4.0 * 60.0 / self.tempo as f64
@@ -168,6 +331,38 @@ impl Project {
     /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
     pub fn loaded_frames(&self) -> usize {
         self.files.iter().map(|f| f.len()).sum()
+    }
+    /// Clip de video que se ve en el instante `t` de la sesión (el de arriba si se solapan).
+    pub fn video_clip_at(&self, t: f64) -> Option<&VideoClip> {
+        self.video_clips.iter().filter(|c| t >= c.start && t < c.end()).max_by_key(|c| c.lane)
+    }
+    /// Cuántas pistas de video se muestran: las creadas o las que tengan clips.
+    pub fn lane_count(&self) -> u32 {
+        if self.video_clips.is_empty() && self.video_lanes == 0 {
+            return 0;
+        }
+        self.video_lanes.max(self.video_clips.iter().map(|c| c.lane + 1).max().unwrap_or(1)).clamp(1, MAX_VIDEO_LANES)
+    }
+    /// Grupo de un clip (de audio o de video).
+    pub fn group_of(&self, id: u32) -> Option<u32> {
+        self.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == id).and_then(|c| c.group).or_else(|| self.video_clips.iter().find(|v| v.id == id).and_then(|v| v.group))
+    }
+    /// Amplía una selección con todos los clips de sus grupos.
+    pub fn expand_groups(&self, ids: &std::collections::BTreeSet<u32>) -> std::collections::BTreeSet<u32> {
+        let groups: std::collections::BTreeSet<u32> = ids.iter().filter_map(|i| self.group_of(*i)).collect();
+        let mut out = ids.clone();
+        if groups.is_empty() {
+            return out;
+        }
+        out.extend(self.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.group.is_some_and(|g| groups.contains(&g))).map(|c| c.id));
+        out.extend(self.video_clips.iter().filter(|v| v.group.is_some_and(|g| groups.contains(&g))).map(|v| v.id));
+        out
+    }
+    /// Audio enlazado de un video: solo si siguen en el mismo grupo (U los separa).
+    pub fn linked_audio(&self, v: &VideoClip) -> Option<u32> {
+        let ac = v.audio_clip?;
+        let g = v.group?;
+        self.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == ac).filter(|c| c.group == Some(g)).map(|c| c.id)
     }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
@@ -210,6 +405,8 @@ impl Project {
             ],
             tempo: 120.0,
             bars: 16,
+            video_clips: vec![],
+            video_lanes: 0,
             ext: BTreeMap::new(),
             next_id: 100,
         }
@@ -247,6 +444,8 @@ impl Project {
             ],
             tempo: 92.0,
             bars: 16,
+            video_clips: vec![],
+            video_lanes: 0,
             ext: BTreeMap::new(),
             next_id: 100,
         };
@@ -261,12 +460,12 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, pan, vol, clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);
                 let cid = p.alloc_id();
-                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0 });
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
             }
             p.tracks.push(t);
         }

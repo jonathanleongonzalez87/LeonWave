@@ -5,9 +5,11 @@ pub mod console;
 pub mod effects;
 pub mod files;
 pub mod inspector;
+pub mod kratos;
 pub mod mixer;
 pub mod multitrack;
 pub mod timeline;
+pub mod video;
 pub mod waveform;
 
 use std::sync::Arc;
@@ -29,6 +31,8 @@ impl Addon for CoreEditors {
         r.editor("inspector", "Inspector / Propiedades", Arc::new(inspector::InspectorEditor))?;
         r.editor("console", "Consola y Registro", Arc::new(console::ConsoleEditor))?;
         r.editor("addons", "Gestor de Addons", Arc::new(addons_ui::AddonsEditor))?;
+        r.editor("video", "Video de referencia", Arc::new(video::VideoEditor))?;
+        r.editor("kratos", "Kratos", Arc::new(kratos::KratosEditor))?;
         Ok(())
     }
 }

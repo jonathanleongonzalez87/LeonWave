@@ -99,7 +99,22 @@ pub fn read(path: &Path) -> Result<Decoded, String> {
             }
         }
     }
-    decode(path)
+    decode(path, None)
+}
+
+/// Como `read`, pero decodifica solo los primeros `max_secs` segundos (para archivos largos como ambientes).
+/// Devuelve también si el archivo se cortó.
+pub fn read_prefix(path: &Path, max_secs: f64) -> Result<(Decoded, bool), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("no se pudo leer: {e}"))?;
+    if !meta.is_file() || meta.len() > MAX_INPUT_BYTES {
+        return Err("archivo no válido o demasiado grande".into());
+    }
+    if !is_openable(path) {
+        return Err("formato no soportado".into());
+    }
+    let d = decode(path, Some(max_secs))?;
+    let cut = d.l.len() as f64 >= max_secs * d.sample_rate as f64 - 1.0;
+    Ok((d, cut))
 }
 
 fn finish(sample_rate: u32, channels: usize, mut note: Option<String>, l: Vec<f32>, r: Option<Vec<f32>>) -> Result<Decoded, String> {
@@ -115,7 +130,7 @@ fn finish(sample_rate: u32, channels: usize, mut note: Option<String>, l: Vec<f3
     Ok(Decoded { sample_rate, channels, note, l, r })
 }
 
-fn decode(path: &Path) -> Result<Decoded, String> {
+fn decode(path: &Path, max_secs: Option<f64>) -> Result<Decoded, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("no se pudo abrir: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -188,6 +203,11 @@ fn decode(path: &Path) -> Result<Decoded, String> {
         }
         if l.len() > MAX_FRAMES {
             return Err("el audio es demasiado largo para abrirlo".into());
+        }
+        if let (Some(ms), Some(sr)) = (max_secs, rate) {
+            if l.len() as f64 >= ms * sr as f64 {
+                break;
+            }
         }
     }
     if is_flac {

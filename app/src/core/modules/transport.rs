@@ -14,11 +14,18 @@ impl Addon for TransportModule {
     }
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
         r.operator(op("play", "Reproducir / Pausar", |cx, _| {
+            // Con la grabación en curso, Espacio la detiene.
+            if cx.ctx.recording {
+                cx.ctx.recording = false;
+                cx.ctx.playing = false;
+                return Ok("Grabación detenida".into());
+            }
             cx.ctx.playing = !cx.ctx.playing;
             Ok(if cx.ctx.playing { "Reproduciendo" } else { "Pausa" }.into())
         }).ui_only().category("Transporte").shortcut("Space"))?;
         r.operator(op("stop", "Detener", |cx, _| {
             cx.ctx.playing = false;
+            cx.ctx.recording = false;
             cx.ctx.playhead = 0.0;
             Ok("Detenido".into())
         }).ui_only().category("Transporte"))?;
@@ -31,9 +38,37 @@ impl Addon for TransportModule {
             Ok(if cx.ctx.looping { "Bucle activado" } else { "Bucle desactivado" }.into())
         }).ui_only().category("Transporte").shortcut("L"))?;
         r.operator(op("record", "Grabar", |cx, _| {
+            // Edición de Onda no usa pistas: graba sobre un archivo. Solo la Multipista pide una pista armada.
+            if !cx.ctx.recording && cx.ctx.punch {
+                if cx.ctx.mode != crate::core::context::EditMode::NonDestructive {
+                    return Err("El punch in/out se usa en la Multipista (apágalo para grabar en Edición de Onda)".into());
+                }
+                if !cx.ctx.has_selection() {
+                    return Err("Punch: marca con el ratón el rango de tiempo donde se grabará".into());
+                }
+            }
+            if !cx.ctx.recording && cx.ctx.mode == crate::core::context::EditMode::NonDestructive && !cx.project.tracks.iter().any(|t| t.arm) {
+                return Err("Arma una pista para grabar (botón R de la pista)".into());
+            }
             cx.ctx.recording = !cx.ctx.recording;
-            Ok(if cx.ctx.recording { "Grabación armada: captura de entrada pendiente en esta versión" } else { "Grabación detenida" }.into())
+            Ok(if cx.ctx.recording { "Grabando…" } else { "Grabación detenida" }.into())
         }).ui_only().category("Transporte").shortcut("Shift+R"))?;
+        r.operator(op("metronome", "Metrónomo", |cx, _| {
+            cx.ctx.metronome = !cx.ctx.metronome;
+            Ok(if cx.ctx.metronome { "Metrónomo activado" } else { "Metrónomo desactivado" }.into())
+        }).ui_only().category("Transporte").shortcut("Ctrl+Shift+M"))?;
+        r.operator(op("monitor", "Monitoreo de entrada", |cx, _| {
+            cx.ctx.monitor = !cx.ctx.monitor;
+            Ok(if cx.ctx.monitor { "Monitoreo activado: oyes la entrada al grabar (usa audífonos para evitar acople)" } else { "Monitoreo desactivado" }.into())
+        }).ui_only().category("Transporte"))?;
+        r.operator(op("punch", "Punch in/out (grabar solo en la selección)", |cx, _| {
+            cx.ctx.punch = !cx.ctx.punch;
+            Ok(if cx.ctx.punch { "Punch activado: se graba solo dentro de la selección de tiempo" } else { "Punch desactivado" }.into())
+        }).ui_only().category("Transporte"))?;
+        r.operator(op("count_in", "Cuenta previa (0, 1 o 2 compases)", |cx, _| {
+            cx.ctx.count_in = (cx.ctx.count_in + 1) % 3;
+            Ok(if cx.ctx.count_in == 0 { "Sin cuenta previa".to_string() } else { format!("Cuenta previa: {} compás(es)", cx.ctx.count_in) })
+        }).ui_only().category("Transporte"))?;
         r.operator(op("seek", "Mover cabezal", |cx, a: &Value| {
             cx.ctx.playhead = f(a, "time").unwrap_or(0.0).max(0.0);
             Ok(String::new())
@@ -53,7 +88,7 @@ impl Addon for TransportModule {
         r.operator(op("tool_move", "Herramienta: Mover", |cx, _| {
             cx.ctx.tool = Tool::Move;
             Ok("Mover / desplazar".into())
-        }).ui_only().category("Herramientas").shortcut("V"))?;
+        }).ui_only().category("Herramientas").shortcut("Ctrl+D"))?;
         r.operator(op("tool_razor", "Herramienta: Cuchilla", |cx, _| {
             cx.ctx.tool = Tool::Razor;
             Ok("Cuchilla".into())
@@ -61,7 +96,7 @@ impl Addon for TransportModule {
         r.operator(op("snap", "Ajuste magnético", |cx, _| {
             cx.ctx.snap = !cx.ctx.snap;
             Ok(if cx.ctx.snap { "Ajuste a cuadrícula activado" } else { "Ajuste desactivado" }.into())
-        }).ui_only().category("Herramientas").shortcut("S"))?;
+        }).ui_only().category("Herramientas").shortcut("F8"))?;
         Ok(())
     }
 }

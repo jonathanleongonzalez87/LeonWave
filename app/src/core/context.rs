@@ -2,7 +2,7 @@
 //! selección, el cabezal y el transporte. No entra en el deshacer (como en un DAW real,
 //! deshacer no mueve el cabezal), pero los operadores lo leen y pueden ajustarlo.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -12,6 +12,13 @@ pub enum EditMode {
     Destructive,
     /// Multipista: se mueven clips y se ajusta la mezcla sin tocar los archivos.
     NonDestructive,
+}
+
+/// Qué envolvente se muestra / edita.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EnvKind {
+    Vol,
+    Pan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,11 +37,46 @@ pub struct AppContext {
     pub playing: bool,
     pub looping: bool,
     pub recording: bool,
+    /// Inicio (s) de la toma en curso, toma terminada pendiente de insertar, y estado para mostrar (segundos, picos).
+    pub rec_start: f64,
+    /// Latencia de entrada (ms) y canales del dispositivo de entrada, copiados de las preferencias de audio.
+    pub input_latency_ms: f32,
+    pub input_channels: u16,
+    /// Biblioteca y preescucha de Kratos.
+    pub kratos: crate::core::kratos::Kratos,
+    /// Metrónomo, monitoreo y cuenta previa (compases); `counting` = clics restantes de la cuenta previa.
+    pub metronome: bool,
+    pub monitor: bool,
+    pub count_in: u8,
+    pub counting: u32,
+    /// Punch in/out: graba solo dentro de la selección de tiempo (Multipista). `punch_end` = fin del rango de la toma en curso.
+    pub punch: bool,
+    pub punch_end: Option<f64>,
+    pub take: Option<crate::core::record::Take>,
+    pub rec_info: Option<(f64, f32, f32)>,
+    /// Onda en vivo de la toma (resumen compartido con la captura).
+    pub rec_rate: u32,
+    pub rec_wave: Option<std::sync::Arc<std::sync::Mutex<Vec<(f32, f32)>>>>,
     pub selected_track: Option<u32>,
     pub selected_clip: Option<(u32, u32)>,
+    /// Clip de la pista de video seleccionado.
+    pub selected_video_clip: Option<u32>,
+    /// Selección múltiple (ids de clips de audio y de video), junto con la selección principal.
+    pub multi: BTreeSet<u32>,
+    /// Portapapeles de clips (copiar / cortar / pegar).
+    pub clipboard: Vec<ClipItem>,
+    /// Clip cuyo nombre se está editando (F2).
+    pub renaming: Option<u32>,
+    /// Envolvente de clips a la vista (botones del Multipista) y envolvente visible por pista (V / P).
+    pub clip_env_view: HashMap<u32, EnvKind>,
+    pub track_env_view: HashMap<u32, EnvKind>,
     pub mode: EditMode,
     pub tool: Tool,
     pub snap: bool,
+    /// Área de video a pantalla completa (la ventana entera muestra solo el video).
+    pub video_fullscreen: Option<u32>,
+    /// Importación de video en segundo plano (cola, progreso y resultados por aplicar).
+    pub video_import: super::video_import::VideoImport,
     /// Archivo de origen de cada medio (para «Guardar» en Edición de Onda).
     pub paths: HashMap<u32, PathBuf>,
     /// Versión del archivo en el último guardado: distinta de la actual = cambios sin guardar.
@@ -42,6 +84,22 @@ pub struct AppContext {
     pub saved: HashMap<u32, u64>,
     /// Qué se sabe del archivo de origen de cada medio (canales, avisos, fecha en disco).
     pub src: HashMap<u32, SrcInfo>,
+}
+
+/// Un clip copiado: de audio (con su pista de origen) o de video.
+#[derive(Clone, Debug)]
+pub enum ClipItem {
+    Audio { track: u32, clip: super::project::Clip },
+    Video { clip: super::project::VideoClip },
+}
+
+impl ClipItem {
+    pub fn start(&self) -> f64 {
+        match self {
+            ClipItem::Audio { clip, .. } => clip.start,
+            ClipItem::Video { clip } => clip.start,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,11 +119,33 @@ impl Default for AppContext {
             playing: false,
             looping: false,
             recording: false,
+            rec_start: 0.0,
+            input_latency_ms: 0.0,
+            input_channels: 0,
+            kratos: Default::default(),
+            metronome: false,
+            monitor: false,
+            count_in: 0,
+            counting: 0,
+            punch: false,
+            punch_end: None,
+            take: None,
+            rec_info: None,
+            rec_rate: 48_000,
+            rec_wave: None,
             selected_track: None,
             selected_clip: None,
+            selected_video_clip: None,
+            multi: BTreeSet::new(),
+            clipboard: vec![],
+            renaming: None,
+            clip_env_view: HashMap::new(),
+            track_env_view: HashMap::new(),
             mode: EditMode::Destructive,
             tool: Tool::Select,
             snap: true,
+            video_fullscreen: None,
+            video_import: Default::default(),
             paths: HashMap::new(),
             saved: HashMap::new(),
             src: HashMap::new(),
@@ -87,6 +167,13 @@ impl AppContext {
             Some(v) => *v != f.version,
             None => f.dirty,
         }
+    }
+    /// Todos los clips seleccionados (la selección principal y la múltiple).
+    pub fn selected_ids(&self) -> BTreeSet<u32> {
+        let mut s = self.multi.clone();
+        s.extend(self.selected_clip.map(|(_, c)| c));
+        s.extend(self.selected_video_clip);
+        s
     }
     pub fn has_selection(&self) -> bool {
         (self.selection.1 - self.selection.0).abs() > 0.0005

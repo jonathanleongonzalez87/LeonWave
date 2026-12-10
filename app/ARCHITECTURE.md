@@ -8,6 +8,7 @@ reconciliación de componentes: dividir o re-dibujar paneles no tiene costo de "
 cargo build && cargo test          # compilar y 11 pruebas del núcleo
 target/debug/leonwave              # abrir
 leonwave --workspace 2             # abrir directo en la sala 2 (Multipista)
+leonwave --video clip.mp4           # abrir con un video de referencia (requiere ffmpeg)
 leonwave --screenshot shots/x.png  # 120 fotogramas, captura y salida
 ```
 
@@ -138,3 +139,43 @@ existentes y `panels[]` agrega botones. Ids validados (`[a-z0-9_]`), tamaño má
 | Memoria del deshacer | memento con `Arc`: solo se copian los canales modificados | ediciones grandes repetidas consumen RAM; límite 100 pasos |
 | Migración de datos addon→núcleo | datos por espacio de nombres en `project.ext`, `migrate()` con versión de esquema y paso de deshacer | sin formato de sesión en disco todavía, la migración vive en memoria |
 | Compatibilidad hacia atrás | alias `addon.X → core.X` y reversa al degradar | alias se acumulan: depurar en versiones mayores |
+
+## 6. Decisión: video de referencia con ffmpeg externo (Issue #9)
+
+**Decisión:** el video se decodifica con `ffmpeg`/`ffprobe` lanzados como **procesos externos**
+(`src/core/video.rs`). No se enlaza libav ni libmpv.
+
+| Opción | Resultado |
+|---|---|
+| A. ffmpeg como proceso (elegida) | Todos los códecs; sin enlazar código LGPL/GPL; un archivo malformado solo tumba el proceso hijo; el CI no necesita toolchain de C |
+| B. libav enlazado (`ffmpeg-next`) | Mejor scrub, pero enlaza LGPL/GPL, compilación compleja en Windows y el archivo hostil corre dentro de LeonWave |
+| C. libmpv embebido | mpv quiere ser el reloj maestro; el audio de LeonWave debe serlo |
+| D. Rust puro | Sin ProRes/DNxHD/H.265 usables |
+
+**Cómo funciona:** `ffprobe` lee tasa, tamaño y duración; `ffmpeg` entrega cuadros RGBA por una
+tubería (reducidos a 960 px de ancho) que el editor «Video» sube a una textura. El **cabezal del
+audio es el reloj maestro**: el video se pide en `cabezal − desfase`. En pausa se pide un cuadro
+suelto por cuadro del cabezal; en reproducción, un flujo continuo que se reinicia si el cabezal salta.
+Los videos pesados (más de 1280 px de ancho, ProRes, DNxHD, H.265…) generan un **proxy** 540p de
+GOP corto en `%LOCALAPPDATA%\LeonWave\proxies` (nombre por hash de ruta+tamaño+fecha); el original
+nunca se toca y los proxies no se borran solos.
+
+**Seguridad:** argumentos siempre en array (sin shell); la ruta se canoniza, se exige extensión de
+video y se rechazan rutas de red (UNC); `-protocol_whitelist file` impide protocolos de ffmpeg
+(`http:`, `concat:`); `ffprobe` con tope de salida (1 MB) y de tiempo (10 s); los procesos hijos se matan al
+soltar el flujo. El video se guarda en `ext["core.video"]` de la sesión (`{path, offset}`).
+
+**Distribución:** ffmpeg no se incluye en el repositorio. LeonWave lo busca junto a `leonwave.exe` y
+en el `PATH`; si falta, muestra cómo instalarlo (`winget install Gyan.FFmpeg`). Si se distribuye con el
+instalador (Issue #36) hay que usar un build LGPL y acompañar su licencia.
+
+**Pantalla completa:** botón o tecla F sobre el área de video (Esc sale): se ocultan las barras y la ventana pasa a pantalla completa. **Pendiente:** salida a segundo monitor (Issue #43); audio del video como medio de la sesión;
+velocidad J-K-L con audio (hoy J/K/L mueve el cabezal en silencio); `ffprobe` corre en el hilo de la
+interfaz al abrir un video (tope de 10 s); la caché de proxies no tiene límite de tamaño ni limpieza
+(debe seguir el skill `borrado-seguro`); un MP4 que en realidad es una lista de reproducción podría
+referenciar otros archivos locales (mitigado por `-protocol_whitelist file`, no eliminado).
+
+
+### Video en la línea de tiempo (#44)
+- `Project::video_clips` (pista de video, guardada en `.lwx` con `#[serde(default)]`, validada al abrir). `core.video.open` importa: ffprobe + `extract_audio` (ffmpeg, estéreo f32 a la tasa de sesión, tope de memoria y de tiempo) → medio + pista de audio nuevos, enlazados por `audio_clip`. `move_clip` mueve video y audio juntos. Miniaturas con ffmpeg en un hilo.
+- Pendiente: recortar/dividir clips de video, ruta del video si se mueve/borra el archivo (hoy muestra error).

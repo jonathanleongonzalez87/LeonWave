@@ -15,6 +15,7 @@ pub const ED_FX: &str = "core.editors.effects";
 pub const ED_INSPECTOR: &str = "core.editors.inspector";
 pub const ED_CONSOLE: &str = "core.editors.console";
 pub const ED_ADDONS: &str = "core.editors.addons";
+pub const ED_VIDEO: &str = "core.editors.video";
 /// Editor del addon de espectro (id de addon: sigue sirviendo tras promoverlo, por alias).
 pub const ED_SPECTRUM: &str = "addon.spectrum.view";
 
@@ -80,6 +81,7 @@ pub fn presets() -> Vec<Workspace> {
         Workspace { name: "Edición de Onda".into(), mode: EditMode::Destructive, builtin: true, maximized: None, root: h(0.178, leaf(1, ED_FILES), h(0.78, v(0.80, leaf(2, ED_WAVE), leaf(3, ED_SPECTRUM)), leaf(4, ED_FX))) },
         Workspace { name: "Multipista".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: h(0.178, leaf(1, ED_FILES), h(0.78, v(0.6, leaf(2, ED_MT), leaf(3, ED_MIXER)), leaf(4, ED_FX))) },
         Workspace { name: "Mezcla".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: h(0.76, v(0.58, leaf(1, ED_MIXER), leaf(2, ED_MT)), leaf(3, ED_INSPECTOR)) },
+        Workspace { name: "Video".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: h(0.40, leaf(1, ED_VIDEO), v(0.62, leaf(2, ED_MT), leaf(3, ED_MIXER))) },
         Workspace { name: "Pruebas y Scripting".into(), mode: EditMode::Destructive, builtin: true, maximized: None, root: h(0.36, leaf(1, ED_ADDONS), v(0.55, h(0.66, leaf(2, ED_WAVE), leaf(3, ED_INSPECTOR)), leaf(4, ED_CONSOLE))) },
     ]
 }
