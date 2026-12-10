@@ -1730,7 +1730,7 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
 
 mod fx_rack {
     use super::*;
-    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
+    use crate::core::fx::{self, BandKind, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
     use crate::core::project::SESSION_RATE;
 
     const SR: f64 = SESSION_RATE as f64;
@@ -1948,25 +1948,29 @@ mod fx_rack {
                 FxParams::Gate(_) => "puerta",
                 FxParams::Eq(_) => "eq",
                 FxParams::Comp(_) => "comp",
+                FxParams::Deesser(_) => "deesser",
                 FxParams::Denoise => "ruido",
                 FxParams::Limiter(_) => "lim",
             })
             .collect();
-        assert_eq!(kinds, ["puerta", "eq", "comp", "ruido", "lim"]);
-        // Con solo los tres efectos originales: la puerta y el limitador se agregan apagados.
+        assert_eq!(kinds, ["puerta", "eq", "comp", "deesser", "ruido", "lim"]);
+        // Con solo los tres efectos originales: la puerta, el de-esser y el limitador se agregan
+        // apagados, cada uno en su lugar.
         let o = reparse(&bytes, |h| {
             let v = h["fx_slots"].as_array_mut().unwrap();
             v.retain(|s| {
                 let n = s["name"].as_str().unwrap_or("");
-                !n.contains("Puerta") && !n.contains("Limitador")
+                !n.contains("Puerta") && !n.contains("Limitador") && !n.contains("De-esser")
             });
             for s in v {
                 s.as_object_mut().unwrap().remove("params");
             }
         });
-        assert_eq!(o.fx_slots.len(), 5);
+        assert_eq!(o.fx_slots.len(), 6);
         assert!(is_gate(&o.fx_slots[0].params) && !o.fx_slots[0].enabled);
-        assert!(is_lim(&o.fx_slots[4].params) && !o.fx_slots[4].enabled);
+        assert!(is_comp(&o.fx_slots[2].params));
+        assert!(matches!(o.fx_slots[3].params, FxParams::Deesser(_)) && !o.fx_slots[3].enabled);
+        assert!(is_lim(&o.fx_slots[5].params) && !o.fx_slots[5].enabled);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2179,5 +2183,121 @@ mod fx_rack {
         assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "mode": "x"})).is_err());
         let (_, _, rep) = dsp::mixdown_fx(&p);
         assert!(rep.meter(gi).is_some_and(|m| m.max_db > 0.0), "la puerta debería cerrar en los silencios de la demo");
+    }
+
+    fn deess(mode: DeessMode, freq: f32) -> DeesserParams {
+        DeesserParams { mode, freq, threshold_db: -30.0, ratio: 4.0, range_db: 24.0, attack_ms: 1.0, release_ms: 60.0 }
+    }
+    /// Magnitud (dB) de un seno de `freq` Hz en `x[a..b]` (proyección sobre seno y coseno; el tramo
+    /// debe tener un número entero de ciclos).
+    fn tone_db(x: &[f32], freq: f64, a: usize, b: usize) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (k, v) in x[a..b].iter().enumerate() {
+            let ph = std::f64::consts::TAU * freq * (a + k) as f64 / SR;
+            re += *v as f64 * ph.cos();
+            im += *v as f64 * ph.sin();
+        }
+        20.0 * (2.0 * (re * re + im * im).sqrt() / (b - a) as f64).log10()
+    }
+
+    #[test]
+    fn deesser_banda_ancha_mide_ratio_y_tope() {
+        // Tono de 6 kHz (8 muestras por ciclo: el pico de muestra es el pico real) a -10 dB.
+        // Detector: pasa altos en 3 kHz → nivel = -10 + |HP(6 kHz)|. Reducción = (nivel - umbral)·(1 - 1/4).
+        let d = deess(DeessMode::Wide, 3_000.0);
+        let hp = fx::Biquad::design(&fx::EqBand { kind: BandKind::HighPass, on: true, freq: 3_000.0, gain_db: 0.0, q: fx::Q_BUTTERWORTH }, SR);
+        let level = -10.0 + hp.response_db(6_000.0, SR);
+        let want = (level + 30.0) * 0.75;
+        let x = sine(6_000.0, 1.0, amp(-10.0));
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::deesser_process(&d, SR, &mut l, &mut r);
+        let (a, b) = ((0.5 * SR) as usize, SR as usize);
+        let got = tone_db(&x, 6_000.0, a, b) - tone_db(&l, 6_000.0, a, b);
+        // El detector mide pico de muestra: tras el pasa altos (que corre la fase) las muestras no
+        // caen justo en la cresta (hasta cos 22.5° = -0.69 dB con 8 muestras por ciclo, × 0.75 de la
+        // ratio ≈ 0.52 dB), y entre crestas la reducción se relaja un poco. Mide algo menos, nunca más.
+        assert!(got <= want + 0.05 && got > want - 0.6, "reducción {got:.3} dB, esperada {want:.3}");
+        // Con tope de 10 dB no pasa de ahí.
+        let d10 = DeesserParams { range_db: 10.0, ..d };
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::deesser_process(&d10, SR, &mut l, &mut r);
+        let got = tone_db(&x, 6_000.0, a, b) - tone_db(&l, 6_000.0, a, b);
+        // Entre crestas la reducción se relaja un poco (liberación de 60 ms): unas centésimas.
+        assert!(got <= 10.0 + 1e-3 && got > 9.9, "con tope: {got:.3} dB");
+    }
+
+    #[test]
+    fn deesser_no_toca_los_graves() {
+        // Una voz grave fuerte (300 Hz a -6 dB) no dispara el detector en 6 kHz: sale idéntica.
+        for mode in [DeessMode::Split, DeessMode::Wide] {
+            let x = sine(300.0, 0.5, amp(-6.0));
+            let (mut l, mut r) = (x.clone(), x.clone());
+            let (_, max) = fx::deesser_process(&deess(mode, 6_000.0), SR, &mut l, &mut r);
+            assert_eq!((max, &l), (0.0, &x), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn deesser_banda_dividida_solo_baja_los_agudos() {
+        // 300 Hz y 12 kHz juntos, ambos a -10 dB; el de-esser en 6 kHz con tope de 10 dB.
+        let d = DeesserParams { range_db: 10.0, ..deess(DeessMode::Split, 6_000.0) };
+        let lo = sine(300.0, 1.0, amp(-10.0));
+        let hi = sine(12_000.0, 1.0, amp(-10.0));
+        let x: Vec<f32> = lo.iter().zip(&hi).map(|(a, b)| a + b).collect();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        let (_, max) = fx::deesser_process(&d, SR, &mut l, &mut r);
+        assert!((max - 10.0).abs() < 0.01, "reducción máxima {max:.3}");
+        let (a, b) = ((0.3 * SR) as usize, SR as usize);
+        let low_change = tone_db(&l, 300.0, a, b) - tone_db(&x, 300.0, a, b);
+        let high_change = tone_db(&l, 12_000.0, a, b) - tone_db(&x, 12_000.0, a, b);
+        assert!(low_change.abs() < 0.1, "los 300 Hz cambiaron {low_change:.3} dB");
+        // Estante en 6 kHz: a 12 kHz baja casi todo el tope, y nunca más que el tope.
+        assert!((-10.05..=-7.0).contains(&high_change), "los 12 kHz cambiaron {high_change:.3} dB");
+        // En banda ancha, en cambio, los graves bajan lo mismo que los agudos.
+        let w = DeesserParams { mode: DeessMode::Wide, ..d };
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::deesser_process(&w, SR, &mut l, &mut r);
+        let low_wide = tone_db(&l, 300.0, a, b) - tone_db(&x, 300.0, a, b);
+        assert!((low_wide + 10.0).abs() < 0.05, "banda ancha, 300 Hz: {low_wide:.3} dB");
+    }
+
+    #[test]
+    fn deesser_liberacion_medida() {
+        // Banda ancha: salida = entrada · g, así g se lee en cualquier muestra. Una sonda grave de
+        // -40 dB suena todo el tiempo; la sibilancia (6 kHz a -10 dB) para en `stop`.
+        let d = DeesserParams { release_ms: 40.0, ..deess(DeessMode::Wide, 3_000.0) };
+        let n = (1.5 * SR) as usize;
+        let stop = SR as usize;
+        let probe = sine(311.0, 1.5, amp(-40.0));
+        let x: Vec<f32> = (0..n).map(|i| probe[i] + if i < stop { amp(-10.0) * (std::f64::consts::TAU * 6_000.0 * i as f64 / SR).sin() as f32 } else { 0.0 }).collect();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::deesser_process(&d, SR, &mut l, &mut r);
+        let env = |i: usize| -> f64 {
+            let j = (i..n).find(|&j| x[j].abs() > 1e-4).unwrap();
+            -20.0 * (l[j] as f64 / x[j] as f64).log10()
+        };
+        // Desde 1 ms después (ya sin el eco del filtro del detector), la reducción cae al 36.8 %
+        // tras la liberación. `env` mira la primera muestra no nula desde `i`: se compara con la misma.
+        let t0 = stop + 48;
+        let j0 = (t0..n).find(|&j| x[j].abs() > 1e-4 && x[j + (0.040 * SR) as usize].abs() > 1e-4).unwrap();
+        let ratio = env(j0 + (0.040 * SR) as usize) / env(j0);
+        assert!(env(j0) > 5.0, "debería estar reduciendo al parar: {:.2}", env(j0));
+        assert!((ratio - 0.368).abs() < 0.01, "liberación: {ratio:.3}");
+    }
+
+    #[test]
+    fn deesser_en_la_cadena_y_operador() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let di = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Deesser(_))).unwrap();
+        assert_eq!(di, slot_of(&p, is_comp) + 1, "va justo después del compresor");
+        assert!(!p.fx_slots[di].enabled);
+        let mut c = AppContext::default();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": di, "mode": "wide", "freq": 50_000.0, "range_db": -3.0})).unwrap();
+        let FxParams::Deesser(d) = p.fx_slots[di].params else { panic!("es el de-esser") };
+        assert_eq!((d.mode, d.freq, d.range_db), (DeessMode::Wide, fx::DEESS_FREQ_RANGE.1, fx::DEESS_RANGE_RANGE.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": di, "mode": "otro"})).is_err());
+        call(&reg, &mut p, &mut c, "core.mt.fx_reset", json!({"slot": di})).unwrap();
+        assert_eq!(p.fx_slots[di].params, FxParams::Deesser(DeesserParams::default()));
     }
 }

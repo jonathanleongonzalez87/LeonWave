@@ -77,4 +77,8 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Rangos de la puerta | umbral −80 a 0 dB, histéresis 0 a 12 dB, rango 0 a 80 dB, ratio del expansor 1:1 a 1:10, ataque 0.05 a 50 ms, mantener 0 a 500 ms, liberación 5 a 2000 ms | **estimado** |
 | Detector de la puerta | pico máximo de las últimas `mantener` + 1 muestras; no cierra hasta tener una ventana completa | diseño (verificado en pruebas) |
 | Expansor | atenuación = (umbral − nivel) · (ratio − 1) dB, con tope en el rango | diseño (verificado en pruebas) |
+| De-esser por defecto | banda dividida, 6 kHz, umbral −30 dB, 4:1, reducción máx. 10 dB, ataque 1 ms, liberación 60 ms; apagado, tras el compresor | **estimado** |
+| Rangos del de-esser | 2 a 12 kHz, umbral −60 a 0 dB, ratio 1 a 20, reducción máx. 0 a 24 dB, ataque 0.1 a 20 ms, liberación 10 a 500 ms | **estimado** |
+| Detector del de-esser | pico de muestra tras un pasa altos de 2.º orden (Butterworth) en la frecuencia; mide hasta ~0.5 dB menos que el pico real en agudos muy altos | diseño (verificado en pruebas) |
+| Banda dividida | estante agudo dinámico en la frecuencia (Q 0.707) con ganancia −reducción: nunca baja más que el tope y con 0 dB es transparente | diseño (verificado en pruebas) |
 

@@ -7,7 +7,7 @@ use serde_json::json;
 use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
-use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
+use crate::core::fx::{self, BandKind, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -80,6 +80,7 @@ impl Editor for EffectsEditor {
                                 FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
                                 FxParams::Limiter(lp) => limiter_ui(ui, cx, i, lp, s.enabled),
                                 FxParams::Gate(g) => gate_ui(ui, cx, i, g, s.enabled),
+                                FxParams::Deesser(d) => deesser_ui(ui, cx, i, d, s.enabled),
                                 FxParams::Denoise => {}
                             }
                             if ui.small_button("Restablecer").clicked() {
@@ -407,6 +408,33 @@ fn gate_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, g: &GateParams, en
         ("Liberación", "release_ms", g.release_ms, fx::GATE_RELEASE_RANGE, " ms", true),
     ]);
     param_rows(ui, cx, slot, &rows);
+}
+
+fn deesser_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, d: &DeesserParams, enabled: bool) {
+    ui.horizontal(|ui| {
+        for (mode, label, key, tip) in [
+            (DeessMode::Split, "Banda dividida", "split", "Solo baja lo que está sobre la frecuencia (recomendado para voz)"),
+            (DeessMode::Wide, "Banda ancha", "wide", "Baja toda la señal mientras hay sibilancia"),
+        ] {
+            if ui.selectable_label(d.mode == mode, label).on_hover_text(tip).clicked() && d.mode != mode {
+                cx.invoke("core.mt.fx_set", json!({"slot": slot, "mode": key}));
+            }
+        }
+    });
+    gr_meter(ui, cx, slot, enabled, d.range_db.max(1.0));
+    param_rows(
+        ui,
+        cx,
+        slot,
+        &[
+            ("Frecuencia", "freq", d.freq, fx::DEESS_FREQ_RANGE, " Hz", true),
+            ("Umbral", "threshold_db", d.threshold_db, fx::DEESS_THRESHOLD_RANGE, " dB", false),
+            ("Ratio", "ratio", d.ratio, fx::DEESS_RATIO_RANGE, ":1", true),
+            ("Reducción máx.", "range_db", d.range_db, fx::DEESS_RANGE_RANGE, " dB", false),
+            ("Ataque", "attack_ms", d.attack_ms, fx::DEESS_ATTACK_RANGE, " ms", true),
+            ("Liberación", "release_ms", d.release_ms, fx::DEESS_RELEASE_RANGE, " ms", true),
+        ],
+    );
 }
 
 /// Lee «3200», «3.2k» o «3,2 kHz» como hercios.

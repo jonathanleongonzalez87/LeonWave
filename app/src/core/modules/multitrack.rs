@@ -447,8 +447,10 @@ impl Addon for MultitrackModule {
         // Limitador: {"slot", "ceiling_db"?, "lookahead_ms"?, "release_ms"?}.
         // Puerta: {"slot", "mode"? ("gate" | "expander"), "threshold_db"?, "hysteresis_db"?, "range_db"?,
         //          "ratio"?, "attack_ms"?, "release_ms"?, "hold_ms"?}.
+        // De-esser: {"slot", "mode"? ("split" | "wide"), "freq"?, "threshold_db"?, "ratio"?, "range_db"?,
+        //            "attack_ms"?, "release_ms"?}.
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
-            use crate::core::fx::{FxParams, GateMode};
+            use crate::core::fx::{DeessMode, FxParams, GateMode};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
             let num = |k: &str| f(a, k).filter(|v| v.is_finite()).map(|v| v as f32);
@@ -489,6 +491,19 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
+                FxParams::Deesser(d) => {
+                    match s(a, "mode") {
+                        Some("split") => d.mode = DeessMode::Split,
+                        Some("wide") => d.mode = DeessMode::Wide,
+                        Some(m) => return Err(format!("modo de de-esser desconocido: {m}")),
+                        None => {}
+                    }
+                    for (k, dst) in [("freq", &mut d.freq), ("threshold_db", &mut d.threshold_db), ("ratio", &mut d.ratio), ("range_db", &mut d.range_db), ("attack_ms", &mut d.attack_ms), ("release_ms", &mut d.release_ms)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
                 FxParams::Limiter(lp) => {
                     for (k, dst) in [("ceiling_db", &mut lp.ceiling_db), ("lookahead_ms", &mut lp.lookahead_ms), ("release_ms", &mut lp.release_ms)] {
                         if let Some(v) = num(k) {
@@ -503,7 +518,7 @@ impl Addon for MultitrackModule {
         }).category("Efectos"))?;
 
         r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
-            use crate::core::fx::{CompParams, EqParams, FxParams, GateParams, LimiterParams};
+            use crate::core::fx::{CompParams, DeesserParams, EqParams, FxParams, GateParams, LimiterParams};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
             slot.params = match slot.params {
@@ -511,6 +526,7 @@ impl Addon for MultitrackModule {
                 FxParams::Comp(_) => FxParams::Comp(CompParams::default()),
                 FxParams::Limiter(_) => FxParams::Limiter(LimiterParams::default()),
                 FxParams::Gate(_) => FxParams::Gate(GateParams::default()),
+                FxParams::Deesser(_) => FxParams::Deesser(DeesserParams::default()),
                 FxParams::Denoise => FxParams::Denoise,
             };
             Ok(format!("{}: valores por defecto", slot.name))

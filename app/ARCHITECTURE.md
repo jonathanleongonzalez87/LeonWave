@@ -25,7 +25,7 @@ src/
 │  ├─ registry.rs          Registry: operadores, editores, paneles, ganchos, atajos, ALIAS, conflictos
 │  ├─ history.rs           deshacer/rehacer por memento (Arc copy-on-write) con "coalesce"
 │  ├─ events.rs            Event + EventLog (consola)
-│  ├─ fx.rs               Bastidor: puerta/expansor, EQ (biquads), compresor y limitador; `render_master` en `dsp::mixdown_fx`
+│  ├─ fx.rs               Bastidor: puerta/expansor, EQ (biquads), compresor, de-esser y limitador; `render_master` en `dsp::mixdown_fx`
 │  ├─ dsp.rs, synth.rs, wav.rs, audio.rs, caches.rs, meters.rs
 │  └─ modules/             módulos del NÚCLEO, escritos con la misma API que un addon
 │     ├─ transport.rs      core.transport.*
