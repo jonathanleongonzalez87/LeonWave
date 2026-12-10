@@ -282,7 +282,7 @@ impl LayerAudio {
     }
 }
 
-fn layer_from(loaded: &Loaded) -> LayerAudio {
+fn layer_from(loaded: &Loaded, fades: bool) -> LayerAudio {
     let mut l = (*loaded.l).clone();
     let mut r = (*loaded.r).clone();
     trim_silence(&mut l, &mut r, loaded.rate);
@@ -290,7 +290,8 @@ fn layer_from(loaded: &Loaded) -> LayerAudio {
     l.truncate(max);
     r.truncate(max);
     let n = l.len();
-    let (fi, fo) = (((loaded.rate as usize) / 500).min(n / 2), ((loaded.rate as usize) / 50).min(n / 2));
+    // Las capas de un solo disparo llevan fundidos; las de bucle no (el bucle ya cruza el final con el inicio).
+    let (fi, fo) = if fades { (((loaded.rate as usize) / 500).min(n / 2), ((loaded.rate as usize) / 50).min(n / 2)) } else { (0, 0) };
     for i in 0..fi {
         let g = i as f32 / fi as f32;
         l[i] *= g;
@@ -397,8 +398,59 @@ fn rand_u64() -> u64 {
     x
 }
 
+// ---- Hephaestus: motor con RPM ----
+
+pub const ENG_NAMES: [&str; 4] = ["INTAKE", "EXHAUST", "TURBO", "SUB"];
+pub const ENG_ROLES: [&str; 4] = ["Admisión", "Escape", "Turbina", "Sub"];
+pub const IDLE_RPM: f32 = 800.0;
+pub const REDLINE_RPM: f32 = 9500.0;
+/// Cuánto sube el pitch (semitonos) cada canal entre ralentí y línea roja.
+const ENG_RANGE_ST: [f32; 4] = [12.0, 9.0, 19.0, 7.0];
+/// Nivel de cada canal en ralentí (la turbina solo aparece al acelerar).
+const ENG_IDLE_LEVEL: [f32; 4] = [0.55, 0.7, 0.0, 0.8];
+/// Curva de respuesta de las RPM (la misma del diseño: norm^1.35).
+pub const ENG_CURVE: f32 = 1.35;
+/// Nombres de la biblioteca que se prueban para armar el motor la primera vez.
+const ENG_DEFAULTS: [&str; 4] = ["Mechanical Motor", "Big motor", "Motor brake sound", "Sub Down"];
+
+pub fn rpm_norm(rpm: f32) -> f32 {
+    ((rpm - IDLE_RPM) / (REDLINE_RPM - IDLE_RPM)).clamp(0.0, 1.0)
+}
+pub fn eng_pitch_st(ch: usize, rpm: f32) -> f32 {
+    ENG_RANGE_ST[ch.min(3)] * rpm_norm(rpm).powf(ENG_CURVE)
+}
+pub fn eng_level(ch: usize, rpm: f32) -> f32 {
+    let n = rpm_norm(rpm);
+    let k = if ch == 2 { n * n } else { n.sqrt() };
+    ENG_IDLE_LEVEL[ch.min(3)] + (1.0 - ENG_IDLE_LEVEL[ch.min(3)]) * k
+}
+pub fn gear_of(rpm: f32) -> u8 {
+    (rpm_norm(rpm) * 6.0).floor().min(5.0) as u8 + 1
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Engine {
+    pub rpm: f32,
+    /// Encendido: el motor suena (en un solo disparo, suena una vez por encendido).
+    pub on: bool,
+    pub oneshot: bool,
+    /// Barrido automático ralentí ↔ línea roja.
+    pub auto: bool,
+    pub active: usize,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self { rpm: 2450.0, on: false, oneshot: false, auto: false, active: 0 }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    eng: Engine,
+    eng_layers: [Layer; 4],
+    eng_src: [Option<super::voice::VoiceSrc>; 4],
+    eng_defaults_done: bool,
     /// Módulo visible: 0 = Olympus, 1 = Ares.
     module: u8,
     layers: [Layer; 4],
@@ -581,6 +633,27 @@ impl Kratos {
         if arrived {
             g.ares_dirty = true;
         }
+        for i in 0..4 {
+            let got = match &g.eng_layers[i].rx {
+                Some(rx) => match rx.try_recv() {
+                    Ok(r) => Some(Some(r)),
+                    Err(TryRecvError::Disconnected) => Some(None),
+                    Err(TryRecvError::Empty) => None,
+                },
+                None => None,
+            };
+            if let Some(r) = got {
+                g.eng_layers[i].rx = None;
+                match r {
+                    Some(Ok(a)) => {
+                        g.eng_src[i] = Some(super::voice::VoiceSrc { l: Arc::new(a.l.clone()), r: Arc::new(a.r.clone()), rate: a.rate });
+                        g.eng_layers[i].audio = Some(Arc::new(a));
+                    }
+                    Some(Err(e)) => g.eng_layers[i].error = Some(e),
+                    None => {}
+                }
+            }
+        }
         if let Some((id, rx)) = &g.load_rx {
             let id = *id;
             match rx.try_recv() {
@@ -643,7 +716,98 @@ impl Kratos {
         self.lock().module
     }
     pub fn set_module(&self, m: u8) {
-        self.lock().module = m.min(1);
+        self.lock().module = m.min(2);
+        if m == 2 {
+            self.engine_defaults();
+        }
+    }
+
+    // ---- Hephaestus ----
+    pub fn engine(&self) -> Engine {
+        self.lock().eng
+    }
+    pub fn set_engine(&self, f: impl FnOnce(&mut Engine)) {
+        let mut g = self.lock();
+        f(&mut g.eng);
+        g.eng.rpm = g.eng.rpm.clamp(IDLE_RPM, REDLINE_RPM);
+        g.eng.active = g.eng.active.min(3);
+    }
+    pub fn eng_layers(&self) -> Vec<LayerView> {
+        self.lock().eng_layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: 0.0, gain: l.gain, mute: l.mute, solo: false, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), full_secs: 0.0, error: l.error.clone() }).collect()
+    }
+    pub fn set_eng_layer(&self, i: usize, f: impl FnOnce(&mut Layer)) {
+        if i < 4 {
+            let mut g = self.lock();
+            f(&mut g.eng_layers[i]);
+            g.eng_layers[i].gain = g.eng_layers[i].gain.clamp(0.0, 1.0);
+        }
+    }
+    pub fn eng_assets(&self) -> [Option<usize>; 4] {
+        let g = self.lock();
+        std::array::from_fn(|i| g.eng_layers[i].asset)
+    }
+    pub fn assign_eng(&self, i: usize, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        if i >= 4 {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l, false)));
+        });
+        let l = &mut g.eng_layers[i];
+        l.asset = Some(idx);
+        l.name = a.name.clone();
+        l.audio = None;
+        l.error = None;
+        l.rx = Some(rx);
+    }
+    pub fn clear_eng(&self, i: usize) {
+        if i < 4 {
+            let mut g = self.lock();
+            let l = &mut g.eng_layers[i];
+            l.asset = None;
+            l.name.clear();
+            l.audio = None;
+            l.rx = None;
+            l.error = None;
+        }
+    }
+    /// La primera vez que se abre el módulo arma el motor con sonidos de la biblioteca (si están).
+    fn engine_defaults(&self) {
+        let picks: Vec<Option<usize>> = {
+            let mut g = self.lock();
+            if g.eng_defaults_done || g.assets.is_empty() {
+                return;
+            }
+            g.eng_defaults_done = true;
+            ENG_DEFAULTS.iter().map(|n| g.assets.iter().position(|a| a.name.eq_ignore_ascii_case(n))).collect()
+        };
+        for (i, p) in picks.into_iter().enumerate() {
+            if let Some(idx) = p {
+                self.assign_eng(i, idx);
+            }
+        }
+    }
+    /// Parámetros para el motor de audio: (encendido, pitch por canal, nivel por canal, bucle).
+    pub fn engine_audio(&self) -> (bool, [f32; 4], [f32; 4], bool) {
+        let g = self.lock();
+        let rpm = g.eng.rpm;
+        let pitch = std::array::from_fn(|i| eng_pitch_st(i, rpm));
+        let level = std::array::from_fn(|i| if g.eng_layers[i].mute || g.eng_layers[i].audio.is_none() { 0.0 } else { g.eng_layers[i].gain * eng_level(i, rpm) });
+        (g.eng.on, pitch, level, !g.eng.oneshot)
+    }
+    pub fn take_eng_src(&self, i: usize) -> Option<super::voice::VoiceSrc> {
+        self.lock().eng_src.get_mut(i).and_then(|s| s.take())
+    }
+    /// Barrido automático: sube y baja entre ralentí y línea roja (`t` en segundos).
+    pub fn engine_tick(&self, t: f64) {
+        let mut g = self.lock();
+        if g.eng.auto {
+            let k = 0.5 - 0.5 * (t * 0.9).cos();
+            g.eng.rpm = IDLE_RPM + (REDLINE_RPM - IDLE_RPM) * k as f32;
+        }
     }
     pub fn layer_active(&self) -> usize {
         self.lock().layer_active
@@ -680,7 +844,7 @@ impl Kratos {
         }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l)));
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l, true)));
         });
         let l = &mut g.layers[i];
         l.asset = Some(idx);

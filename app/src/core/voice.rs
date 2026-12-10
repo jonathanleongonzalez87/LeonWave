@@ -40,6 +40,7 @@ pub struct Voice {
     pos: f64,
     env: f32,
     was_gate: bool,
+    pitch_s: f32,
     done: bool,
     lp_n: [f32; 2],
     lp_a: [f32; 2],
@@ -83,8 +84,11 @@ impl Voice {
             // Cada pulsación empieza la muestra desde el principio.
             self.pos = 0.0;
             self.done = false;
+            self.pitch_s = p.pitch_st;
         }
         self.was_gate = p.gate;
+        // El pitch viaja suavizado (30 ms): un motor que acelera no hace escalones.
+        self.pitch_s += (p.pitch_st - self.pitch_s) * (1.0 - (-1.0 / (0.03 * rate)).exp());
         let target = if p.gate && !self.done { p.level.clamp(0.0, 1.0) } else { 0.0 };
         // Ataque de 8 ms, cambios de nivel de 25 ms (sin chasquidos) y liberación de 120 ms.
         let tc = if target > self.env { 0.008 } else if p.gate { 0.025 } else { 0.12 };
@@ -111,7 +115,7 @@ impl Voice {
             l = l * (1.0 - t) + l2 * t;
             r = r * (1.0 - t) + r2 * t;
         }
-        let ratio = 2f64.powf(p.pitch_st.clamp(-24.0, 24.0) as f64 / 12.0) * src.rate as f64 / out_rate.max(1) as f64;
+        let ratio = 2f64.powf(self.pitch_s.clamp(-24.0, 24.0) as f64 / 12.0) * src.rate as f64 / out_rate.max(1) as f64;
         self.pos += ratio;
         if self.pos >= lenf {
             if p.looping {

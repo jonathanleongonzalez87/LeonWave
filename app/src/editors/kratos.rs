@@ -40,7 +40,7 @@ impl Editor for KratosEditor {
         p.text(pos2(head.min.x + 84.0, head.center().y + 1.0), Align2::LEFT_CENTER, "SUITE v1.0 · diseño sonoro", FontId::proportional(10.0), MUTED);
         let mut x = head.max.x - 12.0;
         let module = kr.module();
-        for (name, idx) in [("HEPHAESTUS", None), ("PROTEUS", None), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
+        for (name, idx) in [("HEPHAESTUS", Some(2u8)), ("PROTEUS", None), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
             let on = idx == Some(module);
             let g = p.layout_no_wrap(name.to_string(), FontId::proportional(10.5), if on { FIRE } else { MUTED });
             x -= g.size().x;
@@ -69,7 +69,7 @@ impl Editor for KratosEditor {
         let (total, scanning, root, cats, cur_cat, mut query, err) = kr.view(|v| (v.assets().len(), v.scanning(), v.root().map(|r| r.to_string_lossy().to_string()), v.categories(), v.category().map(|s| s.to_string()), v.query().to_string(), v.error().map(|s| s.to_string())));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(side.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-side"));
         sui.set_clip_rect(side);
-        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
+        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else if module == 2 { "HEPHAESTUS ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
         sui.add_space(4.0);
         let r = sui.add(egui::TextEdit::singleline(&mut query).hint_text("Buscar…").desired_width(side.width() - 20.0));
         if r.changed() {
@@ -124,8 +124,8 @@ impl Editor for KratosEditor {
 
         let filtered = kr.view(|v| v.filtered());
         let sel = kr.view(|v| v.selected());
-        let layer_assets = kr.layer_assets();
-        let active_layer = kr.layer_active();
+        let layer_assets = if module == 2 { kr.eng_assets() } else { kr.layer_assets() };
+        let active_layer = if module == 2 { kr.engine().active } else { kr.layer_active() };
         let mut lui = ui.new_child(UiBuilder::new().max_rect(list.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-list"));
         lui.set_clip_rect(list);
         if scanning {
@@ -143,7 +143,7 @@ impl Editor for KratosEditor {
                 let idx = filtered[k];
                 let Some(a) = kr.view(|v| v.assets().get(idx).cloned()) else { continue };
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 2.0), Sense::click());
-                let on = if module == 1 { layer_assets[active_layer] == Some(idx) } else { sel == Some(idx) };
+                let on = if module >= 1 { layer_assets[active_layer] == Some(idx) } else { sel == Some(idx) };
                 if on {
                     ui.painter().rect_filled(rect, CornerRadius::same(4), theme::orange_a(0.16));
                 } else if resp.hovered() {
@@ -156,7 +156,9 @@ impl Editor for KratosEditor {
                 let (rate_txt, col) = (format!("{:.1} kHz", a.rate as f32 / 1000.0), if a.low_quality() { theme::AMBER } else { MUTED });
                 pt.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, rate_txt, FontId::proportional(10.5), col);
                 if resp.clicked() {
-                    if module == 1 {
+                    if module == 2 {
+                        kr.assign_eng(active_layer, idx);
+                    } else if module == 1 {
                         kr.assign_layer(active_layer, idx);
                     } else {
                         cx.invoke("core.kratos.select", json!({"index": idx}));
@@ -168,6 +170,10 @@ impl Editor for KratosEditor {
             }
         });
 
+        if module == 2 {
+            hephaestus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
+            return;
+        }
         if module == 1 {
             ares_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
             return;
@@ -549,5 +555,202 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
         if resp.clicked() {
             cx.invoke("core.kratos.add_arsenal", json!({}));
         }
+    }
+}
+
+fn arc_points(c: egui::Pos2, r: f32, a0: f32, a1: f32) -> Vec<egui::Pos2> {
+    let n = (((a1 - a0).abs() / 0.06) as usize).max(2);
+    (0..=n).map(|i| {
+        let a = a0 + (a1 - a0) * i as f32 / n as f32;
+        c + vec2(a.cos(), a.sin()) * r
+    }).collect()
+}
+
+/// Hephaestus: acelerador con RPM, curva de respuesta y cuatro canales de motor con muestras reales.
+fn hephaestus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kratos, area: Rect) {
+    use crate::core::kratos::{eng_pitch_st, gear_of, rpm_norm, ENG_CURVE, ENG_NAMES, IDLE_RPM, REDLINE_RPM};
+    let p = ui.painter_at(area);
+    let mono = FontId::monospace(9.5);
+    let eng = kr.engine();
+    let chs = kr.eng_layers();
+    let ink = Color32::from_rgb(0x0A, 0x0A, 0x0B);
+    // Fila superior: modos y nombre del motor.
+    let mut x = area.min.x;
+    for (label, one) in [("LOOP", false), ("ONE SHOT", true)] {
+        let g = p.layout_no_wrap(label.to_string(), FontId::proportional(11.0), if eng.oneshot == one { ink } else { TEXT });
+        let r = Rect::from_min_size(pos2(x, area.min.y), vec2(g.size().x + 20.0, 22.0));
+        let resp = ui.interact(r, ui.id().with(("eng-mode", one)), Sense::click());
+        p.rect_filled(r, CornerRadius::same(5), if eng.oneshot == one { FIRE } else { Color32::from_rgb(0x0A, 0x0A, 0x0B) });
+        if eng.oneshot != one {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        }
+        p.galley(pos2(r.min.x + 10.0, r.center().y - g.size().y / 2.0), g, TEXT);
+        if resp.on_hover_text(if one { "Cada encendido suena la muestra una vez" } else { "La muestra se repite mientras el motor está encendido" }).clicked() {
+            kr.set_engine(|e| e.oneshot = one);
+        }
+        x = r.max.x + 6.0;
+    }
+    p.text(pos2(area.max.x, area.min.y + 11.0), Align2::RIGHT_CENTER, "HEPHAESTUS FORGE: MOTOR + TURBINA", mono.clone(), MUTED);
+
+    let top = area.min.y + 30.0;
+    let lw = (area.width() * 0.37).clamp(170.0, 240.0);
+    let left = Rect::from_min_max(pos2(area.min.x, top), pos2(area.min.x + lw, area.max.y));
+    let right = Rect::from_min_max(pos2(left.max.x + 12.0, top), area.max);
+
+    // ---- Izquierda: acelerador y tacómetro ----
+    p.text(pos2(left.min.x, left.min.y + 5.0), Align2::LEFT_CENTER, "THROTTLE & RPM", FontId::proportional(10.5), Color32::WHITE);
+    p.text(pos2(left.max.x, left.min.y + 5.0), Align2::RIGHT_CENTER, format!("{:.0} RPM", eng.rpm), FontId::monospace(10.5), FIRE);
+    let dial_d = (left.height() - 84.0).clamp(80.0, 150.0).min(left.width());
+    let c = pos2(left.center().x, left.min.y + 16.0 + dial_d / 2.0);
+    let rad = dial_d / 2.0;
+    p.circle_filled(c, rad, Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.circle_stroke(c, rad, Stroke::new(3.0, theme::CARBON));
+    let (a0, a1) = (135f32.to_radians(), 405f32.to_radians());
+    p.add(egui::Shape::line(arc_points(c, rad - 7.0, a0, a1), Stroke::new(3.0, LINE)));
+    let n = rpm_norm(eng.rpm);
+    p.add(egui::Shape::line(arc_points(c, rad - 7.0, a0, a0 + (a1 - a0) * n.max(0.005)), Stroke::new(3.0, FIRE)));
+    for k in 0..=9 {
+        let a = a0 + (a1 - a0) * k as f32 / 9.0;
+        let d = vec2(a.cos(), a.sin());
+        p.line_segment([c + d * (rad - 13.0), c + d * (rad - 10.0)], Stroke::new(1.0, if k >= 8 { theme::RED } else { MUTED }));
+    }
+    let an = a0 + (a1 - a0) * n;
+    let dn = vec2(an.cos(), an.sin());
+    p.line_segment([c + dn * (rad * 0.28), c + dn * (rad - 16.0)], Stroke::new(2.0, Color32::WHITE));
+    p.circle_filled(c, 3.5, FIRE);
+    p.text(c + vec2(0.0, rad * 0.30), Align2::CENTER_CENTER, "ENGINE SPEED", FontId::monospace(7.5), MUTED);
+    p.text(c + vec2(0.0, rad * 0.56), Align2::CENTER_CENTER, format!("{:.0}", eng.rpm), FontId::monospace(16.0), Color32::WHITE);
+    p.text(c + vec2(0.0, rad * 0.82), Align2::CENTER_CENTER, format!("GEAR {}", gear_of(eng.rpm)), FontId::monospace(9.0), FIRE);
+    // Deslizador de RPM.
+    let sy = c.y + rad + 14.0;
+    let sl = Rect::from_min_size(pos2(left.min.x + 4.0, sy), vec2(left.width() - 8.0, 14.0));
+    let sresp = ui.interact(sl, ui.id().with("eng-rpm"), Sense::click_and_drag());
+    if sresp.dragged() || sresp.clicked() {
+        if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+            let t = ((pp.x - sl.min.x) / sl.width()).clamp(0.0, 1.0);
+            kr.set_engine(|e| {
+                e.rpm = IDLE_RPM + t * (REDLINE_RPM - IDLE_RPM);
+                e.auto = false;
+            });
+        }
+    }
+    let cy = sl.center().y;
+    p.line_segment([pos2(sl.min.x, cy), pos2(sl.max.x, cy)], Stroke::new(3.0, LINE));
+    p.line_segment([pos2(sl.min.x, cy), pos2(sl.min.x + n * sl.width(), cy)], Stroke::new(3.0, FIRE));
+    p.circle_filled(pos2(sl.min.x + n * sl.width(), cy), 5.5, Color32::WHITE);
+    p.text(pos2(sl.min.x, sl.max.y + 6.0), Align2::LEFT_CENTER, "IDLE (800)", FontId::monospace(8.0), MUTED);
+    p.text(pos2(sl.max.x, sl.max.y + 6.0), Align2::RIGHT_CENTER, "REDLINE (9500)", FontId::monospace(8.0), MUTED);
+    // Botones: encendido, barrido automático y captura.
+    let by = sl.max.y + 18.0;
+    let ready = chs.iter().any(|c| c.secs > 0.0);
+    let bw = (left.width() - 12.0) / 3.0;
+    let capturing = kr.capturing();
+    for (k, (label, on, tip)) in [(if eng.on { "■ APAGAR" } else { "▶ ENCENDER" }, eng.on, "Enciende el motor con las muestras de los canales"), ("REV", eng.auto, "Barrido automático entre ralentí y línea roja"), (if capturing { "■ FIN" } else { "● CAPTURAR" }, capturing, "Graba lo que suena para añadirlo a la sesión")].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(left.min.x + k as f32 * (bw + 6.0), by), vec2(bw, 22.0));
+        let resp = ui.interact(r, ui.id().with(("eng-btn", k)), Sense::click());
+        let primary = k == 0;
+        p.rect_filled(r, CornerRadius::same(5), if primary && ready { if resp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE } } else if on { theme::orange_a(0.25) } else { Color32::from_rgb(0x0A, 0x0A, 0x0B) });
+        if !primary || !ready {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, if on { FIRE } else if resp.hovered() { TEXT } else { LINE }), egui::StrokeKind::Inside);
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(10.0), if primary && ready { ink } else if on { FIRE } else { TEXT });
+        if resp.on_hover_text(tip).clicked() {
+            match k {
+                0 => kr.set_engine(|e| e.on = !e.on),
+                1 => kr.set_engine(|e| e.auto = !e.auto),
+                _ => kr.request_capture(!capturing),
+            }
+        }
+    }
+    if let Some(secs) = kr.captured_secs() {
+        if !capturing {
+            let r = Rect::from_min_size(pos2(left.min.x, by + 26.0), vec2(left.width(), 18.0));
+            let resp = ui.interact(r, ui.id().with("eng-addcap"), Sense::click());
+            p.text(r.right_center(), Align2::RIGHT_CENTER, format!("+ Añadir captura ({secs:.1} s) a la sesión"), FontId::proportional(10.5), if resp.hovered() { Color32::WHITE } else { FIRE });
+            if resp.clicked() {
+                cx.invoke("core.kratos.add_capture", json!({}));
+            }
+        }
+    }
+
+    // ---- Derecha: curva de respuesta y canales ----
+    p.text(pos2(right.min.x, right.min.y + 5.0), Align2::LEFT_CENTER, "RPM PITCH & EXHAUST MAPPING CURVE", FontId::proportional(10.5), Color32::WHITE);
+    p.text(pos2(right.max.x, right.min.y + 5.0), Align2::RIGHT_CENTER, "CH 1 — CH 4", mono.clone(), FIRE);
+    let gh = (right.height() - 130.0).clamp(50.0, 110.0);
+    let g = Rect::from_min_size(pos2(right.min.x, right.min.y + 16.0), vec2(right.width(), gh));
+    p.rect_filled(g, CornerRadius::same(8), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.rect_stroke(g, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let gp = p.with_clip_rect(g);
+    let mut gx = g.min.x + 24.0;
+    while gx < g.max.x {
+        gp.line_segment([pos2(gx, g.min.y), pos2(gx, g.max.y)], Stroke::new(1.0, Color32::from_white_alpha(10)));
+        gx += 24.0;
+    }
+    let mut gy = g.min.y + 24.0;
+    while gy < g.max.y {
+        gp.line_segment([pos2(g.min.x, gy), pos2(g.max.x, gy)], Stroke::new(1.0, Color32::from_white_alpha(10)));
+        gy += 24.0;
+    }
+    let (pad_x, pad_y) = (10.0, 10.0);
+    let max_st = 19.0f32;
+    let to = |nr: f32, st: f32| pos2(g.min.x + pad_x + nr * (g.width() - 2.0 * pad_x), g.max.y - pad_y - st / max_st * (g.height() - 2.0 * pad_y));
+    for ch in 0..4 {
+        let pts: Vec<egui::Pos2> = (0..=40).map(|k| {
+            let nr = k as f32 / 40.0;
+            to(nr, eng_pitch_st(ch, IDLE_RPM + nr * (REDLINE_RPM - IDLE_RPM)))
+        }).collect();
+        let act = ch == eng.active;
+        gp.add(egui::Shape::line(pts, Stroke::new(if act { 2.5 } else { 1.0 }, if act { FIRE } else { theme::with_a(TEXT, 0.28) })));
+    }
+    let dot = to(n, eng_pitch_st(eng.active, eng.rpm));
+    gp.line_segment([pos2(dot.x, g.min.y), pos2(dot.x, g.max.y)], Stroke::new(1.0, theme::orange_a(0.25)));
+    gp.circle_filled(dot, 5.5, FIRE);
+    gp.circle_stroke(dot, 5.5, Stroke::new(2.0, Color32::WHITE));
+    gp.text(pos2(g.max.x - 6.0, g.min.y + 8.0), Align2::RIGHT_CENTER, format!("{} · +{:.1} st · curva ^{ENG_CURVE}", ENG_NAMES[eng.active], eng_pitch_st(eng.active, eng.rpm)), FontId::monospace(8.5), MUTED);
+
+    // Cuatro canales (2 × 2).
+    let cy0 = g.max.y + 8.0;
+    let cw = (right.width() - 6.0) / 2.0;
+    let chh = ((right.max.y - cy0 - 6.0) / 2.0).clamp(40.0, 52.0);
+    for i in 0..4 {
+        let r = Rect::from_min_size(pos2(right.min.x + (i % 2) as f32 * (cw + 6.0), cy0 + (i / 2) as f32 * (chh + 6.0)), vec2(cw, chh));
+        let act = eng.active == i;
+        let cv = &chs[i];
+        p.rect_filled(r, CornerRadius::same(7), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+        p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if act { theme::orange_a(0.65) } else { LINE }), egui::StrokeKind::Inside);
+        if ui.interact(r, ui.id().with(("eng-ch", i)), Sense::click()).on_hover_text("Elige el canal y luego un sonido de la lista").clicked() {
+            kr.set_engine(|e| e.active = i);
+        }
+        p.text(pos2(r.min.x + 8.0, r.min.y + 11.0), Align2::LEFT_CENTER, format!("CH {} // {}", i + 1, ENG_NAMES[i]), FontId::monospace(9.0), if cv.mute { MUTED } else { Color32::WHITE });
+        let dotc = pos2(r.max.x - 10.0, r.min.y + 11.0);
+        let dresp = ui.interact(Rect::from_center_size(dotc, vec2(14.0, 14.0)), ui.id().with(("eng-by", i)), Sense::click());
+        p.circle_filled(dotc, 4.0, if cv.mute { MUTED } else { FIRE });
+        if dresp.on_hover_text("Activar / puentear el canal").clicked() {
+            kr.set_eng_layer(i, |l| l.mute = !l.mute);
+        }
+        if !cv.name.is_empty() || cv.loading {
+            let xc = pos2(r.max.x - 26.0, r.min.y + 11.0);
+            let xr = ui.interact(Rect::from_center_size(xc, vec2(14.0, 14.0)), ui.id().with(("eng-x", i)), Sense::click());
+            let col = if xr.hovered() { theme::RED } else { MUTED };
+            p.line_segment([xc + vec2(-3.0, -3.0), xc + vec2(3.0, 3.0)], Stroke::new(1.5, col));
+            p.line_segment([xc + vec2(-3.0, 3.0), xc + vec2(3.0, -3.0)], Stroke::new(1.5, col));
+            if xr.on_hover_text("Quitar el sonido del canal").clicked() {
+                kr.clear_eng(i);
+            }
+        }
+        let nm = if let Some(e) = &cv.error { e.clone() } else if cv.loading { "cargando…".into() } else if cv.name.is_empty() { "— sin sonido —".into() } else { cv.name.clone() };
+        p.with_clip_rect(r.shrink2(vec2(4.0, 0.0))).text(pos2(r.min.x + 8.0, r.min.y + 25.0), Align2::LEFT_CENTER, nm, FontId::proportional(10.0), if cv.error.is_some() { theme::RED } else { MUTED });
+        // Nivel del canal.
+        let gs = Rect::from_min_size(pos2(r.min.x + 8.0, r.max.y - 11.0), vec2(r.width() - 16.0, 8.0));
+        let gresp = ui.interact(gs.expand2(vec2(0.0, 3.0)), ui.id().with(("eng-g", i)), Sense::click_and_drag());
+        if gresp.dragged() || gresp.clicked() {
+            if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+                let v = ((pp.x - gs.min.x) / gs.width()).clamp(0.0, 1.0);
+                kr.set_eng_layer(i, |l| l.gain = v);
+            }
+        }
+        p.rect_filled(Rect::from_center_size(gs.center(), vec2(gs.width(), 3.0)), CornerRadius::same(2), LINE);
+        p.rect_filled(Rect::from_min_size(pos2(gs.min.x, gs.center().y - 1.5), vec2(cv.gain * gs.width(), 3.0)), CornerRadius::same(2), FIRE);
+        p.circle_filled(pos2(gs.min.x + cv.gain * gs.width(), gs.center().y), 4.0, Color32::WHITE);
     }
 }

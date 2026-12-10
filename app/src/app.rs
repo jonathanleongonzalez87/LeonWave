@@ -752,6 +752,18 @@ impl LeonWaveApp {
             let len = l.len() as f64 / sr as f64;
             self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
         }
+        // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
+        self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
+        for i in 0..4 {
+            if let Some(src) = self.ctx.kratos.take_eng_src(i) {
+                self.audio.engine_source(i, src);
+            }
+        }
+        let (eg, ep, el, elp) = self.ctx.kratos.engine_audio();
+        self.audio.engine_params(eg, ep, el, elp);
+        if eg || self.ctx.kratos.engine().auto {
+            ctx.request_repaint();
+        }
         // Ares: cabezal, bucle en vivo y cambios de capas sin cortar la reproducción.
         if self.ctx.kratos.ares_playing().is_some() {
             if !self.audio.is_playing() {
