@@ -3124,3 +3124,94 @@ mod odeon_views {
         assert!(call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [1.0]})).is_err());
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Mezcla en segundo plano: ventana del cabezal y mezcla completa
+// ---------------------------------------------------------------------------
+
+mod mezcla_ventana {
+    use super::*;
+    use crate::core::mix_worker::{window, MixJob, MixResult, MixWorker, AHEAD};
+    use crate::core::samples::Samples;
+
+    fn con_fuentes() -> Project {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        for k in 0..2 {
+            let tid = p.tracks[k].id;
+            call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": tid})).unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn la_ventana_desde_cero_es_la_mezcla_completa() {
+        let p = con_fuentes();
+        let (l, r, _) = dsp::mixdown_fx(&p);
+        let (wl, wr, _) = dsp::mixdown_window(&p, 0.0, f64::INFINITY);
+        assert_eq!((l.len(), r.len()), (wl.len(), wr.len()));
+        assert!(l == wl && r == wr, "idéntica muestra a muestra");
+        let (sl, _, _) = dsp::mixdown_window(&p, 10.0, 1.0);
+        assert_eq!(sl.len(), 48_000);
+    }
+
+    #[test]
+    fn el_empalme_suena_como_la_mezcla_completa() {
+        let (reg, _h, _l) = setup();
+        let mut p = con_fuentes();
+        let mut c = AppContext::default();
+        let (bl, br, _) = dsp::mixdown_fx(&p);
+        // Se mueve una fuente: la ventana empalmada debe coincidir con la mezcla completa nueva.
+        let tid = p.tracks[0].id;
+        call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [-2.0, 1.0, 2.0]})).unwrap();
+        let (fl, _, _) = dsp::mixdown_fx(&p);
+        let ph = 8.0;
+        let job = MixJob { seq: 1, project: p.clone(), playhead: ph, base: Some((Samples::from_vec(bl.clone()), Samples::from_vec(br))) };
+        let (wl, _) = window(&job).expect("hay base del mismo largo");
+        let sr = 48_000.0;
+        let (a, b) = ((ph * sr) as usize, ((ph + AHEAD - 0.05) * sr) as usize);
+        let peak = fl[a..b].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let err = (a..b).map(|i| (wl[i] - fl[i]).abs()).fold(0.0f32, f32::max);
+        let moved = (a..b).map(|i| (bl[i] - fl[i]).abs()).fold(0.0f32, f32::max);
+        assert!(moved > peak * 0.05, "el cambio se oye ({moved} vs pico {peak})");
+        assert!(err < peak * 0.001, "ventana vs completa: {err} (pico {peak}) — debe ser < −60 dB");
+        // Fuera de la ventana queda la mezcla anterior.
+        assert_eq!(wl[a - 10], bl[a - 10]);
+        assert_eq!(wl[b + sr as usize], bl[b + sr as usize]);
+    }
+
+    #[test]
+    fn el_hilo_responde_rapido_y_el_ultimo_pedido_gana() {
+        let p = con_fuentes();
+        let (bl, br, _) = dsp::mixdown_fx(&p);
+        let base = Some((Samples::from_vec(bl), Samples::from_vec(br)));
+        // Medida directa de la ventana (lo que tarda en oírse un cambio).
+        let job = MixJob { seq: 1, project: p.clone(), playhead: 12.0, base: base.clone() };
+        let t = std::time::Instant::now();
+        window(&job).unwrap();
+        let wt = t.elapsed();
+        let t = std::time::Instant::now();
+        dsp::mixdown_fx(&p);
+        let ft = t.elapsed();
+        eprintln!("ventana {wt:?} · completa {ft:?}");
+        assert!(wt * 3 < ft, "la ventana ({wt:?}) debe ser mucho más rápida que la completa ({ft:?})");
+        // Muchos pedidos seguidos: llega la completa del último.
+        let w = MixWorker::spawn();
+        for seq in 1..=20 {
+            w.request(MixJob { seq, project: p.clone(), playhead: 12.0, base: base.clone() });
+        }
+        let t = std::time::Instant::now();
+        let mut full = None;
+        while full.is_none() && t.elapsed().as_secs() < 30 {
+            for r in w.poll() {
+                if let MixResult::Full { seq, .. } = r {
+                    full = Some(seq);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(full, Some(20));
+    }
+}

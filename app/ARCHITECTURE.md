@@ -27,6 +27,7 @@ src/
 │  ├─ events.rs            Event + EventLog (consola)
 │  ├─ catalog.rs          Catálogo único de efectos (pila) y procesos (Edición de Onda) por categorías; arma «Agregar Efecto» y el menú Efectos
 │  ├─ fx.rs               Bastidor como pila (catálogo «Agregar Efecto»): puerta/expansor, EQ (biquads), compresor, de-esser y limitador; `process_one` para «Aplicar»; cadenas de master, pista y clip (`FxTarget`, `process_chain_of`) en `dsp::mixdown_fx`
+│  ├─ mix_worker.rs       Mezcla de Multipista en segundo plano: ventana del cabezal primero, luego la completa (Issue #129)
 │  ├─ spatial/            Motor de Odeón, la escena acústica (Issue #125): modelo (mod.rs), entornos (env.rs), DSP y FDN (dsp.rs),
 │  │                      motor que llama `dsp::mixdown_fx` (render.rs), sesión versionada (persist.rs)
 │  ├─ dsp.rs, synth.rs, wav.rs, audio.rs, caches.rs, meters.rs

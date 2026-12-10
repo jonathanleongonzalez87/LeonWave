@@ -64,9 +64,10 @@ fn params_at(scene: &Scene, src: &Source, t: &Track, time: f64, sr: f64) -> Para
     }
 }
 
-/// Procesa una fuente: suma su sonido directo a `out` y su envío a `bus`.
+/// Procesa una fuente: suma su sonido directo a `out` y su envío a `bus`. La muestra 0 de los
+/// buffers es el instante `t0` de la sesión (0 en la mezcla completa; otro en una ventana).
 #[allow(clippy::too_many_arguments)]
-pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &[f32], sr: f64, out_l: &mut [f32], out_r: &mut [f32], bus: &mut SceneBus) {
+pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &[f32], sr: f64, t0: f64, out_l: &mut [f32], out_r: &mut [f32], bus: &mut SceneBus) {
     let n = out_l.len().min(out_r.len());
     let (dry, _) = dry_wet(scene.wet);
     let out_g = db_to_lin(scene.out_gain_db as f64) as f32;
@@ -77,7 +78,7 @@ pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &
     let (mut zl, mut zr) = (0.0f32, 0.0f32);
     // Si nada se mueve, la geometría es constante: se calcula una vez.
     let fixed = !src.automated() && t.vol_env.is_empty();
-    let mut a = params_at(scene, src, t, 0.0, sr);
+    let mut a = params_at(scene, src, t, t0, sr);
     let mut b = a;
     bus.used = true;
     let mut o0 = 0;
@@ -85,8 +86,8 @@ pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &
         let len = BLOCK.min(n - o0);
         if !fixed {
             // El final de un bloque es el principio del siguiente: una geometría por bloque.
-            a = if o0 == 0 { params_at(scene, src, t, 0.0, sr) } else { b };
-            b = params_at(scene, src, t, (o0 + len) as f64 / sr, sr);
+            a = if o0 == 0 { params_at(scene, src, t, t0, sr) } else { b };
+            b = params_at(scene, src, t, t0 + (o0 + len) as f64 / sr, sr);
         }
         for k in 0..len {
             let o = o0 + k;
@@ -121,8 +122,9 @@ pub fn render_source(scene: &Scene, src: &Source, t: &Track, inl: &[f32], inr: &
     }
 }
 
-/// Reverberación de la escena: procesa el bus de envíos una vez y la suma a la mezcla.
-pub fn finish(scene: &Scene, bus: &SceneBus, sr: f64, l: &mut [f32], r: &mut [f32]) {
+/// Reverberación de la escena: procesa el bus de envíos una vez y la suma a la mezcla. `start` es
+/// la muestra de la sesión donde empiezan los buffers (0 en la mezcla completa).
+pub fn finish(scene: &Scene, bus: &SceneBus, sr: f64, start: usize, l: &mut [f32], r: &mut [f32]) {
     if !bus.used {
         return;
     }
@@ -132,5 +134,6 @@ pub fn finish(scene: &Scene, bus: &SceneBus, sr: f64, l: &mut [f32], r: &mut [f3
         return;
     }
     let mut fdn = Fdn::new(&scene.env, sr as f32);
+    fdn.seek(start);
     fdn.process_add(&bus.l, &bus.r, l, r, level);
 }

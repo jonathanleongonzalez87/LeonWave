@@ -162,6 +162,16 @@ impl Fdn {
         }
     }
 
+    /// La muestra 0 que se va a procesar es la muestra `start` de la sesión (múltiplo de
+    /// `MOD_BLOCK`): la modulación queda en la misma fase que en la mezcla completa, así una
+    /// ventana de la mezcla suena como ese tramo de la completa.
+    pub fn seek(&mut self, start: usize) {
+        let blocks = (start / MOD_BLOCK) as f64;
+        for (i, ph) in self.mod_phase.iter_mut().enumerate() {
+            *ph = ((i as f64 + self.mod_rate[i] as f64 * MOD_BLOCK as f64 * blocks) % (2.0 * std::f64::consts::PI)) as f32;
+        }
+    }
+
     /// Procesa la entrada (bus de envíos) y SUMA la cola × `level` a la salida.
     pub fn process_add(&mut self, inl: &[f32], inr: &[f32], outl: &mut [f32], outr: &mut [f32], level: f32) {
         let n = outl.len().min(outr.len());

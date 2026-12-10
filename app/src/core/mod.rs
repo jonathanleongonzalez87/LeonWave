@@ -14,6 +14,7 @@ pub mod fx;
 pub mod history;
 pub mod loudness;
 pub mod meters;
+pub mod mix_worker;
 pub mod modules;
 pub mod project;
 pub mod samples;
