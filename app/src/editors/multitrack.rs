@@ -572,7 +572,9 @@ impl Editor for MultitrackEditor {
             }
             let hresp = ui.interact(hr, ui.id().with(("trk-head", t.id)), Sense::click());
             if hresp.clicked() {
+                // La cabecera selecciona la pista sola: el Bastidor pasa a su cadena (Issue #110).
                 cx.ctx.selected_track = Some(t.id);
+                cx.ctx.selected_clip = None;
             }
             // Círculo de color: clic abre la paleta para elegir otro color de pista.
             let dot = Rect::from_center_size(pos2(hr.min.x + 14.0, hr.min.y + 16.0), vec2(16.0, 16.0));

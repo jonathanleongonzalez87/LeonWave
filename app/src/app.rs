@@ -1789,7 +1789,10 @@ impl LeonWaveApp {
                 ui.set_min_width(240.0);
                 ui.menu_button("Agregar efecto al bastidor", |ui| {
                     if let Some(key) = crate::editors::effects::effect_menu(ui) {
-                        self.requests.push(Request::Invoke(Invocation { op: "core.mt.fx_add".into(), args: json!({"kind": key}), coalesce: None }));
+                        // A la cadena que muestra el Bastidor (clip, pista o master).
+                        let mut args = crate::editors::effects::target_args(self.ctx.fx_target(&self.project));
+                        args["kind"] = json!(key);
+                        self.requests.push(Request::Invoke(Invocation { op: "core.mt.fx_add".into(), args, coalesce: None }));
                     }
                 });
                 ui.separator();

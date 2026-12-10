@@ -7,7 +7,8 @@ use serde_json::json;
 use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
-use crate::core::fx::{self, BandKind, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
+use crate::core::context::FxScope;
+use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -55,6 +56,74 @@ pub fn effect_menu(ui: &mut egui::Ui) -> Option<&'static str> {
     pick
 }
 
+/// Cabecera de Multipista: de quién es la cadena que se ve (Clip · Pista · Master) y, si es de una
+/// pista con el botón FX apagado, el aviso para encenderlo.
+fn chain_header(ui: &mut egui::Ui, cx: &mut EditorCx, tgt: FxTarget) {
+    let p = cx.project;
+    let clip = cx.ctx.selected_clip.filter(|&(t, c)| p.clip(t, c).is_some());
+    let track = clip.map(|(t, _)| t).or(cx.ctx.selected_track).filter(|&t| p.track(t).is_some());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let tabs = [
+            ("Clip", matches!(tgt, FxTarget::Clip(..)), clip.is_some(), FxScope::Auto, "Efectos del clip seleccionado: sobre su audio, antes de su ganancia y fundidos"),
+            ("Pista", matches!(tgt, FxTarget::Track(_)), track.is_some(), FxScope::Track, "Efectos de la pista: antes de su volumen y paneo"),
+            ("Master", tgt == FxTarget::Master, true, FxScope::Master, "Efectos del bus master: antes del fader master"),
+        ];
+        for (label, on, ok, scope, tip) in tabs {
+            let r = ui.add_enabled(ok, egui::SelectableLabel::new(on, RichText::new(label).size(11.0)));
+            let r = if ok { r.on_hover_text(tip) } else { r.on_disabled_hover_text(format!("Selecciona un {} para ver su cadena", label.to_lowercase())) };
+            if r.clicked() {
+                cx.ctx.fx_scope = scope;
+            }
+        }
+    });
+    ui.label(RichText::new(p.chain_label(tgt)).size(11.0).strong().color(theme::CREAM));
+    if let FxTarget::Track(tid) = tgt {
+        if let Some(t) = p.track(tid) {
+            if !t.fx && !t.fx_slots.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Las inserciones de la pista están en bypass (botón FX).").size(10.0).color(theme::ORANGE));
+                    if ui.small_button("Encender FX").clicked() {
+                        cx.invoke("core.mt.set_track", json!({"track": tid, "field": "fx", "value": true}));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Un efecto del bastidor: su lugar en la pila y de quién es la pila (master, pista o clip).
+#[derive(Clone, Copy, Debug, Hash)]
+struct Slot {
+    i: usize,
+    tgt: FxTarget,
+}
+
+impl Slot {
+    /// Argumentos de un operador del bastidor para este efecto: {"slot", "track"?, "clip"?} + `extra`.
+    fn a(&self, extra: serde_json::Value) -> serde_json::Value {
+        let mut v = target_args(self.tgt);
+        v["slot"] = json!(self.i);
+        if let (Some(o), serde_json::Value::Object(e)) = (v.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        v
+    }
+    /// Clave de gesto (deshacer): distinta para cada efecto de cada cadena.
+    fn key(&self) -> String {
+        format!("fx{:?}-{}", self.tgt, self.i)
+    }
+}
+
+/// Argumentos que eligen la cadena en los operadores: {} (master), {"track"} o {"track", "clip"}.
+pub fn target_args(t: FxTarget) -> serde_json::Value {
+    match t {
+        FxTarget::Master => json!({}),
+        FxTarget::Track(tid) => json!({"track": tid}),
+        FxTarget::Clip(tid, cid) => json!({"track": tid, "clip": cid}),
+    }
+}
+
 /// Lugar de inserción (0..=n) para el puntero en `y`: antes de la primera tarjeta cuyo centro queda debajo.
 fn drop_slot(rects: &[egui::Rect], y: f32) -> usize {
     rects.iter().take_while(|r| r.center().y < y).count()
@@ -84,6 +153,15 @@ impl Editor for EffectsEditor {
     fn ui(&self, ui: &mut egui::Ui, cx: &mut EditorCx) {
         let project = cx.project;
         let destructive = cx.ctx.mode == EditMode::Destructive;
+        // Al cambiar la selección, el Bastidor vuelve a seguirla (clip → pista → master).
+        let sel = (cx.ctx.selected_track, cx.ctx.selected_clip);
+        if sel != cx.ctx.fx_scope_sel {
+            cx.ctx.fx_scope_sel = sel;
+            cx.ctx.fx_scope = FxScope::Auto;
+        }
+        let tgt = cx.ctx.fx_target(project);
+        let no_slots = Vec::new();
+        let slots = project.chain(tgt).unwrap_or(&no_slots);
         egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("BASTIDOR DE EFECTOS").size(11.0).strong().color(theme::CREAM));
@@ -95,6 +173,9 @@ impl Editor for EffectsEditor {
                     }
                 });
             });
+            if !destructive {
+                chain_header(ui, cx, tgt);
+            }
         });
         egui::ScrollArea::vertical().id_salt(("fx-scroll", cx.area_id)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
@@ -102,24 +183,27 @@ impl Editor for EffectsEditor {
                 // Pila de efectos (como los modificadores de Blender): «Agregar Efecto» y una tarjeta por efecto.
                 ui.menu_button(RichText::new("+  Agregar Efecto").size(11.5).strong().color(theme::CREAM), |ui| {
                     if let Some(key) = effect_menu(ui) {
-                        cx.invoke("core.mt.fx_add", json!({"kind": key}));
+                        let mut a = target_args(tgt);
+                        a["kind"] = json!(key);
+                        cx.invoke("core.mt.fx_add", a);
                     }
                 })
                 .response
                 .on_hover_text("Agrega un efecto al final de la pila; se procesan de arriba hacia abajo");
-                if project.fx_slots.is_empty() {
+                if slots.is_empty() {
                     ui.label(RichText::new("El bastidor está vacío. Agrega un efecto: se procesan en orden, de arriba hacia abajo.").size(10.0).color(theme::GRAY300));
                 }
-                let n = project.fx_slots.len();
+                let n = slots.len();
                 // Arrastrar y soltar: clic sostenido sobre el nombre de una tarjeta y moverla.
                 let mut rects = Vec::with_capacity(n);
                 let (mut dragging, mut dropped) = (None, None);
-                for (i, s) in project.fx_slots.iter().enumerate() {
+                for (i, s) in slots.iter().enumerate() {
+                    let sl = Slot { i, tgt };
                     let (_, rect) = card_rect(ui, |ui| {
                         ui.horizontal(|ui| {
                             let mut on = s.enabled;
                             if ui.checkbox(&mut on, "").on_hover_text("Activar o poner en bypass (preescucha)").changed() {
-                                cx.invoke("core.mt.fx_toggle", json!({"slot": i}));
+                                cx.invoke("core.mt.fx_toggle", sl.a(json!({})));
                             }
                             let head = ui
                                 .vertical(|ui| {
@@ -128,7 +212,7 @@ impl Editor for EffectsEditor {
                                     ui.add(egui::Label::new(RichText::new(s.detail()).size(10.0).color(theme::GRAY300)).selectable(false));
                                 })
                                 .response;
-                            let grip = ui.interact(head.rect, egui::Id::new(("fx-drag", cx.area_id, i)), egui::Sense::drag());
+                            let grip = ui.interact(head.rect, egui::Id::new(("fx-drag", cx.area_id, tgt, i)), egui::Sense::drag());
                             if grip.dragged() {
                                 dragging = Some(i);
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -141,7 +225,7 @@ impl Editor for EffectsEditor {
                             grip.on_hover_text("Arrastra para cambiar el orden de la pila");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                                 if theme::icon_button(ui, theme::Icon::Close, "Quitar del bastidor", false, theme::GRAY300).clicked() {
-                                    cx.invoke("core.mt.fx_remove", json!({"slot": i}));
+                                    cx.invoke("core.mt.fx_remove", sl.a(json!({})));
                                 }
                                 ui.menu_button(RichText::new("···").strong().color(theme::GRAY300), |ui| {
                                     ui.set_min_width(170.0);
@@ -152,29 +236,29 @@ impl Editor for EffectsEditor {
                                         apply.on_disabled_hover_text("Solo en Edición de Onda: escribe en el archivo")
                                     };
                                     if apply.clicked() {
-                                        cx.invoke("core.wave.fx_apply", json!({"slot": i}));
+                                        cx.invoke("core.wave.fx_apply", sl.a(json!({})));
                                         ui.close_menu();
                                     }
                                     ui.separator();
                                     if ui.button("Duplicar").clicked() {
-                                        cx.invoke("core.mt.fx_duplicate", json!({"slot": i}));
+                                        cx.invoke("core.mt.fx_duplicate", sl.a(json!({})));
                                         ui.close_menu();
                                     }
                                     if ui.add_enabled(i > 0, egui::Button::new("Subir")).clicked() {
-                                        cx.invoke("core.mt.fx_move", json!({"slot": i, "delta": -1}));
+                                        cx.invoke("core.mt.fx_move", sl.a(json!({"delta": -1})));
                                         ui.close_menu();
                                     }
                                     if ui.add_enabled(i + 1 < n, egui::Button::new("Bajar")).clicked() {
-                                        cx.invoke("core.mt.fx_move", json!({"slot": i, "delta": 1}));
+                                        cx.invoke("core.mt.fx_move", sl.a(json!({"delta": 1})));
                                         ui.close_menu();
                                     }
                                     if ui.button("Restablecer valores").clicked() {
-                                        cx.invoke("core.mt.fx_reset", json!({"slot": i}));
+                                        cx.invoke("core.mt.fx_reset", sl.a(json!({})));
                                         ui.close_menu();
                                     }
                                     ui.separator();
                                     if ui.button("Quitar").clicked() {
-                                        cx.invoke("core.mt.fx_remove", json!({"slot": i}));
+                                        cx.invoke("core.mt.fx_remove", sl.a(json!({})));
                                         ui.close_menu();
                                     }
                                 });
@@ -182,19 +266,19 @@ impl Editor for EffectsEditor {
                         });
                         // Menos sangría: el bastidor suele ser una columna angosta.
                         ui.spacing_mut().indent = 6.0;
-                        egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, i, s.name.as_str())).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
-                                FxParams::Eq(eq) => eq_ui(ui, cx, i, eq, s.enabled),
-                                FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
-                                FxParams::Limiter(lp) => limiter_ui(ui, cx, i, lp, s.enabled),
-                                FxParams::Gate(g) => gate_ui(ui, cx, i, g, s.enabled),
-                                FxParams::Deesser(d) => deesser_ui(ui, cx, i, d, s.enabled),
+                                FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Comp(c) => comp_ui(ui, cx, sl, c, s.enabled),
+                                FxParams::Limiter(lp) => limiter_ui(ui, cx, sl, lp, s.enabled),
+                                FxParams::Gate(g) => gate_ui(ui, cx, sl, g, s.enabled),
+                                FxParams::Deesser(d) => deesser_ui(ui, cx, sl, d, s.enabled),
                             }
                         });
                         if destructive {
                             let w = ui.available_width();
                             if quick(ui, "Aplicar", "Escribir en el archivo y quitar de la pila", w).clicked() {
-                                cx.invoke("core.wave.fx_apply", json!({"slot": i}));
+                                cx.invoke("core.wave.fx_apply", sl.a(json!({})));
                             }
                         }
                     });
@@ -223,7 +307,7 @@ impl Editor for EffectsEditor {
                 if let (Some(from), Some(pos)) = (dropped, pointer) {
                     let to = drop_target(&rects, from, pos.y);
                     if to != from {
-                        cx.invoke("core.mt.fx_move", json!({"slot": from, "to": to}));
+                        cx.invoke("core.mt.fx_move", Slot { i: from, tgt }.a(json!({"to": to})));
                     }
                 }
                 ui.add_space(4.0);
@@ -394,7 +478,7 @@ fn eq_curve(ui: &mut egui::Ui, eq: &EqParams, enabled: bool) {
     }
 }
 
-fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabled: bool) {
+fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enabled: bool) {
     eq_curve(ui, eq, enabled);
     ui.add_space(4.0);
     egui::Grid::new(("eq-bands", cx.area_id, slot)).num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
@@ -403,10 +487,10 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabl
         }
         ui.end_row();
         for (bi, b) in eq.bands.iter().enumerate() {
-            let base = format!("fx{slot}-b{bi}");
+            let base = format!("{}-b{bi}", slot.key());
             let mut on = b.on;
             if ui.checkbox(&mut on, "").changed() {
-                cx.invoke("core.mt.fx_set", json!({"slot": slot, "band": bi, "on": on}));
+                cx.invoke("core.mt.fx_set", slot.a(json!({"band": bi, "on": on})));
             }
             // Nombre corto (el bastidor suele ser angosto); el largo va en la ayuda.
             let short = match b.kind {
@@ -422,14 +506,14 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabl
             let r = ui.add(egui::DragValue::new(&mut f).range(fx::EQ_FREQ_RANGE.0..=fx::EQ_FREQ_RANGE.1).speed(speed).custom_formatter(|v, _| if v >= 1000.0 { format!("{:.2}k", v / 1000.0) } else { format!("{v:.0}") }).custom_parser(parse_hz)).on_hover_text("Frecuencia (Hz)");
             if r.changed() {
                 let key = gesture_key(ui, &r, &format!("{base}-f"));
-                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "freq": f}), key);
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "freq": f})), key);
             }
             if b.kind.has_gain() {
                 let mut g = b.gain_db;
                 let r = ui.add(egui::DragValue::new(&mut g).range(fx::EQ_GAIN_RANGE.0..=fx::EQ_GAIN_RANGE.1).speed(0.1).fixed_decimals(1)).on_hover_text("Ganancia (dB)");
                 if r.changed() {
                     let key = gesture_key(ui, &r, &format!("{base}-g"));
-                    cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "gain_db": g}), key);
+                    cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "gain_db": g})), key);
                 }
             } else {
                 ui.label("");
@@ -438,7 +522,7 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabl
             let r = ui.add(egui::DragValue::new(&mut q).range(fx::EQ_Q_RANGE.0..=fx::EQ_Q_RANGE.1).speed(0.02).fixed_decimals(2)).on_hover_text("Q (ancho de banda)");
             if r.changed() {
                 let key = gesture_key(ui, &r, &format!("{base}-q"));
-                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, "band": bi, "q": q}), key);
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "q": q})), key);
             }
             ui.end_row();
         }
@@ -449,8 +533,8 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabl
 type ParamRow = (&'static str, &'static str, f32, (f32, f32), &'static str, bool);
 
 /// Medidor de reducción de ganancia de un efecto: sigue al cabezal sobre el audio procesado.
-fn gr_meter(ui: &mut egui::Ui, cx: &EditorCx, slot: usize, enabled: bool, scale_db: f32) {
-    let meter = cx.ctx.fx_report.as_ref().and_then(|(rep, sr)| rep.meter(slot).map(|m| (m, *sr)));
+fn gr_meter(ui: &mut egui::Ui, cx: &EditorCx, slot: Slot, enabled: bool, scale_db: f32) {
+    let meter = cx.ctx.fx_report.as_ref().and_then(|(rep, sr)| rep.meter_of(slot.tgt, slot.i).map(|m| (m, *sr)));
     let gr = match (meter, enabled && cx.ctx.playing) {
         (Some((m, sr)), true) => m.gr_at(cx.ctx.playhead, sr),
         _ => 0.0,
@@ -473,7 +557,7 @@ fn gr_meter(ui: &mut egui::Ui, cx: &EditorCx, slot: usize, enabled: bool, scale_
 }
 
 /// Deslizadores de parámetros; cada arrastre es un solo paso de deshacer.
-fn param_rows(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, rows: &[ParamRow]) {
+fn param_rows(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, rows: &[ParamRow]) {
     // Etiqueta (78) + deslizador + valor (≈70).
     ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(50.0);
     for &(label, key, val, (lo, hi), suffix, log) in rows {
@@ -482,14 +566,14 @@ fn param_rows(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, rows: &[ParamRo
             let mut v = val;
             let r = ui.add(egui::Slider::new(&mut v, lo..=hi).logarithmic(log).suffix(suffix).max_decimals(1));
             if r.changed() {
-                let k = gesture_key(ui, &r, &format!("fx{slot}-{key}"));
-                cx.invoke_coalesced("core.mt.fx_set", json!({"slot": slot, key: v}), k);
+                let k = gesture_key(ui, &r, &format!("{}-{key}", slot.key()));
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({key: v})), k);
             }
         });
     }
 }
 
-fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, enabled: bool) {
+fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, c: &CompParams, enabled: bool) {
     gr_meter(ui, cx, slot, enabled, 24.0);
     param_rows(
         ui,
@@ -506,7 +590,7 @@ fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, en
     );
 }
 
-fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, lp: &LimiterParams, enabled: bool) {
+fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, lp: &LimiterParams, enabled: bool) {
     ui.label(RichText::new("Actúa en su lugar de la pila: nada de lo que sale de él pasa del techo (el fader master va después).").size(10.0).color(theme::GRAY300));
     gr_meter(ui, cx, slot, enabled, 12.0);
     param_rows(
@@ -521,14 +605,14 @@ fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, lp: &LimiterPar
     );
 }
 
-fn gate_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, g: &GateParams, enabled: bool) {
+fn gate_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, g: &GateParams, enabled: bool) {
     ui.horizontal(|ui| {
         for (mode, label, key, tip) in [
             (GateMode::Gate, "Puerta", "gate", "Abre sobre el umbral y cierra bajo umbral − histéresis"),
             (GateMode::Expander, "Expansor", "expander", "Atenúa en proporción a lo que el nivel baja del umbral"),
         ] {
             if ui.selectable_label(g.mode == mode, label).on_hover_text(tip).clicked() && g.mode != mode {
-                cx.invoke("core.mt.fx_set", json!({"slot": slot, "mode": key}));
+                cx.invoke("core.mt.fx_set", slot.a(json!({"mode": key})));
             }
         }
     });
@@ -547,14 +631,14 @@ fn gate_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, g: &GateParams, en
     param_rows(ui, cx, slot, &rows);
 }
 
-fn deesser_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, d: &DeesserParams, enabled: bool) {
+fn deesser_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, d: &DeesserParams, enabled: bool) {
     ui.horizontal(|ui| {
         for (mode, label, key, tip) in [
             (DeessMode::Split, "Banda dividida", "split", "Solo baja lo que está sobre la frecuencia (recomendado para voz)"),
             (DeessMode::Wide, "Banda ancha", "wide", "Baja toda la señal mientras hay sibilancia"),
         ] {
             if ui.selectable_label(d.mode == mode, label).on_hover_text(tip).clicked() && d.mode != mode {
-                cx.invoke("core.mt.fx_set", json!({"slot": slot, "mode": key}));
+                cx.invoke("core.mt.fx_set", slot.a(json!({"mode": key})));
             }
         }
     });

@@ -527,14 +527,31 @@ pub const GR_BLOCK: usize = 480;
 /// muestras, para el medidor que sigue al cabezal, y la máxima de todo lo procesado.
 #[derive(Clone, Debug, Default)]
 pub struct SlotMeter {
+    /// Cadena del efecto (master, pista o clip) y su lugar en ella.
+    pub target: FxTarget,
     pub slot: usize,
+    /// Segundos de la sesión donde empieza lo medido (el inicio del clip; 0 en master y pistas).
+    pub start: f64,
     pub gr_db: Vec<f32>,
     pub max_db: f32,
+}
+
+/// De quién es una cadena de efectos (Issue #110).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FxTarget {
+    /// El bus master (y, en Edición de Onda, el archivo activo).
+    #[default]
+    Master,
+    /// Una pista, por id: antes de su volumen y paneo.
+    Track(u32),
+    /// Un clip (id de pista, id de clip): sobre su audio, antes de su ganancia y fundidos.
+    Clip(u32, u32),
 }
 
 impl SlotMeter {
     /// Reducción en el instante `t` (segundos) del audio procesado a `sr`.
     pub fn gr_at(&self, t: f64, sr: f64) -> f32 {
+        let t = t - self.start;
         if t < 0.0 {
             return 0.0;
         }
@@ -549,8 +566,13 @@ pub struct FxReport {
 }
 
 impl FxReport {
+    /// Medidor de un efecto del bus master.
+    #[cfg(test)]
     pub fn meter(&self, slot: usize) -> Option<&SlotMeter> {
-        self.meters.iter().find(|m| m.slot == slot)
+        self.meter_of(FxTarget::Master, slot)
+    }
+    pub fn meter_of(&self, target: FxTarget, slot: usize) -> Option<&SlotMeter> {
+        self.meters.iter().find(|m| m.target == target && m.slot == slot)
     }
 }
 
@@ -819,8 +841,19 @@ pub fn process_chain(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) ->
     let mut rep = FxReport::default();
     for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
         if let Some((gr_db, max_db)) = process_one(&s.params, sr, l, r) {
-            rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
+            rep.meters.push(SlotMeter { target: FxTarget::Master, slot: i, start: 0.0, gr_db, max_db });
         }
+    }
+    rep
+}
+
+/// Como `process_chain`, para la cadena de una pista o un clip: sus medidores quedan a su nombre,
+/// empezando en `start` segundos de la sesión.
+pub fn process_chain_of(target: FxTarget, start: f64, slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) -> FxReport {
+    let mut rep = process_chain(slots, sr, l, r);
+    for m in &mut rep.meters {
+        m.target = target;
+        m.start = start;
     }
     rep
 }

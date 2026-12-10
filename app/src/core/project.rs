@@ -112,6 +112,8 @@ pub struct Clip {
     /// Envolventes del clip (tiempos relativos al inicio del clip): ganancia lineal 0..2 y paneo -100..100.
     pub vol_env: Env,
     pub pan_env: Env,
+    /// Cadena de efectos del clip (Issue #110): sobre su audio, antes de su ganancia y fundidos.
+    pub fx_slots: Vec<FxSlot>,
 }
 
 impl Clip {
@@ -177,6 +179,9 @@ pub struct Track {
     /// Con nodos, mandan sobre `vol` / `pan`, y el fader los sigue en el cabezal.
     pub vol_env: Env,
     pub pan_env: Env,
+    /// Cadena de efectos de la pista (Issue #110): antes de su volumen y paneo. Suena solo con el
+    /// botón FX (`fx`) encendido.
+    pub fx_slots: Vec<FxSlot>,
 }
 
 /// Nodos máximos por envolvente.
@@ -417,6 +422,32 @@ impl Project {
     pub fn clip_mut(&mut self, track: u32, clip: u32) -> Option<&mut Clip> {
         self.track_mut(track)?.clips.iter_mut().find(|c| c.id == clip)
     }
+    /// Cadena de efectos de `t`, si existe (la pista o el clip pueden haberse borrado).
+    pub fn chain(&self, t: super::fx::FxTarget) -> Option<&Vec<FxSlot>> {
+        use super::fx::FxTarget;
+        match t {
+            FxTarget::Master => Some(&self.fx_slots),
+            FxTarget::Track(tid) => self.track(tid).map(|t| &t.fx_slots),
+            FxTarget::Clip(tid, cid) => self.clip(tid, cid).map(|c| &c.fx_slots),
+        }
+    }
+    pub fn chain_mut(&mut self, t: super::fx::FxTarget) -> Option<&mut Vec<FxSlot>> {
+        use super::fx::FxTarget;
+        match t {
+            FxTarget::Master => Some(&mut self.fx_slots),
+            FxTarget::Track(tid) => self.track_mut(tid).map(|t| &mut t.fx_slots),
+            FxTarget::Clip(tid, cid) => self.clip_mut(tid, cid).map(|c| &mut c.fx_slots),
+        }
+    }
+    /// Nombre de la cadena para la interfaz: «Master», «Pista: Voz», «Clip: Locución 1».
+    pub fn chain_label(&self, t: super::fx::FxTarget) -> String {
+        use super::fx::FxTarget;
+        match t {
+            FxTarget::Master => "Master".into(),
+            FxTarget::Track(tid) => self.track(tid).map_or("Pista".into(), |t| format!("Pista: {}", t.name)),
+            FxTarget::Clip(tid, cid) => self.clip(tid, cid).map_or("Clip".into(), |c| format!("Clip: {}", c.title)),
+        }
+    }
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.solo)
     }
@@ -487,12 +518,12 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);
                 let cid = p.alloc_id();
-                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
             }
             p.tracks.push(t);
         }

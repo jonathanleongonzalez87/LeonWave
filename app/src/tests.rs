@@ -336,7 +336,7 @@ fn envolventes_motor_sesion_dividir_y_fader_enlazado() {
     let sine: Vec<f32> = (0..48_000 * 4).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
     let fid = p.alloc_id();
     p.files.push(crate::core::project::AudioFile::new(fid, "seno.wav", [200, 120, 40], 48_000, sine.clone(), Some(sine)));
-    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() }];
+    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] }];
     let (start, len) = (1.0, 4.0);
     let peak = |p: &Project, from: f64, to: f64| {
         let (l, r) = crate::core::dsp::mixdown(p);
@@ -1112,7 +1112,7 @@ fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
     c.selection = (0.0, 0.0);
     assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
     // Un clip de 0 a 10 s; punch de 4 a 6 s: queda partido en dos y entra la toma en medio.
-    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default() }];
+    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default(), fx_slots: vec![] }];
     c.selection = (4.0, 6.0);
     call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
     c.recording = false;
@@ -2076,6 +2076,200 @@ mod fx_rack {
         let err = call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "core.wave.normalize"})).unwrap_err();
         assert!(err.contains("proceso"), "{err}");
         assert_eq!(p.fx_slots.len(), 2);
+    }
+
+    /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.
+    fn chains_setup() -> (Project, u32, u32) {
+        let mut p = Project::demo();
+        p.fx_slots.clear();
+        let t = p.tracks.iter().find(|t| !t.clips.is_empty()).unwrap();
+        let (tid, cid) = (t.id, t.clips[0].id);
+        (p, tid, cid)
+    }
+
+    /// Agrega un efecto a una cadena con el operador; devuelve su lugar.
+    fn add_to(reg: &Registry, p: &mut Project, c: &mut AppContext, t: fx::FxTarget, kind: &str) -> usize {
+        let mut a = crate::editors::effects::target_args(t);
+        a["kind"] = json!(kind);
+        call(reg, p, c, "core.mt.fx_add", a).unwrap();
+        p.chain(t).unwrap().len() - 1
+    }
+
+    /// Un EQ que cambia mucho el sonido: campana de +12 dB en 1 kHz.
+    fn loud_eq() -> FxParams {
+        FxParams::Eq(only(BandKind::Peak, 1_000.0, 12.0, 0.7))
+    }
+
+    #[test]
+    fn cadena_de_clip_solo_cambia_ese_clip() {
+        let (mut p, tid, cid) = chains_setup();
+        let (base, _) = dsp::mixdown(&p);
+        let c = p.clip(tid, cid).unwrap().clone();
+        p.chain_mut(fx::FxTarget::Clip(tid, cid)).unwrap().push(crate::core::project::FxSlot { name: "EQ".into(), enabled: true, params: loud_eq() });
+        let (l, _, rep) = dsp::mixdown_fx(&p);
+        let (a, b) = ((c.start * SR) as usize, ((c.start + c.len) * SR) as usize);
+        assert_eq!(l[..a], base[..a], "antes del clip nada cambia");
+        assert_eq!(l[b.min(l.len())..], base[b.min(base.len())..], "después del clip nada cambia");
+        assert_ne!(l[a..b], base[a..b], "el clip sí");
+        // Su medidor (si tuviera) queda a nombre del clip; el EQ no tiene, así que no hay ninguno.
+        assert!(rep.meters.is_empty());
+        // Apagado (bypass): idéntico muestra a muestra.
+        p.chain_mut(fx::FxTarget::Clip(tid, cid)).unwrap()[0].enabled = false;
+        assert_eq!(dsp::mixdown(&p).0, base);
+    }
+
+    #[test]
+    fn cadena_de_pista_solo_cambia_esa_pista_y_respeta_el_boton_fx() {
+        let (mut p, tid, _) = chains_setup();
+        let (base, _) = dsp::mixdown(&p);
+        let t = p.track_mut(tid).unwrap();
+        t.fx_slots.push(crate::core::project::FxSlot { name: "EQ".into(), enabled: true, params: loud_eq() });
+        // Con el botón FX apagado la cadena no suena.
+        t.fx = false;
+        assert_eq!(dsp::mixdown(&p).0, base, "FX apagado = sin efectos");
+        p.track_mut(tid).unwrap().fx = true;
+        assert_ne!(dsp::mixdown(&p).0, base);
+        // Con la pista muda, la mezcla es igual a la base con la pista muda: no toca a las demás.
+        p.track_mut(tid).unwrap().mute = true;
+        let mut q = Project::demo();
+        q.fx_slots.clear();
+        q.track_mut(tid).unwrap().mute = true;
+        assert_eq!(dsp::mixdown(&p).0, dsp::mixdown(&q).0);
+        // Todo en bypass: idéntico a no tener efectos.
+        p.track_mut(tid).unwrap().mute = false;
+        p.track_mut(tid).unwrap().fx_slots[0].enabled = false;
+        assert_eq!(dsp::mixdown(&p).0, base);
+    }
+
+    /// Solo la pista `tid`, al centro, con su primer clip sin fundidos ni envolventes y ganancia `gain`.
+    fn lone_track(p: &mut Project, tid: u32, gain: f32, fader: f32) -> (usize, usize) {
+        for t in &mut p.tracks {
+            t.mute = t.id != tid;
+        }
+        let t = p.track_mut(tid).unwrap();
+        (t.pan, t.vol, t.phase) = (0.0, fader, false);
+        t.vol_env = Default::default();
+        t.pan_env = Default::default();
+        let c = &mut t.clips[0];
+        (c.gain, c.fade_in, c.fade_out) = (gain, 0.0, 0.0);
+        c.vol_env = Default::default();
+        c.pan_env = Default::default();
+        ((c.start * SR) as usize, ((c.start + c.len) * SR) as usize)
+    }
+
+    #[test]
+    fn el_orden_de_la_senal_clip_antes_de_su_ganancia_pista_antes_de_su_fader() {
+        let (mut p, tid, cid) = chains_setup();
+        let ceil = dsp::db_to_lin(-12.0) as f32;
+        let pan = std::f32::consts::FRAC_1_SQRT_2; // paneo al centro
+        // Clip: limitador a −12 dB y después la ganancia del clip ×2 → pico = techo × 2 × paneo.
+        let (a, b) = lone_track(&mut p, tid, 2.0, 0.8);
+        let only_clip = |p: &Project| dsp::mixdown(p).0[a..b].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        p.chain_mut(fx::FxTarget::Clip(tid, cid)).unwrap().push(crate::core::project::FxSlot { name: "L".into(), enabled: true, params: FxParams::Limiter(lim(-12.0, 5.0, 100.0)) });
+        let pk = only_clip(&p);
+        let want = ceil * 2.0 * pan;
+        assert!(pk <= want * 1.001 && pk > want * 0.95, "pico {pk}, esperado {want} (limitador antes de la ganancia del clip)");
+        // Pista: limitador a −12 dB y después su fader a −6 dB (×0.5) → pico = techo × 0.5 × paneo.
+        p.clip_mut(tid, cid).unwrap().fx_slots.clear();
+        let fader = 0.8 * 0.5f32.powf(1.0 / 3.0);
+        lone_track(&mut p, tid, 1.0, fader);
+        let t = p.track_mut(tid).unwrap();
+        t.fx = true;
+        t.fx_slots.push(crate::core::project::FxSlot { name: "L".into(), enabled: true, params: FxParams::Limiter(lim(-12.0, 5.0, 100.0)) });
+        let pk = only_clip(&p);
+        let want = ceil * dsp::fader_gain(fader) * pan;
+        assert!(pk <= want * 1.001 && pk > want * 0.95, "pico {pk}, esperado {want} (limitador antes del fader de la pista)");
+        // Medidor de la pista a su nombre.
+        let (_, _, rep) = dsp::mixdown_fx(&p);
+        assert!(rep.meter_of(fx::FxTarget::Track(tid), 0).is_some_and(|m| m.max_db > 0.0));
+        assert!(rep.meter(0).is_none(), "no se confunde con el master");
+    }
+
+    #[test]
+    fn medidor_del_clip_empieza_en_el_clip() {
+        let (mut p, tid, cid) = chains_setup();
+        let start = p.clip(tid, cid).unwrap().start;
+        p.chain_mut(fx::FxTarget::Clip(tid, cid)).unwrap().push(crate::core::project::FxSlot { name: "C".into(), enabled: true, params: FxParams::Comp(comp(-40.0, 8.0, 1.0, 50.0)) });
+        let (_, _, rep) = dsp::mixdown_fx(&p);
+        let m = rep.meter_of(fx::FxTarget::Clip(tid, cid), 0).expect("medidor del clip");
+        assert_eq!(m.start, start);
+        assert_eq!(m.gr_at(start - 0.01, SR), 0.0, "antes del clip no hay reducción");
+    }
+
+    #[test]
+    fn operadores_apuntan_a_la_cadena_y_se_deshacen() {
+        let (reg, _h, _l) = setup();
+        let (mut p, tid, cid) = chains_setup();
+        let mut c = AppContext::default();
+        let mut hist = History::default();
+        p.track_mut(tid).unwrap().fx = false;
+        let before = p.clone();
+        let ti = add_to(&reg, &mut p, &mut c, fx::FxTarget::Track(tid), "comp");
+        hist.push("Agregar".into(), before.clone(), None);
+        assert!(p.track(tid).unwrap().fx, "agregar a una pista enciende su FX");
+        assert!(p.fx_slots.is_empty(), "el master no cambia");
+        let ci = add_to(&reg, &mut p, &mut c, fx::FxTarget::Clip(tid, cid), "eq");
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"track": tid, "clip": cid, "slot": ci, "band": 3, "gain_db": 6.0})).unwrap();
+        let FxParams::Eq(e) = &p.clip(tid, cid).unwrap().fx_slots[ci].params else { panic!("es el EQ") };
+        assert_eq!(e.bands[3].gain_db, 6.0);
+        call(&reg, &mut p, &mut c, "core.mt.fx_toggle", json!({"track": tid, "slot": ti})).unwrap();
+        assert!(!p.track(tid).unwrap().fx_slots[ti].enabled);
+        // Destinos inválidos.
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "eq", "track": 9999})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "eq", "clip": cid})).is_err(), "un clip necesita su pista");
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_remove", json!({"track": tid, "clip": 9999, "slot": 0})).is_err());
+        hist.undo(&mut p);
+        assert!(p.track(tid).unwrap().fx_slots.is_empty() && !p.track(tid).unwrap().fx);
+    }
+
+    #[test]
+    fn sesion_guarda_las_cadenas_de_clip_y_pista() {
+        let (mut p, tid, cid) = chains_setup();
+        p.track_mut(tid).unwrap().fx_slots.push(crate::core::project::FxSlot { name: "Compresor".into(), enabled: false, params: FxParams::Comp(comp(-20.0, 3.0, 5.0, 80.0)) });
+        p.track_mut(tid).unwrap().fx = true;
+        p.clip_mut(tid, cid).unwrap().fx_slots.push(crate::core::project::FxSlot { name: "EQ".into(), enabled: true, params: loud_eq() });
+        let path = tmp_path("fx_chains.lwx");
+        crate::core::session::save(&path, &p).unwrap();
+        let q = crate::core::session::load(&path).unwrap();
+        assert_eq!(q.track(tid).unwrap().fx_slots, p.track(tid).unwrap().fx_slots);
+        assert_eq!(q.clip(tid, cid).unwrap().fx_slots, p.clip(tid, cid).unwrap().fx_slots);
+        // Sesiones anteriores (sin cadenas): abren con las cadenas vacías.
+        let bytes = std::fs::read(&path).unwrap();
+        let o = reparse(&bytes, |h| {
+            for t in h["tracks"].as_array_mut().unwrap() {
+                t.as_object_mut().unwrap().remove("fx_slots");
+                for c in t["clips"].as_array_mut().unwrap() {
+                    c.as_object_mut().unwrap().remove("fx_slots");
+                }
+            }
+        });
+        assert!(o.tracks.iter().all(|t| t.fx_slots.is_empty() && t.clips.iter().all(|c| c.fx_slots.is_empty())));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn el_bastidor_sigue_la_seleccion() {
+        use crate::core::context::{EditMode, FxScope};
+        use fx::FxTarget;
+        let (mut p, tid, cid) = chains_setup();
+        let mut c = AppContext::default();
+        c.mode = EditMode::NonDestructive;
+        assert_eq!(c.fx_target(&p), FxTarget::Master, "sin selección, el master");
+        c.selected_track = Some(tid);
+        assert_eq!(c.fx_target(&p), FxTarget::Track(tid));
+        c.selected_clip = Some((tid, cid));
+        assert_eq!(c.fx_target(&p), FxTarget::Clip(tid, cid));
+        c.fx_scope = FxScope::Track;
+        assert_eq!(c.fx_target(&p), FxTarget::Track(tid), "la pista del clip seleccionado");
+        c.fx_scope = FxScope::Master;
+        assert_eq!(c.fx_target(&p), FxTarget::Master);
+        c.fx_scope = FxScope::Auto;
+        // Si el clip ya no existe, vuelve a la pista.
+        p.track_mut(tid).unwrap().clips.retain(|k| k.id != cid);
+        assert_eq!(c.fx_target(&p), FxTarget::Track(tid));
+        // En Edición de Onda, siempre el master.
+        c.mode = EditMode::Destructive;
+        assert_eq!(c.fx_target(&p), FxTarget::Master);
     }
 
     /// Bastidor de un solo efecto activo sobre el archivo 1 completo: lo que se oiría en Edición de Onda.
