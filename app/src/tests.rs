@@ -3034,3 +3034,93 @@ fn salas_predefinidas_renombradas_se_reemplazan_al_abrir() {
     assert!(list.iter().any(|w| w.builtin && w.name == "Odeón"), "la nueva llega");
     assert!(list.iter().any(|w| !w.builtin && w.name == "Mi sala"), "las del usuario se quedan");
 }
+
+// ---------------------------------------------------------------------------
+// Odeón: vistas Frontal, Lateral y 3D (Issue #127)
+// ---------------------------------------------------------------------------
+
+mod odeon_views {
+    use super::*;
+    use crate::editors::odeon_view::{Orbit, Plane, ViewKind};
+    use eframe::egui::{pos2, Rect};
+
+    fn rect() -> Rect {
+        Rect::from_min_max(pos2(100.0, 50.0), pos2(900.0, 650.0))
+    }
+
+    #[test]
+    fn proyectar_y_volver_por_el_rayo_cae_en_el_mismo_punto() {
+        for orb in [Orbit::framing([6.0, 5.0, 2.7]), Orbit { target: [3.0, -2.0, 1.0], yaw: 120.0, pitch: 60.0, dist: 12.0 }, Orbit { target: [0.0, 0.0, 0.0], yaw: -170.0, pitch: 5.0, dist: 40.0 }] {
+            let cam = orb.camera(rect());
+            for p in [[0.0, 0.0, 0.0], [2.0, 1.5, 1.6], [-2.5, 2.0, 0.3], [1.0, -1.0, 2.2]] {
+                let s = cam.project(p).expect("delante de la cámara");
+                let back = cam.on_floor(s, p[2]).expect("el rayo corta el plano a esa altura");
+                let err = ((back[0] - p[0]).powi(2) + (back[1] - p[1]).powi(2) + (back[2] - p[2]).powi(2)).sqrt();
+                assert!(err < 0.01, "{orb:?} {p:?}: error {err} m");
+            }
+        }
+    }
+
+    #[test]
+    fn lo_que_esta_detras_de_la_camara_no_se_dibuja() {
+        let orb = Orbit { target: [0.0, 0.0, 1.0], yaw: 0.0, pitch: 0.0, dist: 5.0 };
+        let cam = orb.camera(rect());
+        // La cámara está en y = −5 mirando +y: un punto en y = −10 queda detrás.
+        assert!(cam.project([0.0, -10.0, 1.0]).is_none());
+        assert!(cam.project([0.0, 5.0, 1.0]).is_some());
+        // Un segmento que cruza por detrás se recorta en vez de desaparecer o invertirse.
+        let seg = cam.segment([0.0, -10.0, 0.0], [0.0, 10.0, 0.0]).expect("la parte de adelante se ve");
+        assert!(seg.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(cam.segment([0.0, -10.0, 0.0], [1.0, -9.0, 0.0]).is_none());
+        // El objetivo cae en el centro de la pantalla.
+        let c = cam.project(orb.target).unwrap();
+        assert!((c - rect().center()).length() < 0.01);
+    }
+
+    #[test]
+    fn cada_plano_cambia_solo_sus_dos_ejes() {
+        let base = [1.0, 2.0, 3.0];
+        assert_eq!(Plane::Top.with_uv(base, 7.0, 8.0), [7.0, 8.0, 3.0]);
+        assert_eq!(Plane::Front.with_uv(base, 7.0, 8.0), [7.0, 2.0, 8.0]);
+        assert_eq!(Plane::Side.with_uv(base, 7.0, 8.0), [1.0, 7.0, 8.0]);
+        for pl in [Plane::Top, Plane::Front, Plane::Side] {
+            let (u, v) = pl.uv(base);
+            assert_eq!(pl.with_uv(base, u, v), base);
+        }
+        for k in ViewKind::ALL {
+            assert_eq!(ViewKind::from_tab(k.tab()), k);
+        }
+        assert_eq!(ViewKind::from_tab(200), ViewKind::Top, "un valor dañado vuelve a la superior");
+    }
+
+    #[test]
+    fn mover_con_altura_y_deshacer_en_un_paso() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let mut hist = History::default();
+        let tid = p.tracks[0].id;
+        call(&reg, &mut p, &mut c, "core.odeon.make_source", json!({"track": tid})).unwrap();
+        let start = p.tracks[0].spatial.clone().unwrap();
+        // Arrastre en la vista Frontal: cambia X y Z, Y queda.
+        for z in [1.8, 2.2, 2.6] {
+            let prev = p.clone();
+            call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [0.5, start.pos[1], z]})).unwrap();
+            hist.push("Mover".into(), prev, Some("drag-front".into()));
+        }
+        let s = p.tracks[0].spatial.as_ref().unwrap();
+        assert_eq!(s.pos, [0.5, start.pos[1], 2.6]);
+        hist.undo(&mut p);
+        assert_eq!(p.tracks[0].spatial.as_ref().unwrap().pos, start.pos, "un arrastre = un paso");
+        // [x, y] (vista superior) no toca la altura.
+        call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [1.0, 1.0]})).unwrap();
+        assert_eq!(p.tracks[0].spatial.as_ref().unwrap().pos[2], start.pos[2]);
+        // Oyente con altura y límites.
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [0.0, 0.0, 99.0]})).unwrap();
+        assert_eq!(p.spatial.listener.pos[2], 50.0, "acotado");
+        call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"field": "z", "value": 1.2})).unwrap();
+        assert_eq!(p.spatial.listener.pos[2], 1.2);
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [1.0, 2.0, 3.0, 4.0]})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.set_listener", json!({"pos": [1.0]})).is_err());
+    }
+}
