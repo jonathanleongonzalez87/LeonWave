@@ -44,7 +44,7 @@ pub fn nice_step(visible: f64, width: f32) -> f64 {
 }
 
 /// Regla de tiempo (HMS) como la del diseño.
-pub fn ruler_time(p: &egui::Painter, r: Rect, tm: &TimeMap) {
+pub fn ruler_time(p: &egui::Painter, r: Rect, tm: &TimeMap, label: &dyn Fn(f64) -> String) {
     p.rect_filled(r, CornerRadius::ZERO, theme::GRAPHITE900);
     p.line_segment([pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.15)));
     let step = nice_step(tm.visible, r.width());
@@ -54,7 +54,7 @@ pub fn ruler_time(p: &egui::Painter, r: Rect, tm: &TimeMap) {
         let x = tm.x(t);
         if x >= r.min.x - 1.0 && x <= r.max.x {
             p.line_segment([pos2(x, r.max.y - 8.0), pos2(x, r.max.y)], Stroke::new(1.0, theme::cream_a(0.25)));
-            p.text(pos2(x + 4.0, r.max.y - 9.0), Align2::LEFT_BOTTOM, fmt_time(t), FontId::proportional(10.0), theme::GRAY300);
+            p.text(pos2(x + 4.0, r.max.y - 9.0), Align2::LEFT_BOTTOM, label(t), FontId::proportional(10.0), theme::GRAY300);
             for k in 1..5 {
                 let xm = tm.x(t + step * k as f64 / 5.0);
                 if xm < r.max.x {

@@ -300,6 +300,9 @@ pub struct Project {
     pub video_clips: Vec<VideoClip>,
     /// Pistas de video creadas (mínimo; las ocupadas siempre cuentan).
     pub video_lanes: u32,
+    /// Tasa de cuadros de la sesión y timecode de su inicio (01:00:00:00 por defecto).
+    pub frame_rate: super::timecode::FrameRate,
+    pub tc_start: [u32; 4],
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
@@ -408,6 +411,8 @@ impl Project {
             bars: 16,
             video_clips: vec![],
             video_lanes: 0,
+            frame_rate: Default::default(),
+            tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
         }
@@ -447,6 +452,8 @@ impl Project {
             bars: 16,
             video_clips: vec![],
             video_lanes: 0,
+            frame_rate: Default::default(),
+            tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
         };

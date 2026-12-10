@@ -63,7 +63,12 @@ impl Editor for WaveformEditor {
             cx.view.scroll = (cx.ctx.playhead - tm.visible * 0.1).max(0.0);
             tm = TimeMap::new(canvas, cx.view, dur);
         }
-        timeline::ruler_time(&p, ruler, &tm);
+        if cx.ctx.show_timecode {
+            let rate = cx.project.frame_rate;
+            timeline::ruler_time(&p, ruler, &tm, &|t| rate.format_at(t, [0; 4]));
+        } else {
+            timeline::ruler_time(&p, ruler, &tm, &fmt_time);
+        }
         let rresp = ui.interact(ruler, ui.id().with("wave-ruler"), Sense::click_and_drag());
         if rresp.clicked() || rresp.dragged() {
             if let Some(pp) = rresp.interact_pointer_pos() {

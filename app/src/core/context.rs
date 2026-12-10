@@ -77,6 +77,10 @@ pub struct AppContext {
     pub video_fullscreen: Option<u32>,
     /// Importación de video en segundo plano (cola, progreso y resultados por aplicar).
     pub video_import: super::video_import::VideoImport,
+    /// El ajuste magnético va al cuadro (según la tasa de la sesión) en vez de a la cuadrícula de compases.
+    pub snap_frames: bool,
+    /// Contador y regla: segundos o timecode SMPTE.
+    pub show_timecode: bool,
     /// Archivo de origen de cada medio (para «Guardar» en Edición de Onda).
     pub paths: HashMap<u32, PathBuf>,
     /// Versión del archivo en el último guardado: distinta de la actual = cambios sin guardar.
@@ -149,6 +153,8 @@ impl Default for AppContext {
             snap: true,
             video_fullscreen: None,
             video_import: Default::default(),
+            snap_frames: false,
+            show_timecode: false,
             paths: HashMap::new(),
             saved: HashMap::new(),
             src: HashMap::new(),
