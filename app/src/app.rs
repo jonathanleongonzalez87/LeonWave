@@ -1266,10 +1266,9 @@ impl LeonWaveApp {
         let (name, sr, l, r) = if self.ctx.mode == EditMode::Destructive {
             let Some(f) = self.project.file(self.ctx.active_file) else { return };
             let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
-            // La misma cadena del bastidor que se oye al reproducir.
+            // El mismo bus master que se oye al reproducir.
             let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
-            crate::core::fx::process_chain(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r);
-            l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= g);
+            crate::core::fx::render_master(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r, g);
             (f.name.clone(), f.sample_rate, l, r)
         } else {
             let (l, r) = dsp::mixdown(&self.project);
@@ -1487,9 +1486,10 @@ impl LeonWaveApp {
                     return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain });
                 }
                 let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
-                let rep = crate::core::fx::process_chain(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r);
+                // La ganancia de salida va dentro del buffer: el limitador actúa después de ella.
+                let rep = crate::core::fx::render_master(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r, gain);
                 self.ctx.fx_report = Some((std::sync::Arc::new(rep), f.sample_rate as f64));
-                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain })
+                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain: 1.0 })
             }
             EditMode::NonDestructive => {
                 let (l, r, rep) = dsp::mixdown_fx(&self.project);

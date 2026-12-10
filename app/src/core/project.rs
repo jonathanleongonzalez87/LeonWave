@@ -292,14 +292,25 @@ impl FxSlot {
     }
 }
 
-/// Cadena del bastidor por defecto: EQ, compresor y reducción de ruido (esta aún sin procesar).
+/// Cadena del bastidor por defecto: EQ, compresor, reducción de ruido (aún sin procesar) y
+/// limitador (apagado; siempre actúa al final del bus master).
 pub fn default_fx_slots(on: bool) -> Vec<FxSlot> {
     use super::fx::{CompParams, EqParams, FxParams};
-    vec![
+    let mut v = vec![
         FxSlot { name: "EQ Paramétrico 7 Bandas".into(), enabled: on, params: FxParams::Eq(EqParams::vocal_lift()) },
         FxSlot { name: "Compresor Dinámico Studio".into(), enabled: on, params: FxParams::Comp(CompParams::default()) },
         FxSlot { name: "Reducción de Ruido Adaptativa".into(), enabled: false, params: FxParams::Denoise },
-    ]
+    ];
+    ensure_limiter(&mut v);
+    v
+}
+
+/// Agrega el limitador (apagado) si la cadena no tiene uno: sesiones de antes del limitador.
+pub fn ensure_limiter(slots: &mut Vec<FxSlot>) {
+    use super::fx::{FxParams, LimiterParams};
+    if !slots.iter().any(|s| matches!(s.params, FxParams::Limiter(_))) {
+        slots.push(FxSlot { name: "Limitador Brickwall".into(), enabled: false, params: FxParams::Limiter(LimiterParams::default()) });
+    }
 }
 
 #[derive(Clone)]

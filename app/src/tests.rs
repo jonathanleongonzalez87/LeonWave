@@ -1730,7 +1730,7 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
 
 mod fx_rack {
     use super::*;
-    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams};
+    use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, LimiterParams};
     use crate::core::project::SESSION_RATE;
 
     const SR: f64 = SESSION_RATE as f64;
@@ -1862,8 +1862,9 @@ mod fx_rack {
         let (b, _) = dsp::mixdown(&p);
         assert_ne!(a, dry_l);
         assert_eq!(a, b);
-        assert!(rep.gr_max_db > 0.0, "el compresor de la demo debería actuar");
-        assert_eq!(rep.gr_db.len(), a.len().div_ceil(fx::GR_BLOCK));
+        let m = rep.meter(1).expect("medidor del compresor");
+        assert!(m.max_db > 0.0, "el compresor de la demo debería actuar");
+        assert_eq!(m.gr_db.len(), a.len().div_ceil(fx::GR_BLOCK));
     }
 
     #[test]
@@ -1914,6 +1915,120 @@ mod fx_rack {
         assert!(matches!(o.fx_slots[0].params, FxParams::Eq(_)));
         assert!(matches!(o.fx_slots[1].params, FxParams::Comp(_)));
         assert!(matches!(o.fx_slots[2].params, FxParams::Denoise));
+        assert!(matches!(o.fx_slots[3].params, FxParams::Limiter(_)));
+        // Y una sin limitador en la cadena recibe uno, apagado (no cambia cómo suena).
+        h["fx_slots"].as_array_mut().unwrap().truncate(3);
+        let hj = serde_json::to_vec(&h).unwrap();
+        let mut old = bytes[..4].to_vec();
+        old.extend((hj.len() as u32).to_le_bytes());
+        old.extend(&hj);
+        old.extend(&bytes[8 + hlen..]);
+        let o = crate::core::session::parse(&old).unwrap();
+        assert_eq!(o.fx_slots.len(), 4);
+        assert!(matches!(o.fx_slots[3].params, FxParams::Limiter(_)) && !o.fx_slots[3].enabled);
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn lim(ceiling_db: f32, lookahead_ms: f32, release_ms: f32) -> LimiterParams {
+        LimiterParams { ceiling_db, lookahead_ms, release_ms }
+    }
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn limitador_respeta_el_techo_en_cada_muestra() {
+        // Seno a 0 dBFS más un pico de +6 dB: nada sale por encima de -3 dBFS.
+        let p = lim(-3.0, 5.0, 50.0);
+        let mut l = sine(997.0, 1.0, 1.0);
+        l[24_000] = 2.0;
+        let mut r = sine(1_499.0, 1.0, 0.9);
+        let (gr, max) = fx::limiter_process(&p, SR, &mut l, &mut r);
+        let ceil = dsp::db_to_lin(-3.0) as f32;
+        assert!(peak(&l) <= ceil && peak(&r) <= ceil, "picos {} / {} sobre {ceil}", peak(&l), peak(&r));
+        // Llega al techo (no reduce de más): -3.0 dBFS medidos.
+        let out_db = 20.0 * (peak(&l) as f64).log10();
+        assert!((out_db + 3.0).abs() < 0.05, "pico de salida {out_db:.3} dBFS");
+        // El pico de +6 dB (2.0) pide 9 dB de reducción.
+        assert!((max - 9.02).abs() < 0.05, "reducción máxima {max:.3} dB");
+        assert_eq!(gr.len(), l.len().div_ceil(fx::GR_BLOCK));
+    }
+
+    #[test]
+    fn limitador_bajo_el_techo_no_toca_nada() {
+        let p = lim(-1.0, 5.0, 100.0);
+        let x = sine(440.0, 0.5, 0.5);
+        let (mut l, mut r) = (x.clone(), x.clone());
+        let (_, max) = fx::limiter_process(&p, SR, &mut l, &mut r);
+        assert_eq!(l, x);
+        assert_eq!(r, x);
+        assert_eq!(max, 0.0);
+    }
+
+    /// Ganancia aplicada muestra a muestra sobre una entrada de nivel constante con un pico aislado.
+    fn lim_gain(p: &LimiterParams, n: usize, spike_at: usize, spike: f32) -> Vec<f64> {
+        let base = 0.25f32;
+        let mut x = vec![base; n];
+        x[spike_at] = spike;
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fx::limiter_process(p, SR, &mut l, &mut r);
+        l.iter().zip(&x).map(|(o, i)| *o as f64 / *i as f64).collect()
+    }
+
+    #[test]
+    fn limitador_lookahead_rampa_sin_saltos() {
+        // Techo 0 dBFS y un pico de 2.0 (+6 dB): la ganancia debe llegar a 0.5 justo en el pico,
+        // bajando en rampa lineal durante las `L` muestras previas (5 ms = 240 muestras).
+        let p = lim(0.0, 5.0, 50.0);
+        let la = fx::limiter_lookahead(&p, SR);
+        assert_eq!(la, 240);
+        let at = 10_000;
+        let g = lim_gain(&p, 30_000, at, 2.0);
+        assert!((g[at] - 0.5).abs() < 1e-4, "en el pico: {}", g[at]);
+        // Antes de la ventana de lookahead no se toca nada; a mitad de la rampa va por la mitad.
+        assert!((g[at - la] - 1.0).abs() < 1e-6, "antes de la rampa: {}", g[at - la]);
+        assert!((g[at - la / 2] - 0.75).abs() < 0.01, "a mitad de la rampa: {}", g[at - la / 2]);
+        // Sin escalones: el mayor cambio entre muestras es el paso de la rampa (0.5 / L).
+        let step = g.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+        assert!(step <= 0.5 / la as f64 + 1e-4, "salto máximo {step}");
+    }
+
+    #[test]
+    fn limitador_liberacion_medida() {
+        // Tras el pico, la ganancia se queda en 0.5 mientras dura la ventana y después vuelve a 1
+        // con la constante de tiempo de la liberación: 63.2 % recuperado al pasar `release_ms`.
+        let p = lim(0.0, 2.0, 80.0);
+        let la = fx::limiter_lookahead(&p, SR);
+        let at = 5_000;
+        let g = lim_gain(&p, 60_000, at, 2.0);
+        // La rampa de subida (media de L muestras) termina L muestras después del pico.
+        let t0 = at + la;
+        let rel = (0.080 * SR) as usize;
+        let rec = (g[t0 + rel] - g[t0]) / (1.0 - g[t0]);
+        assert!((rec - 0.632).abs() < 0.03, "recuperado {rec:.3} a los 80 ms");
+        // A las 6 constantes de tiempo queda menos del 0.25 % por recuperar.
+        assert!(g[t0 + 6 * rel] > 0.998, "a 6 constantes: {}", g[t0 + 6 * rel]);
+    }
+
+    #[test]
+    fn limitador_va_al_final_del_master() {
+        // La ganancia de salida de +12 dB no puede empujar la mezcla sobre el techo.
+        let mut p = Project::demo();
+        for s in &mut p.fx_slots {
+            s.enabled = false;
+        }
+        p.out_gain_db = 12.0;
+        let li = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Limiter(_))).unwrap();
+        p.fx_slots[li].enabled = true;
+        let (l, r, rep) = dsp::mixdown_fx(&p);
+        let ceil = dsp::db_to_lin(LimiterParams::default().ceiling_db as f64) as f32;
+        assert!(peak(&l) <= ceil && peak(&r) <= ceil);
+        assert!(rep.meter(li).is_some_and(|m| m.max_db > 0.0));
+        // Operadores: ajustar y acotar.
+        let (reg, _h, _l) = setup();
+        let mut c = AppContext::default();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": li, "ceiling_db": 3.0, "lookahead_ms": 0.0})).unwrap();
+        let FxParams::Limiter(lp) = p.fx_slots[li].params else { panic!("es el limitador") };
+        assert_eq!((lp.ceiling_db, lp.lookahead_ms), (fx::LIM_CEILING_RANGE.1, fx::LIM_LOOKAHEAD_RANGE.0));
     }
 }
