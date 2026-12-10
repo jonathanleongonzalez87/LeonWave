@@ -93,6 +93,10 @@ pub struct AppContext {
     pub loudness_preset: usize,
     /// Lo que midió la cadena del bastidor en el último buffer de reproducción (y su frecuencia).
     pub fx_report: Option<(std::sync::Arc<super::fx::FxReport>, f64)>,
+    /// Qué cadena muestra el Bastidor en Multipista (Issue #110). Vuelve a `Auto` al cambiar la selección.
+    pub fx_scope: FxScope,
+    /// Selección (pista, clip) con la que se eligió `fx_scope`.
+    pub fx_scope_sel: (Option<u32>, Option<(u32, u32)>),
 }
 
 /// Un clip copiado: de audio (con su pista de origen) o de video.
@@ -116,6 +120,34 @@ pub struct SrcInfo {
     pub channels: usize,
     pub note: Option<String>,
     pub mtime: Option<std::time::SystemTime>,
+}
+
+/// Cadena que muestra el Bastidor en Multipista.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FxScope {
+    /// La de lo seleccionado: el clip; si no hay, la pista; si no hay, el master.
+    #[default]
+    Auto,
+    /// La pista de lo seleccionado (o el master si no hay pista).
+    Track,
+    Master,
+}
+
+impl AppContext {
+    /// Cadena de efectos que muestra y edita el Bastidor. En Edición de Onda, siempre el master.
+    pub fn fx_target(&self, p: &super::project::Project) -> super::fx::FxTarget {
+        use super::fx::FxTarget;
+        if self.mode == EditMode::Destructive {
+            return FxTarget::Master;
+        }
+        let clip = self.selected_clip.filter(|&(t, c)| p.clip(t, c).is_some());
+        let track = clip.map(|(t, _)| t).or(self.selected_track).filter(|&t| p.track(t).is_some());
+        match self.fx_scope {
+            FxScope::Auto => clip.map(|(t, c)| FxTarget::Clip(t, c)).or(track.map(FxTarget::Track)).unwrap_or(FxTarget::Master),
+            FxScope::Track => track.map(FxTarget::Track).unwrap_or(FxTarget::Master),
+            FxScope::Master => FxTarget::Master,
+        }
+    }
 }
 
 impl Default for AppContext {
@@ -163,6 +195,8 @@ impl Default for AppContext {
             loudness: None,
             loudness_preset: 0,
             fx_report: None,
+            fx_scope: FxScope::Auto,
+            fx_scope_sel: (None, None),
         }
     }
 }

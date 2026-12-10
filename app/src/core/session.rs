@@ -113,6 +113,9 @@ struct TrackDto {
     vol_env: Vec<(f64, f32)>,
     #[serde(default)]
     pan_env: Vec<(f64, f32)>,
+    /// Cadena de efectos de la pista (Issue #110); las sesiones anteriores no la tienen.
+    #[serde(default)]
+    fx_slots: Vec<FxDto>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +155,33 @@ struct ClipDto {
     vol_env: Vec<(f64, f32)>,
     #[serde(default)]
     pan_env: Vec<(f64, f32)>,
+    /// Cadena de efectos del clip (Issue #110); las sesiones anteriores no la tienen.
+    #[serde(default)]
+    fx_slots: Vec<FxDto>,
+}
+
+/// Cadena de efectos para guardar.
+fn fx_to_dto(slots: &[FxSlot]) -> Vec<FxDto> {
+    slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail(), enabled: f.enabled, params: serde_json::to_value(&f.params).ok() }).collect()
+}
+
+/// Cadena de efectos leída de una sesión. Si faltan los parámetros (sesiones anteriores al Issue #4)
+/// se deducen del nombre; un efecto que ya no existe (la reducción de ruido sin procesar) o
+/// desconocido se omite. A lo sumo `MAX_FX_SLOTS`.
+fn fx_from_dto(list: &[FxDto]) -> Result<Vec<FxSlot>, String> {
+    let mut v = vec![];
+    for f in list {
+        let name = text(&f.name, "efecto")?;
+        let params = f.params.clone().and_then(|p| serde_json::from_value::<super::fx::FxParams>(p).ok()).or_else(|| super::fx::FxParams::from_name(&name));
+        if let Some(mut params) = params {
+            params.sanitize();
+            v.push(FxSlot { name, enabled: f.enabled, params });
+        }
+        if v.len() >= MAX_FX_SLOTS {
+            break;
+        }
+    }
+    Ok(v)
 }
 
 /// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
@@ -167,7 +197,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         next_id: p.next_id,
         frame_rate: p.frame_rate,
         tc_start: p.tc_start,
-        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail(), enabled: f.enabled, params: serde_json::to_value(&f.params).ok() }).collect(),
+        fx_slots: fx_to_dto(&p.fx_slots),
         files: p
             .files
             .iter()
@@ -199,10 +229,11 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 vol: t.vol,
                 vol_env: t.vol_env.nodes.clone(),
                 pan_env: t.pan_env.nodes.clone(),
+                fx_slots: fx_to_dto(&t.fx_slots),
                 clips: t
                     .clips
                     .iter()
-                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone() })
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone(), fx_slots: fx_to_dto(&c.fx_slots) })
                     .collect(),
             })
             .collect(),
@@ -362,12 +393,12 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0) });
+            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&c.fx_slots)? });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0) });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)? });
     }
 
     // Clips de video: datos externos, se validan igual que los de audio.
@@ -405,23 +436,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         tracks,
         master_vol: h.master_vol.clamp(0.0, 1.0),
         out_gain_db: h.out_gain_db.clamp(-24.0, 12.0),
-        fx_slots: {
-            let mut v = vec![];
-            for f in h.fx_slots.iter() {
-                let name = text(&f.name, "efecto")?;
-                // Parámetros guardados; si faltan (sesiones anteriores al Issue #4) o son de un efecto
-                // que ya no existe (la reducción de ruido sin procesar), se deduce del nombre o se omite.
-                let params = f.params.clone().and_then(|p| serde_json::from_value::<super::fx::FxParams>(p).ok()).or_else(|| super::fx::FxParams::from_name(&name));
-                if let Some(mut params) = params {
-                    params.sanitize();
-                    v.push(FxSlot { name, enabled: f.enabled, params });
-                }
-                if v.len() >= MAX_FX_SLOTS {
-                    break;
-                }
-            }
-            v
-        },
+        fx_slots: fx_from_dto(&h.fx_slots)?,
         tempo: h.tempo,
         bars: h.bars,
         video_clips,

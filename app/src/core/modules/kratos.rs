@@ -106,7 +106,7 @@ fn insert_clip(cx: &mut crate::api::OpCx, title: &str, rate: u32, l: Vec<f32>, r
         Some(t) => t,
         None => {
             let id = cx.project.alloc_id();
-            cx.project.tracks.push(Track { id, name: title.chars().take(24).collect(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
+            cx.project.tracks.push(Track { id, name: title.chars().take(24).collect(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] });
             id
         }
     };
@@ -115,7 +115,7 @@ fn insert_clip(cx: &mut crate::api::OpCx, title: &str, rate: u32, l: Vec<f32>, r
     cx.project.bars = cx.project.bars.max(need.min(1024));
     let cid = cx.project.alloc_id();
     let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
-    tr.clips.push(Clip { id: cid, title: title.to_string(), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+    tr.clips.push(Clip { id: cid, title: title.to_string(), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
     cx.ctx.selected_track = Some(tid);
     cx.ctx.selected_clip = Some((tid, cid));
     Ok(format!("«{title}» añadido en {:.1} s", start))

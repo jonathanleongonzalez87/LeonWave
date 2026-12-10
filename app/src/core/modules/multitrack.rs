@@ -6,9 +6,27 @@ use super::{b, f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
 use crate::core::audio_io;
+use crate::core::fx::FxTarget;
 use crate::core::project::{fx_unique_name, AudioFile, Clip, FxSlot, Track, MAX_FX_SLOTS, PALETTE};
 
 pub struct MultitrackModule;
+
+/// Cadena a la que apunta un operador del bastidor (Issue #110): {"track"} es la de esa pista,
+/// {"track", "clip"} la de ese clip, y sin ninguno, la del master.
+fn fx_target(a: &Value) -> Result<FxTarget, String> {
+    Ok(match (u(a, "track"), u(a, "clip")) {
+        (Some(t), Some(c)) => FxTarget::Clip(t, c),
+        (Some(t), None) => FxTarget::Track(t),
+        (None, Some(_)) => return Err("falta la pista del clip (\"track\")".into()),
+        (None, None) => FxTarget::Master,
+    })
+}
+
+/// La cadena de efectos que nombran los argumentos.
+fn fx_chain<'a>(cx: &'a mut OpCx, a: &Value) -> Result<&'a mut Vec<FxSlot>, String> {
+    let t = fx_target(a)?;
+    cx.project.chain_mut(t).ok_or_else(|| "esa pista o ese clip ya no existe".to_string())
+}
 
 /// Margen mínimo para dividir un clip: 2 % de la sesión (prototipo HTML, splitClipAtPlayhead).
 pub const SPLIT_MARGIN_FRAC: f64 = 0.02;
@@ -129,7 +147,7 @@ impl Addon for MultitrackModule {
             if let Some((s, e)) = punch {
                 punch_cut(tr, start, start + dur.min(e - s), extra);
             }
-            tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+            tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
             cx.ctx.selected_clip = Some((tid, cid));
             Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }))
         }).category("Clip"))?;
@@ -138,7 +156,7 @@ impl Addon for MultitrackModule {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();
             let color = PALETTE[(n - 1) % PALETTE.len()];
-            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
         }).category("Multipista").shortcut("Ctrl+Q"))?;
@@ -203,7 +221,7 @@ impl Addon for MultitrackModule {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
-                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), clips: vec![] });
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] });
                         tid
                     }
                 };
@@ -211,7 +229,7 @@ impl Addon for MultitrackModule {
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
-                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
                 }
                 if sequence {
                     start += len;
@@ -239,7 +257,7 @@ impl Addon for MultitrackModule {
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
             let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
-            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default() });
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
             Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
@@ -437,7 +455,7 @@ impl Addon for MultitrackModule {
 
         r.operator(op("fx_toggle", "Activar/omitir efecto del bastidor", |cx, a| {
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            let slot = fx_chain(cx, a)?.get_mut(i).ok_or("slot inexistente")?;
             slot.enabled = !slot.enabled;
             Ok(format!("{}: {}", slot.name, if slot.enabled { "activado en cadena" } else { "en bypass" }))
         }).category("Efectos"))?;
@@ -452,7 +470,7 @@ impl Addon for MultitrackModule {
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
             use crate::core::fx::{DeessMode, FxParams, GateMode};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            let slot = fx_chain(cx, a)?.get_mut(i).ok_or("slot inexistente")?;
             let num = |k: &str| f(a, k).filter(|v| v.is_finite()).map(|v| v as f32);
             match &mut slot.params {
                 FxParams::Eq(eq) => {
@@ -518,7 +536,7 @@ impl Addon for MultitrackModule {
 
         r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
+            let slot = fx_chain(cx, a)?.get_mut(i).ok_or("slot inexistente")?;
             slot.params = slot.params.defaults();
             Ok(format!("{}: valores por defecto", slot.name))
         }).category("Efectos"))?;
@@ -534,28 +552,35 @@ impl Addon for MultitrackModule {
                 let keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
                 format!("efecto desconocido: {key} (hay: {})", keys.join(", "))
             })?;
-            let slots = &mut cx.project.fx_slots;
+            let slots = &mut fx_chain(cx, a)?;
             if slots.len() >= MAX_FX_SLOTS {
                 return Err(format!("El bastidor admite hasta {MAX_FX_SLOTS} efectos"));
             }
             let name = fx_unique_name(slots, params.label());
             let at = u(a, "at").map_or(slots.len(), |v| (v as usize).min(slots.len()));
             slots.insert(at, FxSlot { name: name.clone(), enabled: true, params });
-            Ok(format!("{name} agregado al bastidor"))
+            // La cadena de una pista suena con su botón FX: agregar un efecto lo enciende.
+            let target = fx_target(a)?;
+            if let FxTarget::Track(tid) = target {
+                if let Some(t) = cx.project.track_mut(tid) {
+                    t.fx = true;
+                }
+            }
+            Ok(format!("{name} agregado a {}", cx.project.chain_label(target)))
         }).category("Efectos"))?;
 
         r.operator(op("fx_remove", "Quitar efecto del bastidor", |cx, a| {
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            if i >= cx.project.fx_slots.len() {
+            if i >= fx_chain(cx, a)?.len() {
                 return Err("slot inexistente".into());
             }
-            let s = cx.project.fx_slots.remove(i);
+            let s = fx_chain(cx, a)?.remove(i);
             Ok(format!("{} quitado del bastidor", s.name))
         }).category("Efectos"))?;
 
         r.operator(op("fx_move", "Mover efecto en el bastidor", |cx, a| {
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            let slots = &mut cx.project.fx_slots;
+            let slots = &mut fx_chain(cx, a)?;
             if i >= slots.len() {
                 return Err("slot inexistente".into());
             }
@@ -577,7 +602,7 @@ impl Addon for MultitrackModule {
 
         r.operator(op("fx_duplicate", "Duplicar efecto del bastidor", |cx, a| {
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
-            let slots = &mut cx.project.fx_slots;
+            let slots = &mut fx_chain(cx, a)?;
             let mut s = slots.get(i).cloned().ok_or("slot inexistente")?;
             if slots.len() >= MAX_FX_SLOTS {
                 return Err(format!("El bastidor admite hasta {MAX_FX_SLOTS} efectos"));

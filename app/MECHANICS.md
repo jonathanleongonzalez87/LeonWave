@@ -60,7 +60,10 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 ## Bastidor de efectos (Issue #4)
 | Valor | Número | Origen |
 |---|---|---|
-| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida | diseño |
+| Lugar de la cadena | master: después de las pistas y antes del fader master y la ganancia de salida; pista: antes de su volumen, fase y paneo; clip: sobre su audio, antes de su ganancia, fundidos y envolventes | diseño (Issue #110) |
+| Cadena de pista y botón FX | la cadena de una pista suena solo con su botón FX encendido; agregarle un efecto lo enciende | diseño (Issue #110) |
+| Paneo con cadena de pista activa | el paneo del clip se aplica como balance (centro = sin cambio) antes de la cadena y el de la pista después; sin cadena activa la mezcla es idéntica a la de antes | diseño (verificado en pruebas) |
+| Qué cadena muestra el Bastidor | Multipista: el clip seleccionado; si no hay, la pista; si no hay, el master (pestañas Clip · Pista · Master); al cambiar la selección vuelve a seguirla. Edición de Onda: siempre el master | diseño (Issue #110) |
 | Pila del bastidor | arranca vacía (la demo trae EQ y compresor); «Agregar Efecto» pone el efecto encendido al final; se procesa de arriba hacia abajo, el limitador también; hasta 16 efectos; el mismo efecto puede ir varias veces («Compresor 2») | diseño (Issue #109) |
 | «Aplicar» (Edición de Onda) | escribe un solo efecto en el archivo, sobre la selección o todo, y lo quita de la pila; avisa si había efectos encendidos antes; un paso de deshacer | diseño (Issue #109) |
 | Pre-roll de «Aplicar» | 0.5 s antes de la selección se procesan (no se escriben) para que filtros y detectores lleguen asentados | **estimado** |

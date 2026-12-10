@@ -26,7 +26,7 @@ src/
 │  ├─ history.rs           deshacer/rehacer por memento (Arc copy-on-write) con "coalesce"
 │  ├─ events.rs            Event + EventLog (consola)
 │  ├─ catalog.rs          Catálogo único de efectos (pila) y procesos (Edición de Onda) por categorías; arma «Agregar Efecto» y el menú Efectos
-│  ├─ fx.rs               Bastidor como pila (catálogo «Agregar Efecto»): puerta/expansor, EQ (biquads), compresor, de-esser y limitador; `process_one` para «Aplicar»; `render_master` en `dsp::mixdown_fx`
+│  ├─ fx.rs               Bastidor como pila (catálogo «Agregar Efecto»): puerta/expansor, EQ (biquads), compresor, de-esser y limitador; `process_one` para «Aplicar»; cadenas de master, pista y clip (`FxTarget`, `process_chain_of`) en `dsp::mixdown_fx`
 │  ├─ dsp.rs, synth.rs, wav.rs, audio.rs, caches.rs, meters.rs
 │  └─ modules/             módulos del NÚCLEO, escritos con la misma API que un addon
 │     ├─ transport.rs      core.transport.*

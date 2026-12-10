@@ -256,6 +256,7 @@ impl Editor for MixerEditor {
             let lresp = ui.interact(lab, ui.id().with(("strip-lab", t.id)), Sense::click());
             if lresp.clicked() {
                 cx.ctx.selected_track = Some(t.id);
+                cx.ctx.selected_clip = None;
             }
         }
         if project.tracks.is_empty() {

@@ -373,14 +373,21 @@ pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
 /// Como `mixdown`, y además lo que midió la cadena de efectos (reducción de ganancia).
 /// Reproducción y exportación usan esta misma función: suenan igual.
 pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
+    use super::fx::{self, FxTarget};
     let sr = SESSION_RATE as f64;
     let n = (p.session_len() * sr) as usize + 1;
     let mut l = vec![0.0f32; n];
     let mut r = vec![0.0f32; n];
+    let mut rep = fx::FxReport::default();
     for t in &p.tracks {
         if !track_audible(p, t) {
             continue;
         }
+        // Con cadena activa (y el botón FX encendido), los clips se suman en el bus de la pista,
+        // la cadena lo procesa y recién después van el volumen, la fase y el paneo de la pista.
+        // Sin cadena, la ruta de siempre (idéntica muestra a muestra).
+        let bus = t.fx && fx::chain_active(&t.fx_slots);
+        let (mut bl, mut br) = if bus { (vec![0.0f32; n], vec![0.0f32; n]) } else { (vec![], vec![]) };
         let (pl, pr) = pan_gains(t.pan);
         let tg = fader_gain(t.vol) * if t.phase { -1.0 } else { 1.0 };
         let t_env = !t.vol_env.is_empty() || !t.pan_env.is_empty();
@@ -390,31 +397,85 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
             let s0 = (c.start * sr) as usize;
             let len = (c.len * sr) as usize;
             let ratio = f.sample_rate as f64 / sr;
+            let src_of = |i: usize| ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
+            // Cadena del clip: sobre su audio (ya a 48 kHz), antes de su ganancia y fundidos.
+            let clip_fx = if fx::chain_active(&c.fx_slots) {
+                let m = (0..len).take_while(|&i| src_of(i) < f.len()).count();
+                let mut cl: Vec<f32> = (0..m).map(|i| f.l[src_of(i)]).collect();
+                let mut cr: Vec<f32> = (0..m).map(|i| f.r[src_of(i)]).collect();
+                let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start, &c.fx_slots, sr, &mut cl, &mut cr);
+                rep.meters.extend(cr_rep.meters);
+                Some((cl, cr))
+            } else {
+                None
+            };
             for i in 0..len {
                 let o = s0 + i;
                 if o >= n {
                     break;
                 }
-                let src = ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
-                if src >= f.len() {
-                    break;
-                }
-                if with_env {
+                let (xl, xr) = match &clip_fx {
+                    Some((cl, cr)) => match (cl.get(i), cr.get(i)) {
+                        (Some(a), Some(b)) => (*a, *b),
+                        _ => break,
+                    },
+                    None => {
+                        let src = src_of(i);
+                        if src >= f.len() {
+                            break;
+                        }
+                        (f.l[src], f.r[src])
+                    }
+                };
+                if bus {
+                    // Al bus de la pista: ganancia, fundidos y envolventes del clip; el paneo del
+                    // clip como balance (centro = sin cambio). El de la pista va después.
+                    let rel = i as f64 / sr;
+                    let g = clip_gain_at(c, rel);
+                    let (ql, qr) = match c.pan_env.value_at(rel) {
+                        Some(pan) => {
+                            let (a, b) = pan_gains(pan);
+                            (a * std::f32::consts::SQRT_2, b * std::f32::consts::SQRT_2)
+                        }
+                        None => (1.0, 1.0),
+                    };
+                    bl[o] += xl * g * ql;
+                    br[o] += xr * g * qr;
+                } else if with_env {
                     // Con envolventes la ganancia y el paneo cambian muestra a muestra.
                     let (gl, gr) = clip_gains_at(t, c, c.start + i as f64 / sr);
-                    l[o] += f.l[src] * gl;
-                    r[o] += f.r[src] * gr;
+                    l[o] += xl * gl;
+                    r[o] += xr * gr;
                 } else {
                     let g = clip_env(c, i as f64 / sr) * tg;
-                    l[o] += f.l[src] * g * pl;
-                    r[o] += f.r[src] * g * pr;
+                    l[o] += xl * g * pl;
+                    r[o] += xr * g * pr;
                 }
             }
         }
+        if bus {
+            let tr = fx::process_chain_of(FxTarget::Track(t.id), 0.0, &t.fx_slots, sr, &mut bl, &mut br);
+            rep.meters.extend(tr.meters);
+            let ph = if t.phase { -1.0 } else { 1.0 };
+            for o in 0..n {
+                if bl[o] == 0.0 && br[o] == 0.0 {
+                    continue;
+                }
+                let (g, (ql, qr)) = if t_env {
+                    let abs = o as f64 / sr;
+                    (fader_gain(t.vol_at(abs)) * ph, pan_gains(t.pan_at(abs)))
+                } else {
+                    (tg, (pl, pr))
+                };
+                l[o] += bl[o] * g * ql;
+                r[o] += br[o] * g * qr;
+            }
+        }
     }
-    // Bus master: inserciones del bastidor, fader × ganancia de salida y, al final, el limitador.
+    // Bus master: la pila del bastidor y después el fader × la ganancia de salida.
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;
-    let rep = super::fx::render_master(&p.fx_slots, sr, &mut l, &mut r, mg);
+    let mrep = super::fx::render_master(&p.fx_slots, sr, &mut l, &mut r, mg);
+    rep.meters.extend(mrep.meters);
     (l, r, rep)
 }
 
