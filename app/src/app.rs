@@ -738,11 +738,27 @@ impl LeonWaveApp {
         if self.ctx.kratos.take_stop_req() && !self.ctx.playing {
             self.audio.stop();
         }
-        if let Some((l, r, sr)) = self.ctx.kratos.take_play_req() {
+        if let Some((l, r, sr, looping)) = self.ctx.kratos.take_play_req() {
             // La preescucha corta la reproducción de la sesión (comparten salida).
             self.ctx.playing = false;
             self.was_playing = false;
-            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, 0.0), false);
+            let len = l.len() as f64 / sr as f64;
+            self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
+        }
+        // Ares: cabezal, bucle en vivo y cambios de capas sin cortar la reproducción.
+        if self.ctx.kratos.ares_playing().is_some() {
+            if !self.audio.is_playing() {
+                self.ctx.kratos.set_ares_pos(None);
+            } else {
+                self.audio.set_looping(self.ctx.kratos.ares_loop());
+                self.ctx.kratos.set_ares_pos(Some(self.audio.position()));
+                if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
+                    let len = l.len() as f64 / rate as f64;
+                    let pos = self.audio.position().min(len);
+                    self.audio.start(PlayBuf { l: std::sync::Arc::new(l), r: std::sync::Arc::new(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                }
+                ctx.request_repaint();
+            }
         }
         // Pad de Olympus: los parámetros viajan al motor cada cuadro; la captura se pide y se recoge aquí.
         let pad = self.ctx.kratos.pad();

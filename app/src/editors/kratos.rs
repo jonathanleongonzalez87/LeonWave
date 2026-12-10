@@ -397,20 +397,32 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
         }
         x = r.max.x + 6.0;
     }
-    let fire = Rect::from_min_size(pos2(area.max.x - 118.0, area.min.y), vec2(118.0, 24.0));
+    let playing = kr.ares_playing();
+    let fire = Rect::from_min_size(pos2(area.max.x - 112.0, area.min.y), vec2(112.0, 24.0));
     let fresp = ui.interact(fire, ui.id().with("ares-fire"), Sense::click());
     p.rect_filled(fire, CornerRadius::same(6), if any_audio { if fresp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE } } else { theme::with_a(FIRE, 0.35) });
-    p.text(fire.center(), Align2::CENTER_CENTER, "STRIKE WEAPON", FontId::proportional(11.0), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.text(fire.center(), Align2::CENTER_CENTER, if playing.is_some() { "■ STOP" } else { "STRIKE WEAPON" }, FontId::proportional(11.0), Color32::from_rgb(0x0A, 0x0A, 0x0B));
     if fresp.clicked() {
-        if let Err(e) = kr.fire_arsenal() {
+        if playing.is_some() {
+            kr.stop();
+        } else if let Err(e) = kr.fire_arsenal() {
             cx.toast(&e);
         }
     }
-    let rand = Rect::from_min_size(pos2(fire.min.x - 96.0, area.min.y), vec2(90.0, 24.0));
+    let looping = kr.ares_loop();
+    let lp = Rect::from_min_size(pos2(fire.min.x - 54.0, area.min.y), vec2(48.0, 24.0));
+    let lresp = ui.interact(lp, ui.id().with("ares-loop"), Sense::click());
+    p.rect_filled(lp, CornerRadius::same(6), if looping { theme::orange_a(0.25) } else { Color32::from_rgb(0x0A, 0x0A, 0x0B) });
+    p.rect_stroke(lp, CornerRadius::same(6), Stroke::new(1.0, if looping { FIRE } else if lresp.hovered() { TEXT } else { LINE }), egui::StrokeKind::Inside);
+    p.text(lp.center(), Align2::CENTER_CENTER, "LOOP", FontId::monospace(10.0), if looping { FIRE } else { TEXT });
+    if lresp.on_hover_text("Repite la mezcla sin pulsar STRIKE; los cambios se oyen en vivo").clicked() {
+        kr.set_ares_loop(!looping);
+    }
+    let rand = Rect::from_min_size(pos2(lp.min.x - 78.0, area.min.y), vec2(72.0, 24.0));
     let rresp = ui.interact(rand, ui.id().with("ares-rand"), Sense::click());
     p.rect_filled(rand, CornerRadius::same(6), Color32::from_rgb(0x0A, 0x0A, 0x0B));
     p.rect_stroke(rand, CornerRadius::same(6), Stroke::new(1.0, if rresp.hovered() { FIRE } else { LINE }), egui::StrokeKind::Inside);
-    p.text(rand.center(), Align2::CENTER_CENTER, "RANDOMIZE", FontId::monospace(10.0), TEXT);
+    p.text(rand.center(), Align2::CENTER_CENTER, "RANDOM", FontId::monospace(10.0), TEXT);
     if rresp.on_hover_text("Elige un sonido al azar para cada capa, con desfases y niveles nuevos").clicked() {
         kr.randomize_arsenal();
     }
@@ -436,9 +448,9 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
             continue;
         }
         let bx = lane.min.x + (lv.offset_ms as f64 / span_ms) as f32 * lane_w;
-        let bw = ((lv.secs * 1000.0 / span_ms) as f32 * lane_w).max(6.0);
+        let bw = ((lv.secs * 1000.0 / span_ms) as f32 * lane_w).max(8.0);
         let bar = Rect::from_min_size(pos2(bx, lane.min.y + 2.5), vec2(bw.min(lane.max.x - bx), 12.0));
-        let resp = ui.interact(bar, ui.id().with(("ares-bar", i)), Sense::click_and_drag());
+        let resp = ui.interact(Rect::from_min_max(bar.min, pos2(bar.max.x - 6.0, bar.max.y)), ui.id().with(("ares-bar", i)), Sense::click_and_drag());
         if resp.dragged() {
             let dms = resp.drag_delta().x / lane_w * span_ms as f32;
             kr.set_layer(i, |l| l.offset_ms += dms);
@@ -446,10 +458,33 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
         if resp.clicked() || resp.drag_started() {
             kr.set_layer_active(i);
         }
+        // Borde derecho: arrastrarlo recorta la duración; doble clic la devuelve completa.
+        let edge = Rect::from_min_max(pos2(bar.max.x - 7.0, bar.min.y), bar.max);
+        let eresp = ui.interact(edge, ui.id().with(("ares-trim", i)), Sense::click_and_drag());
+        if eresp.hovered() || eresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if eresp.dragged() {
+            let new_s = lv.secs + (eresp.drag_delta().x / lane_w) as f64 * span_ms / 1000.0;
+            kr.set_layer(i, |l| l.trim_s = Some(new_s.max(0.03)));
+        }
+        if eresp.double_clicked() {
+            kr.set_layer(i, |l| l.trim_s = None);
+        }
         let col = if lv.mute { theme::with_a(LAYER_COLORS[i], 0.25) } else { theme::with_a(LAYER_COLORS[i], if i == 1 { 1.0 } else { 0.8 }) };
         p.rect_filled(bar, CornerRadius::same(3), col);
-        p.text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, format!("{:.0} ms", lv.offset_ms), FontId::monospace(8.5), Color32::from_rgb(0x0A, 0x0A, 0x0B));
-        resp.on_hover_text(format!("{} · arrastra para el desfase", lv.name));
+        p.rect_filled(Rect::from_min_max(pos2(bar.max.x - 3.0, bar.min.y + 2.0), pos2(bar.max.x - 1.5, bar.max.y - 2.0)), CornerRadius::ZERO, Color32::from_black_alpha(110));
+        p.text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, format!("+{:.0} · {:.0} ms", lv.offset_ms, lv.secs * 1000.0), FontId::monospace(8.5), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+        resp.on_hover_text(format!("{} · arrastra para el desfase; el borde derecho recorta (doble clic: completo)", lv.name));
+    }
+    // Cabezal de la reproducción.
+    if let Some((len, pos)) = playing {
+        let t_ms = pos * 1000.0;
+        if len > 0.0 && t_ms <= span_ms + 1.0 {
+            let x = lane_x0 + (t_ms / span_ms).min(1.0) as f32 * lane_w;
+            p.line_segment([pos2(x, tl.min.y + 16.0), pos2(x, tl.max.y - 3.0)], Stroke::new(1.5, Color32::WHITE));
+            p.add(egui::Shape::convex_polygon(vec![pos2(x - 4.0, tl.min.y + 16.0), pos2(x + 4.0, tl.min.y + 16.0), pos2(x, tl.min.y + 21.0)], Color32::WHITE, Stroke::NONE));
+        }
     }
 
     // Cuatro canales de mezcla.
@@ -467,6 +502,15 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
         let nm = if let Some(e) = &lv.error { e.clone() } else if lv.name.is_empty() { "— sin sonido —".to_string() } else { lv.name.clone() };
         let pt = p.with_clip_rect(r.shrink2(vec2(4.0, 0.0)));
         pt.text(pos2(r.center().x, r.min.y + 38.0), Align2::CENTER_CENTER, nm, FontId::proportional(9.5), if lv.error.is_some() { theme::RED } else { TEXT });
+        // Quitar el sonido de la capa.
+        if !lv.name.is_empty() || lv.loading {
+            let xb = Rect::from_min_size(pos2(r.max.x - 18.0, r.min.y + 3.0), vec2(15.0, 15.0));
+            let xr = ui.interact(xb, ui.id().with(("ares-clear", i)), Sense::click());
+            p.text(xb.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(10.0), if xr.hovered() { theme::RED } else { MUTED });
+            if xr.on_hover_text("Quitar el sonido de esta capa").clicked() {
+                kr.clear_layer(i);
+            }
+        }
         // Fader horizontal de ganancia.
         let sl = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y + 50.0), vec2(r.width() - 20.0, 14.0));
         let sresp = ui.interact(sl, ui.id().with(("ares-gain", i)), Sense::click_and_drag());
@@ -491,7 +535,7 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
                 kr.set_layer(i, |l| if k == 0 { l.mute = !l.mute } else { l.solo = !l.solo });
             }
         }
-        if ui.interact(Rect::from_min_size(r.min, vec2(r.width(), 46.0)), ui.id().with(("ares-sel", i)), Sense::click()).clicked() {
+        if ui.interact(Rect::from_min_size(r.min, vec2(r.width() - 20.0, 46.0)), ui.id().with(("ares-sel", i)), Sense::click()).clicked() {
             kr.set_layer_active(i);
         }
     }

@@ -343,13 +343,15 @@ pub struct Layer {
     pub mute: bool,
     pub solo: bool,
     pub error: Option<String>,
+    /// Duración recortada en segundos (None = el sonido completo).
+    pub trim_s: Option<f64>,
     audio: Option<Arc<LayerAudio>>,
     rx: Option<Receiver<Result<LayerAudio, String>>>,
 }
 
 impl Default for Layer {
     fn default() -> Self {
-        Self { asset: None, name: String::new(), offset_ms: 0.0, gain: 0.9, mute: false, solo: false, error: None, audio: None, rx: None }
+        Self { asset: None, name: String::new(), offset_ms: 0.0, gain: 0.9, mute: false, solo: false, error: None, trim_s: None, audio: None, rx: None }
     }
 }
 
@@ -362,8 +364,23 @@ pub struct LayerView {
     pub mute: bool,
     pub solo: bool,
     pub loading: bool,
+    /// Duración que suena (con el recorte aplicado).
     pub secs: f64,
+    /// Duración del sonido completo.
+    pub full_secs: f64,
     pub error: Option<String>,
+}
+
+fn trimmed(a: &LayerAudio, secs: f64) -> LayerAudio {
+    let n = ((secs * a.rate as f64) as usize).min(a.l.len()).min(a.r.len());
+    let (mut l, mut r) = (a.l[..n].to_vec(), a.r[..n].to_vec());
+    let fo = ((a.rate as usize) / 50).min(n / 2);
+    for i in 0..fo {
+        let g = i as f32 / fo as f32;
+        l[n - 1 - i] *= g;
+        r[n - 1 - i] *= g;
+    }
+    LayerAudio { rate: a.rate, l, r }
 }
 
 fn rand_u64() -> u64 {
@@ -386,6 +403,11 @@ struct Inner {
     module: u8,
     layers: [Layer; 4],
     layer_active: usize,
+    ares_loop: bool,
+    /// Duración de la mezcla que suena ahora y su posición (para el cabezal); `ares_dirty` pide rehacerla en vivo.
+    ares_len: Option<f64>,
+    ares_pos: f64,
+    ares_dirty: bool,
     root: Option<PathBuf>,
     assets: Vec<Asset>,
     scan_rx: Option<Receiver<Result<Vec<Asset>, String>>>,
@@ -397,7 +419,7 @@ struct Inner {
     query: String,
     category: Option<String>,
     /// Orden de sonar pendiente (la toma la aplicación y la manda al motor de audio).
-    play_req: Option<(Vec<f32>, Vec<f32>, u32)>,
+    play_req: Option<(Vec<f32>, Vec<f32>, u32, bool)>,
     stop_req: bool,
     /// Posición de la preescucha en el archivo (segundos) para dibujar el cursor.
     preview: Option<(f64, f64)>,
@@ -538,12 +560,14 @@ impl Kratos {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        let mut arrived = false;
         for l in g.layers.iter_mut() {
             if let Some(rx) = &l.rx {
                 match rx.try_recv() {
                     Ok(Ok(a)) => {
                         l.audio = Some(Arc::new(a));
                         l.rx = None;
+                        arrived = true;
                     }
                     Ok(Err(e)) => {
                         l.error = Some(e);
@@ -553,6 +577,9 @@ impl Kratos {
                     Err(TryRecvError::Empty) => {}
                 }
             }
+        }
+        if arrived {
+            g.ares_dirty = true;
         }
         if let Some((id, rx)) = &g.load_rx {
             let id = *id;
@@ -601,7 +628,7 @@ impl Kratos {
         if l.is_empty() {
             return Err("El trozo está vacío".into());
         }
-        g.play_req = Some((l, r, loaded.rate));
+        g.play_req = Some((l, r, loaded.rate, false));
         g.preview = Some((start, end));
         Ok(())
     }
@@ -625,7 +652,7 @@ impl Kratos {
         self.lock().layer_active = i.min(3);
     }
     pub fn layers(&self) -> Vec<LayerView> {
-        self.lock().layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: l.offset_ms, gain: l.gain, mute: l.mute, solo: l.solo, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), error: l.error.clone() }).collect()
+        self.lock().layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: l.offset_ms, gain: l.gain, mute: l.mute, solo: l.solo, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs().min(l.trim_s.unwrap_or(f64::MAX))).unwrap_or(0.0), full_secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), error: l.error.clone() }).collect()
     }
     pub fn layer_assets(&self) -> [Option<usize>; 4] {
         let g = self.lock();
@@ -638,6 +665,10 @@ impl Kratos {
             let l = &mut g.layers[i];
             l.offset_ms = l.offset_ms.clamp(0.0, OFFSET_MAX_MS);
             l.gain = l.gain.clamp(0.0, 1.0);
+            if let (Some(t), Some(a)) = (l.trim_s, &l.audio) {
+                l.trim_s = if t >= a.secs() - 0.001 { None } else { Some(t.max(0.03)) };
+            }
+            g.ares_dirty = true;
         }
     }
     /// Pone un sonido de la biblioteca en una capa (se carga en un hilo).
@@ -656,7 +687,63 @@ impl Kratos {
         l.name = a.name.clone();
         l.audio = None;
         l.error = None;
+        l.trim_s = None;
         l.rx = Some(rx);
+    }
+    #[cfg(test)]
+    pub fn test_set_audio(&self, i: usize, a: LayerAudio) {
+        let mut g = self.lock();
+        g.layers[i].name = "prueba".into();
+        g.layers[i].audio = Some(Arc::new(a));
+    }
+    /// Quita el sonido de una capa (conserva su desfase y nivel).
+    pub fn clear_layer(&self, i: usize) {
+        if i < 4 {
+            let mut g = self.lock();
+            let l = &mut g.layers[i];
+            l.asset = None;
+            l.name.clear();
+            l.audio = None;
+            l.rx = None;
+            l.error = None;
+            l.trim_s = None;
+            g.ares_dirty = true;
+        }
+    }
+    pub fn ares_loop(&self) -> bool {
+        self.lock().ares_loop
+    }
+    pub fn set_ares_loop(&self, on: bool) {
+        self.lock().ares_loop = on;
+    }
+    /// (duración, posición) de la mezcla de Ares mientras suena.
+    pub fn ares_playing(&self) -> Option<(f64, f64)> {
+        let g = self.lock();
+        g.ares_len.map(|l| (l, g.ares_pos))
+    }
+    pub fn set_ares_pos(&self, pos: Option<f64>) {
+        let mut g = self.lock();
+        match pos {
+            Some(p) => g.ares_pos = p,
+            None => g.ares_len = None,
+        }
+    }
+    /// Si suena y algo cambió, devuelve la mezcla nueva para cambiarla sin cortar el bucle.
+    pub fn take_ares_refresh(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
+        {
+            let mut g = self.lock();
+            if g.ares_len.is_none() || !g.ares_dirty {
+                return None;
+            }
+            g.ares_dirty = false;
+        }
+        let m = self.render_arsenal();
+        let mut g = self.lock();
+        match &m {
+            Some((r, l, _)) => g.ares_len = Some(l.len() as f64 / *r as f64),
+            None => g.ares_len = None,
+        }
+        m
     }
     /// Reparte sonidos de la biblioteca a las 4 capas, con desfases y niveles al azar.
     pub fn randomize_arsenal(&self) {
@@ -689,10 +776,12 @@ impl Kratos {
     pub fn render_arsenal(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
         let g = self.lock();
         let any_solo = g.layers.iter().any(|l| l.solo);
-        let parts: Vec<(&LayerAudio, f32, f32)> = g.layers.iter().filter(|l| if any_solo { l.solo } else { !l.mute }).filter_map(|l| l.audio.as_ref().map(|a| (&**a, l.offset_ms / 1000.0, l.gain))).collect();
-        if parts.is_empty() {
+        let active: Vec<&Layer> = g.layers.iter().filter(|l| if any_solo { l.solo } else { !l.mute }).filter(|l| l.audio.is_some()).collect();
+        if active.is_empty() {
             return None;
         }
+        let cuts: Vec<Option<LayerAudio>> = active.iter().map(|l| l.trim_s.map(|t| trimmed(l.audio.as_ref().unwrap(), t))).collect();
+        let parts: Vec<(&LayerAudio, f32, f32)> = active.iter().zip(&cuts).map(|(l, c)| (c.as_ref().unwrap_or_else(|| l.audio.as_ref().unwrap()), l.offset_ms / 1000.0, l.gain)).collect();
         let (l, r) = render_layers(&parts, ARES_RATE);
         Some((ARES_RATE, l, r))
     }
@@ -700,7 +789,10 @@ impl Kratos {
     pub fn fire_arsenal(&self) -> Result<(), String> {
         let (rate, l, r) = self.render_arsenal().ok_or("Asigna al menos un sonido a una capa (clic en la lista)")?;
         let mut g = self.lock();
-        g.play_req = Some((l, r, rate));
+        g.ares_len = Some(l.len() as f64 / rate as f64);
+        g.ares_pos = 0.0;
+        g.ares_dirty = false;
+        g.play_req = Some((l, r, rate, g.ares_loop));
         g.preview = None;
         Ok(())
     }
@@ -750,7 +842,7 @@ impl Kratos {
     pub fn take_captured(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
         self.lock().captured.take()
     }
-    pub fn take_play_req(&self) -> Option<(Vec<f32>, Vec<f32>, u32)> {
+    pub fn take_play_req(&self) -> Option<(Vec<f32>, Vec<f32>, u32, bool)> {
         self.lock().play_req.take()
     }
     pub fn take_stop_req(&self) -> bool {

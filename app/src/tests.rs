@@ -1256,3 +1256,36 @@ fn ares_randomiza_con_el_pack_real() {
     let (r, l, _) = k.render_arsenal().unwrap();
     println!("mezcla {:.2} s, pico {:.3}", l.len() as f32 / r as f32, l.iter().fold(0.0f32, |m, x| m.max(x.abs())));
 }
+
+#[test]
+fn ares_recorta_borra_y_rehace_la_mezcla_en_vivo() {
+    use crate::core::kratos::{Kratos, LayerAudio};
+    let k = Kratos::default();
+    let rate = 48_000u32;
+    k.test_set_audio(0, LayerAudio { rate, l: vec![0.4; rate as usize], r: vec![0.4; rate as usize] });
+    let dur = |k: &Kratos| k.render_arsenal().map(|(r, l, _)| l.len() as f64 / r as f64);
+    assert!((dur(&k).unwrap() - 1.0).abs() < 0.01);
+    // Recortar a 250 ms acorta la mezcla; pasarse del largo real lo deja completo.
+    k.set_layer(0, |l| l.trim_s = Some(0.25));
+    assert!((dur(&k).unwrap() - 0.25).abs() < 0.01 && (k.layers()[0].secs - 0.25).abs() < 1e-6 && (k.layers()[0].full_secs - 1.0).abs() < 1e-6);
+    k.set_layer(0, |l| l.trim_s = Some(5.0));
+    assert!((dur(&k).unwrap() - 1.0).abs() < 0.01);
+    // Sin sonar no hay nada que rehacer; sonando, un cambio pide la mezcla nueva una sola vez.
+    k.set_layer(0, |l| l.gain = 0.5);
+    assert!(k.take_ares_refresh().is_none());
+    k.fire_arsenal().unwrap();
+    assert!(k.take_play_req().is_some() && k.ares_playing().is_some());
+    assert!(k.take_ares_refresh().is_none(), "recién disparada no hay cambios");
+    k.set_layer(0, |l| l.trim_s = Some(0.5));
+    let m = k.take_ares_refresh().expect("el cambio rehace la mezcla");
+    assert!((m.1.len() as f64 / m.0 as f64 - 0.5).abs() < 0.01 && k.take_ares_refresh().is_none());
+    // El bucle viaja con la orden de sonar.
+    k.set_ares_loop(true);
+    k.fire_arsenal().unwrap();
+    assert!(k.take_play_req().unwrap().3);
+    // Borrar la capa deja la mezcla vacía.
+    k.clear_layer(0);
+    assert!(k.render_arsenal().is_none() && k.layers()[0].name.is_empty());
+    k.set_ares_pos(None);
+    assert!(k.ares_playing().is_none());
+}
