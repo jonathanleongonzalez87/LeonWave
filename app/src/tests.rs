@@ -1241,7 +1241,7 @@ fn ares_mute_solo_y_asignacion_de_capas() {
     let v = k.layers();
     assert_eq!((v[1].offset_ms, v[1].gain), (500.0, 1.0), "desfase y ganancia se acotan");
     k.set_module(7);
-    assert_eq!(k.module(), 2, "el módulo se acota al último (Hephaestus)");
+    assert_eq!(k.module(), 3, "el módulo se acota al último (Proteus)");
 }
 
 #[test]
@@ -1397,4 +1397,45 @@ fn hephaestus_random_sin_biblioteca_no_rompe_y_deja_niveles_validos() {
     for l in k.eng_layers() {
         assert!(l.name.is_empty() && (0.6..=1.0).contains(&l.gain) && !l.mute);
     }
+}
+
+#[test]
+fn proteus_pesos_potencia_constante_y_velocidad_del_cursor() {
+    use crate::core::kratos::{morph_weights, Kratos, LayerAudio};
+    // Cada esquina pesa 1 en su punto; el centro reparte por igual; la suma siempre es 1.
+    assert_eq!(morph_weights(0.0, 0.0), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(morph_weights(1.0, 0.0), [0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(morph_weights(0.0, 1.0), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(morph_weights(1.0, 1.0), [0.0, 0.0, 0.0, 1.0]);
+    assert!(morph_weights(0.5, 0.5).iter().all(|w| (w - 0.25).abs() < 1e-6));
+    for (x, y) in [(0.3, 0.8), (0.9, 0.1), (2.0, -1.0)] {
+        assert!((morph_weights(x, y).iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+    let k = Kratos::default();
+    // Sin sonidos nada suena; con uno en A, el nivel sigue √peso·ganancia.
+    assert!(k.morph_audio().2.iter().all(|l| *l == 0.0));
+    k.test_set_mor_audio(0, LayerAudio { rate: 48_000, l: vec![0.2; 480], r: vec![0.2; 480] });
+    k.set_morph(|m| {
+        m.cx = 0.5;
+        m.cy = 0.5;
+        m.on = true;
+    });
+    let (gate, _, lv, looping) = k.morph_audio();
+    assert!(gate && looping && (lv[0] - 0.9 * 0.5).abs() < 1e-5 && lv[1] == 0.0, "{lv:?}");
+    // El cursor persigue el punto: Fast llega antes que Slow.
+    let t = |speed: u8| {
+        k.set_morph(|m| {
+            m.cx = 0.0;
+            m.cy = 0.0;
+            m.x = 1.0;
+            m.y = 1.0;
+            m.speed = speed;
+        });
+        for _ in 0..12 {
+            k.morph_tick(1.0 / 60.0);
+        }
+        k.morph().cx
+    };
+    let (slow, fast) = (t(0), t(2));
+    assert!(fast > 0.9 && slow < 0.25 && fast > slow, "slow {slow} fast {fast}");
 }

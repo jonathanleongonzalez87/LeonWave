@@ -759,8 +759,20 @@ impl LeonWaveApp {
                 self.audio.engine_source(i, src);
             }
         }
+        // Proteus: el cursor persigue su punto; las 4 esquinas suenan según sus pesos.
+        self.ctx.kratos.morph_tick(ctx.input(|i| i.stable_dt));
+        for i in 0..4 {
+            if let Some(src) = self.ctx.kratos.take_mor_src(i) {
+                self.audio.engine_source(4 + i, src);
+            }
+        }
+        let (mg, mp, ml, mlp) = self.ctx.kratos.morph_audio();
+        self.audio.engine_params(1, mg, mp, ml, mlp);
+        if mg {
+            ctx.request_repaint();
+        }
         let (eg, ep, el, elp) = self.ctx.kratos.engine_audio();
-        self.audio.engine_params(eg, ep, el, elp);
+        self.audio.engine_params(0, eg, ep, el, elp);
         if eg || self.ctx.kratos.engine().auto {
             ctx.request_repaint();
         }

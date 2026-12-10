@@ -447,8 +447,46 @@ impl Default for Engine {
     }
 }
 
+// ---- Proteus: morphing de 4 esquinas ----
+
+pub const MOR_NAMES: [&str; 4] = ["A", "B", "C", "D"];
+const MOR_CATS: [&[&str]; 4] = [&["Beast"], &["Foleys", "Cloth & Leather"], &["Beast", "Whooshes"], &["Subs", "Impacts"]];
+const MOR_DEFAULTS: [&str; 4] = ["Deep Monster Growl", "Chirrido de puerta", "Dragon growl", "Sub Down"];
+/// Constante de tiempo (s) con que el cursor alcanza el punto elegido: Slow, Medium, Fast.
+pub const MOR_TAU: [f32; 3] = [1.0, 0.3, 0.06];
+
+/// Pesos bilineales de las 4 esquinas (A arriba-izq, B arriba-der, C abajo-izq, D abajo-der); suman 1.
+pub fn morph_weights(x: f32, y: f32) -> [f32; 4] {
+    let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+    [(1.0 - x) * (1.0 - y), x * (1.0 - y), (1.0 - x) * y, x * y]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Morph {
+    /// Punto elegido y punto actual (el cursor lo persigue a la velocidad elegida), 0..1; y=0 es arriba.
+    pub x: f32,
+    pub y: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub speed: u8,
+    /// Sostener: sigue sonando sin mantener el clic.
+    pub on: bool,
+    pub pressed: bool,
+    pub active: usize,
+}
+
+impl Default for Morph {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, cx: 0.5, cy: 0.5, speed: 1, on: false, pressed: false, active: 0 }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    mor: Morph,
+    mor_layers: [Layer; 4],
+    mor_src: [Option<super::voice::VoiceSrc>; 4],
+    mor_defaults_done: bool,
     eng: Engine,
     eng_layers: [Layer; 4],
     eng_src: [Option<super::voice::VoiceSrc>; 4],
@@ -636,6 +674,27 @@ impl Kratos {
             g.ares_dirty = true;
         }
         for i in 0..4 {
+            let got = match &g.mor_layers[i].rx {
+                Some(rx) => match rx.try_recv() {
+                    Ok(r) => Some(Some(r)),
+                    Err(TryRecvError::Disconnected) => Some(None),
+                    Err(TryRecvError::Empty) => None,
+                },
+                None => None,
+            };
+            if let Some(r) = got {
+                g.mor_layers[i].rx = None;
+                match r {
+                    Some(Ok(a)) => {
+                        g.mor_src[i] = Some(super::voice::VoiceSrc { l: Arc::new(a.l.clone()), r: Arc::new(a.r.clone()), rate: a.rate });
+                        g.mor_layers[i].audio = Some(Arc::new(a));
+                    }
+                    Some(Err(e)) => g.mor_layers[i].error = Some(e),
+                    None => {}
+                }
+            }
+        }
+        for i in 0..4 {
             let got = match &g.eng_layers[i].rx {
                 Some(rx) => match rx.try_recv() {
                     Ok(r) => Some(Some(r)),
@@ -718,9 +777,12 @@ impl Kratos {
         self.lock().module
     }
     pub fn set_module(&self, m: u8) {
-        self.lock().module = m.min(2);
+        self.lock().module = m.min(3);
         if m == 2 {
             self.engine_defaults();
+        }
+        if m == 3 {
+            self.morph_defaults();
         }
     }
 
@@ -797,6 +859,116 @@ impl Kratos {
                 l.mute = false;
             });
         }
+    }
+    // ---- Proteus ----
+    pub fn morph(&self) -> Morph {
+        self.lock().mor
+    }
+    pub fn set_morph(&self, f: impl FnOnce(&mut Morph)) {
+        let mut g = self.lock();
+        f(&mut g.mor);
+        let m = &mut g.mor;
+        m.x = m.x.clamp(0.0, 1.0);
+        m.y = m.y.clamp(0.0, 1.0);
+        m.speed = m.speed.min(2);
+        m.active = m.active.min(3);
+    }
+    /// El cursor persigue el punto elegido con la velocidad Slow/Medium/Fast (`dt` en segundos).
+    pub fn morph_tick(&self, dt: f32) {
+        let mut g = self.lock();
+        let m = &mut g.mor;
+        let k = 1.0 - (-dt.clamp(0.0, 0.2) / MOR_TAU[m.speed.min(2) as usize]).exp();
+        m.cx += (m.x - m.cx) * k;
+        m.cy += (m.y - m.cy) * k;
+    }
+    pub fn mor_layers(&self) -> Vec<LayerView> {
+        self.lock().mor_layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: 0.0, gain: l.gain, mute: l.mute, solo: false, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), full_secs: 0.0, error: l.error.clone() }).collect()
+    }
+    pub fn mor_assets(&self) -> [Option<usize>; 4] {
+        let g = self.lock();
+        std::array::from_fn(|i| g.mor_layers[i].asset)
+    }
+    pub fn set_mor_layer(&self, i: usize, f: impl FnOnce(&mut Layer)) {
+        if i < 4 {
+            let mut g = self.lock();
+            f(&mut g.mor_layers[i]);
+            g.mor_layers[i].gain = g.mor_layers[i].gain.clamp(0.0, 1.0);
+        }
+    }
+    pub fn assign_mor(&self, i: usize, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        if i >= 4 {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l, false)));
+        });
+        let l = &mut g.mor_layers[i];
+        l.asset = Some(idx);
+        l.name = a.name.clone();
+        l.audio = None;
+        l.error = None;
+        l.rx = Some(rx);
+    }
+    pub fn clear_mor(&self, i: usize) {
+        if i < 4 {
+            let mut g = self.lock();
+            let l = &mut g.mor_layers[i];
+            l.asset = None;
+            l.name.clear();
+            l.audio = None;
+            l.rx = None;
+            l.error = None;
+        }
+    }
+    pub fn randomize_morph(&self) {
+        let picks: Vec<Option<usize>> = {
+            let g = self.lock();
+            (0..4)
+                .map(|i| {
+                    let pool: Vec<usize> = g.assets.iter().enumerate().filter(|(_, a)| MOR_CATS[i].contains(&a.category.as_str())).map(|(k, _)| k).collect();
+                    if pool.is_empty() { None } else { Some(pool[(rand_u64() % pool.len() as u64) as usize]) }
+                })
+                .collect()
+        };
+        for (i, p) in picks.into_iter().enumerate() {
+            if let Some(idx) = p {
+                self.assign_mor(i, idx);
+            }
+        }
+    }
+    fn morph_defaults(&self) {
+        let picks: Vec<Option<usize>> = {
+            let mut g = self.lock();
+            if g.mor_defaults_done || g.assets.is_empty() {
+                return;
+            }
+            g.mor_defaults_done = true;
+            MOR_DEFAULTS.iter().map(|n| g.assets.iter().position(|a| a.name.eq_ignore_ascii_case(n))).collect()
+        };
+        for (i, p) in picks.into_iter().enumerate() {
+            if let Some(idx) = p {
+                self.assign_mor(i, idx);
+            }
+        }
+    }
+    /// Parámetros para el motor de audio: (suena, pitch, nivel por esquina, bucle). Potencia constante: √peso.
+    pub fn morph_audio(&self) -> (bool, [f32; 4], [f32; 4], bool) {
+        let g = self.lock();
+        let w = morph_weights(g.mor.cx, g.mor.cy);
+        let level = std::array::from_fn(|i| if g.mor_layers[i].mute || g.mor_layers[i].audio.is_none() { 0.0 } else { g.mor_layers[i].gain * w[i].sqrt() });
+        (g.mor.on || g.mor.pressed, [0.0; 4], level, true)
+    }
+    #[cfg(test)]
+    pub fn test_set_mor_audio(&self, i: usize, a: LayerAudio) {
+        let mut g = self.lock();
+        g.mor_layers[i].name = "prueba".into();
+        g.mor_layers[i].audio = Some(Arc::new(a));
+    }
+    pub fn take_mor_src(&self, i: usize) -> Option<super::voice::VoiceSrc> {
+        self.lock().mor_src.get_mut(i).and_then(|s| s.take())
     }
     /// La primera vez que se abre el módulo arma el motor con sonidos de la biblioteca (si están).
     fn engine_defaults(&self) {

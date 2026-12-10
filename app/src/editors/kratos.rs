@@ -40,7 +40,7 @@ impl Editor for KratosEditor {
         p.text(pos2(head.min.x + 84.0, head.center().y + 1.0), Align2::LEFT_CENTER, "SUITE v1.0 · diseño sonoro", FontId::proportional(10.0), MUTED);
         let mut x = head.max.x - 12.0;
         let module = kr.module();
-        for (name, idx) in [("HEPHAESTUS", Some(2u8)), ("PROTEUS", None), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
+        for (name, idx) in [("HEPHAESTUS", Some(2u8)), ("PROTEUS", Some(3u8)), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
             let on = idx == Some(module);
             let g = p.layout_no_wrap(name.to_string(), FontId::proportional(10.5), if on { FIRE } else { MUTED });
             x -= g.size().x;
@@ -69,7 +69,7 @@ impl Editor for KratosEditor {
         let (total, scanning, root, cats, cur_cat, mut query, err) = kr.view(|v| (v.assets().len(), v.scanning(), v.root().map(|r| r.to_string_lossy().to_string()), v.categories(), v.category().map(|s| s.to_string()), v.query().to_string(), v.error().map(|s| s.to_string())));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(side.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-side"));
         sui.set_clip_rect(side);
-        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else if module == 2 { "HEPHAESTUS ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
+        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else if module == 2 { "HEPHAESTUS ARMORY" } else if module == 3 { "PROTEUS ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
         sui.add_space(4.0);
         let r = sui.add(egui::TextEdit::singleline(&mut query).hint_text("Buscar…").desired_width(side.width() - 20.0));
         if r.changed() {
@@ -124,8 +124,8 @@ impl Editor for KratosEditor {
 
         let filtered = kr.view(|v| v.filtered());
         let sel = kr.view(|v| v.selected());
-        let layer_assets = if module == 2 { kr.eng_assets() } else { kr.layer_assets() };
-        let active_layer = if module == 2 { kr.engine().active } else { kr.layer_active() };
+        let layer_assets = if module == 3 { kr.mor_assets() } else if module == 2 { kr.eng_assets() } else { kr.layer_assets() };
+        let active_layer = if module == 3 { kr.morph().active } else if module == 2 { kr.engine().active } else { kr.layer_active() };
         let mut lui = ui.new_child(UiBuilder::new().max_rect(list.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-list"));
         lui.set_clip_rect(list);
         if scanning {
@@ -156,7 +156,9 @@ impl Editor for KratosEditor {
                 let (rate_txt, col) = (format!("{:.1} kHz", a.rate as f32 / 1000.0), if a.low_quality() { theme::AMBER } else { MUTED });
                 pt.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, rate_txt, FontId::proportional(10.5), col);
                 if resp.clicked() {
-                    if module == 2 {
+                    if module == 3 {
+                        kr.assign_mor(active_layer, idx);
+                    } else if module == 2 {
                         kr.assign_eng(active_layer, idx);
                     } else if module == 1 {
                         kr.assign_layer(active_layer, idx);
@@ -170,6 +172,10 @@ impl Editor for KratosEditor {
             }
         });
 
+        if module == 3 {
+            proteus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
+            return;
+        }
         if module == 2 {
             hephaestus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
             return;
@@ -773,5 +779,182 @@ fn hephaestus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos:
         p.rect_filled(Rect::from_center_size(gs.center(), vec2(gs.width(), 3.0)), CornerRadius::same(2), LINE);
         p.rect_filled(Rect::from_min_size(pos2(gs.min.x, gs.center().y - 1.5), vec2(cv.gain * gs.width(), 3.0)), CornerRadius::same(2), FIRE);
         p.circle_filled(pos2(gs.min.x + cv.gain * gs.width(), gs.center().y), 4.0, Color32::WHITE);
+    }
+}
+
+/// Proteus: pad de morphing de 4 esquinas; cada esquina lleva un sonido real y la posición los mezcla.
+fn proteus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kratos, area: Rect) {
+    use crate::core::kratos::{morph_weights, MOR_NAMES};
+    let p = ui.painter_at(area);
+    let mono = FontId::monospace(9.5);
+    let ink = Color32::from_rgb(0x0A, 0x0A, 0x0B);
+    let m = kr.morph();
+    let chs = kr.mor_layers();
+    let ready = chs.iter().any(|c| c.secs > 0.0);
+    // Fila superior: sostener, aleatorio, captura y envío a la sesión.
+    let capturing = kr.capturing();
+    let mut x = area.min.x;
+    let mut btn = |ui: &mut egui::Ui, id: &str, label: String, on: bool, primary: bool, tip: &str| -> bool {
+        let g = p.layout_no_wrap(label, FontId::proportional(10.5), if primary || on { if primary { ink } else { FIRE } } else { TEXT });
+        let r = Rect::from_min_size(pos2(x, area.min.y), vec2(g.size().x + 20.0, 22.0));
+        let resp = ui.interact(r, ui.id().with(id), Sense::click());
+        p.rect_filled(r, CornerRadius::same(5), if primary { if resp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE } } else if on { theme::orange_a(0.25) } else { ink });
+        if !primary {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, if on { FIRE } else if resp.hovered() { TEXT } else { LINE }), egui::StrokeKind::Inside);
+        }
+        let col = if primary { ink } else if on { FIRE } else { TEXT };
+        p.galley(pos2(r.min.x + 10.0, r.center().y - g.size().y / 2.0), g, col);
+        x = r.max.x + 6.0;
+        resp.on_hover_text(tip).clicked()
+    };
+    if btn(ui, "mor-hold", if m.on { "■ SOSTENIDO".into() } else { "▶ SOSTENER".into() }, m.on, ready && !m.on, "Sigue sonando sin mantener el clic: mueve el cursor libremente") {
+        kr.set_morph(|m| m.on = !m.on);
+    }
+    if btn(ui, "mor-rand", "RANDOM".into(), false, false, "Elige un sonido al azar para cada esquina") {
+        kr.randomize_morph();
+    }
+    if btn(ui, "mor-cap", if capturing { "■ FIN".into() } else { "● CAPTURAR".into() }, capturing, false, "Graba lo que suena para añadirlo a la sesión") {
+        kr.request_capture(!capturing);
+    }
+    if let Some(secs) = kr.captured_secs() {
+        if !capturing && btn(ui, "mor-send", format!("+ SESIÓN ({secs:.1} s)"), false, true, "Añade lo capturado a la Multipista como un clip en el cabezal") {
+            cx.invoke("core.kratos.add_capture", json!({}));
+        }
+    }
+    p.text(pos2(area.max.x, area.min.y + 11.0), Align2::RIGHT_CENTER, "PROTEUS · 4-WAY SHIFTER", mono.clone(), MUTED);
+
+    let top = area.min.y + 30.0;
+    let pw = (area.width() * 0.46).clamp(170.0, 300.0);
+    let left = Rect::from_min_max(pos2(area.min.x, top), pos2(area.min.x + pw, area.max.y));
+    let right = Rect::from_min_max(pos2(left.max.x + 12.0, top), area.max);
+
+    // ---- Pad de morphing ----
+    p.text(pos2(left.min.x, left.min.y + 5.0), Align2::LEFT_CENTER, "PROTEUS MORPH PAD", FontId::proportional(10.5), Color32::WHITE);
+    let pad = Rect::from_min_max(pos2(left.min.x, left.min.y + 16.0), pos2(left.max.x, left.max.y - 28.0));
+    p.rect_filled(pad, CornerRadius::same(10), ink);
+    let pc = p.with_clip_rect(pad);
+    let mut gx = pad.min.x + 24.0;
+    while gx < pad.max.x {
+        pc.line_segment([pos2(gx, pad.min.y), pos2(gx, pad.max.y)], Stroke::new(1.0, Color32::from_white_alpha(10)));
+        gx += 24.0;
+    }
+    let mut gy = pad.min.y + 24.0;
+    while gy < pad.max.y {
+        pc.line_segment([pos2(pad.min.x, gy), pos2(pad.max.x, gy)], Stroke::new(1.0, Color32::from_white_alpha(10)));
+        gy += 24.0;
+    }
+    pc.rect_stroke(pad, CornerRadius::same(10), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let w = morph_weights(m.cx, m.cy);
+    let corner_name = |i: usize| -> String {
+        let n = &chs[i].name;
+        format!("{}: {}", MOR_NAMES[i], if n.is_empty() { "—".to_string() } else { n.to_uppercase() })
+    };
+    let pos = [(pad.min + vec2(10.0, 10.0), Align2::LEFT_TOP), (pos2(pad.max.x - 10.0, pad.min.y + 10.0), Align2::RIGHT_TOP), (pos2(pad.min.x + 10.0, pad.max.y - 10.0), Align2::LEFT_BOTTOM), (pad.max - vec2(10.0, 10.0), Align2::RIGHT_BOTTOM)];
+    for i in 0..4 {
+        let col = if m.active == i { FIRE } else { theme::with_a(TEXT, 0.35 + 0.65 * w[i]) };
+        pc.text(pos[i].0, pos[i].1, corner_name(i), FontId::monospace(9.0), col);
+    }
+    let presp = ui.interact(pad, ui.id().with("mor-pad"), Sense::click_and_drag());
+    let pressed = presp.is_pointer_button_down_on();
+    if pressed {
+        if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
+            let (nx, ny) = (((pt.x - pad.min.x) / pad.width()).clamp(0.0, 1.0), ((pt.y - pad.min.y) / pad.height()).clamp(0.0, 1.0));
+            kr.set_morph(|m| {
+                m.x = nx;
+                m.y = ny;
+            });
+        }
+    }
+    if pressed != m.pressed {
+        kr.set_morph(|m| m.pressed = pressed && ready);
+    }
+    // Punto elegido (anillo) y cursor (persigue al punto según la velocidad).
+    let target = pos2(pad.min.x + m.x * pad.width(), pad.min.y + m.y * pad.height());
+    let cur = pos2(pad.min.x + m.cx * pad.width(), pad.min.y + m.cy * pad.height());
+    pc.circle_stroke(target, 6.0, Stroke::new(1.0, theme::orange_a(0.45)));
+    pc.line_segment([target, cur], Stroke::new(1.0, theme::orange_a(0.25)));
+    let live = m.on || m.pressed;
+    pc.circle_filled(cur, if live { 14.0 } else { 10.0 }, theme::orange_a(if live { 0.30 } else { 0.12 }));
+    pc.circle_filled(cur, 8.0, FIRE);
+    pc.circle_stroke(cur, 8.0, Stroke::new(2.0, Color32::WHITE));
+    if !ready {
+        pc.text(pad.center(), Align2::CENTER_CENTER, "Elige un sonido para cada esquina", mono.clone(), MUTED);
+    }
+    // Velocidad del cursor.
+    let bw = (left.width() - 12.0) / 3.0;
+    for (k, label) in ["Slow", "Medium", "Fast"].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(left.min.x + k as f32 * (bw + 6.0), left.max.y - 22.0), vec2(bw, 20.0));
+        let resp = ui.interact(r, ui.id().with(("mor-speed", k)), Sense::click());
+        let on = m.speed as usize == k;
+        p.rect_filled(r, CornerRadius::same(5), if on { FIRE } else { ink });
+        if !on {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, if resp.hovered() { TEXT } else { LINE }), egui::StrokeKind::Inside);
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(10.0), if on { ink } else { MUTED });
+        if resp.on_hover_text("Qué tan rápido persigue el cursor al punto elegido").clicked() {
+            kr.set_morph(|m| m.speed = k as u8);
+        }
+    }
+
+    // ---- Derecha: visualizador radial y esquinas ----
+    p.text(pos2(right.min.x, right.min.y + 5.0), Align2::LEFT_CENTER, "METAMORPHOSIS", FontId::proportional(10.5), Color32::WHITE);
+    p.text(pos2(right.max.x, right.min.y + 5.0), Align2::RIGHT_CENTER, if live { "EN VIVO" } else { "EN ESPERA" }, mono.clone(), if live { FIRE } else { MUTED });
+    let cards_h = 2.0 * 44.0 + 6.0;
+    let rad_h = (right.height() - 16.0 - cards_h - 8.0).clamp(50.0, 150.0);
+    let rc = pos2(right.center().x, right.min.y + 16.0 + rad_h / 2.0);
+    let base = rad_h / 2.0 - 8.0;
+    let t = ui.input(|i| i.time) as f32;
+    let energy: f32 = (0..4).map(|i| if chs[i].secs > 0.0 && !chs[i].mute { chs[i].gain * w[i].sqrt() } else { 0.0 }).sum::<f32>() * if live { 1.0 } else { 0.18 };
+    let ring = |amp: f32, k1: f32, k2: f32, ph: f32, r0: f32| -> Vec<egui::Pos2> {
+        (0..=96).map(|i| {
+            let a = i as f32 / 96.0 * std::f32::consts::TAU;
+            let r = r0 + (a * k1 + ph).sin() * amp + (a * k2 - ph).cos() * amp * 0.6;
+            rc + vec2(a.cos(), a.sin()) * r.max(2.0)
+        }).collect()
+    };
+    p.add(egui::Shape::closed_line(ring(base * 0.14 * (0.3 + energy), 4.0 + m.cx * 8.0, 11.0, t * 2.0, base), Stroke::new(2.0, FIRE)));
+    p.add(egui::Shape::closed_line(ring(base * 0.12 * (0.3 + energy), 3.0 + m.cy * 5.0, 5.0, t * 2.6, base * 0.62), Stroke::new(1.5, Color32::from_rgb(0xD9, 0xD9, 0xD9))));
+    // Cuatro esquinas (2 × 2): nombre, nivel, ✕ y activar.
+    let cy0 = right.max.y - cards_h;
+    let cw = (right.width() - 6.0) / 2.0;
+    for i in 0..4 {
+        let r = Rect::from_min_size(pos2(right.min.x + (i % 2) as f32 * (cw + 6.0), cy0 + (i / 2) as f32 * 50.0), vec2(cw, 44.0));
+        let act = m.active == i;
+        let cv = &chs[i];
+        p.rect_filled(r, CornerRadius::same(7), ink);
+        p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0, if act { theme::orange_a(0.65) } else { LINE }), egui::StrokeKind::Inside);
+        if ui.interact(r, ui.id().with(("mor-ch", i)), Sense::click()).on_hover_text("Elige la esquina y luego un sonido de la lista").clicked() {
+            kr.set_morph(|m| m.active = i);
+        }
+        p.text(pos2(r.min.x + 8.0, r.min.y + 11.0), Align2::LEFT_CENTER, format!("{} · {:.0}%", MOR_NAMES[i], w[i] * 100.0), FontId::monospace(9.0), if cv.mute { MUTED } else { Color32::WHITE });
+        let dotc = pos2(r.max.x - 10.0, r.min.y + 11.0);
+        let dresp = ui.interact(Rect::from_center_size(dotc, vec2(14.0, 14.0)), ui.id().with(("mor-by", i)), Sense::click());
+        p.circle_filled(dotc, 4.0, if cv.mute { MUTED } else { FIRE });
+        if dresp.on_hover_text("Activar / silenciar la esquina").clicked() {
+            kr.set_mor_layer(i, |l| l.mute = !l.mute);
+        }
+        if !cv.name.is_empty() || cv.loading {
+            let xc = pos2(r.max.x - 26.0, r.min.y + 11.0);
+            let xr = ui.interact(Rect::from_center_size(xc, vec2(14.0, 14.0)), ui.id().with(("mor-x", i)), Sense::click());
+            let col = if xr.hovered() { theme::RED } else { MUTED };
+            p.line_segment([xc + vec2(-3.0, -3.0), xc + vec2(3.0, 3.0)], Stroke::new(1.5, col));
+            p.line_segment([xc + vec2(-3.0, 3.0), xc + vec2(3.0, -3.0)], Stroke::new(1.5, col));
+            if xr.on_hover_text("Quitar el sonido de la esquina").clicked() {
+                kr.clear_mor(i);
+            }
+        }
+        let nm = if let Some(e) = &cv.error { e.clone() } else if cv.loading { "cargando…".into() } else if cv.name.is_empty() { "— sin sonido —".into() } else { cv.name.clone() };
+        p.with_clip_rect(r.shrink2(vec2(4.0, 0.0))).text(pos2(r.min.x + 8.0, r.min.y + 24.0), Align2::LEFT_CENTER, nm, FontId::proportional(10.0), if cv.error.is_some() { theme::RED } else { MUTED });
+        let gs = Rect::from_min_size(pos2(r.min.x + 8.0, r.max.y - 9.0), vec2(r.width() - 16.0, 6.0));
+        let gresp = ui.interact(gs.expand2(vec2(0.0, 3.0)), ui.id().with(("mor-g", i)), Sense::click_and_drag());
+        if gresp.dragged() || gresp.clicked() {
+            if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+                let v = ((pp.x - gs.min.x) / gs.width()).clamp(0.0, 1.0);
+                kr.set_mor_layer(i, |l| l.gain = v);
+            }
+        }
+        p.rect_filled(Rect::from_center_size(gs.center(), vec2(gs.width(), 3.0)), CornerRadius::same(2), LINE);
+        p.rect_filled(Rect::from_min_size(pos2(gs.min.x, gs.center().y - 1.5), vec2(cv.gain * gs.width(), 3.0)), CornerRadius::same(2), FIRE);
+        p.circle_filled(pos2(gs.min.x + cv.gain * gs.width(), gs.center().y), 3.5, Color32::WHITE);
     }
 }

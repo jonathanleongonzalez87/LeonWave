@@ -117,12 +117,13 @@ struct Shared {
     voice_src: Mutex<Option<super::voice::VoiceSrc>>,
     /// Captura de la salida de la voz (para guardar la interpretación).
     /// Motor de Hephaestus: 4 canales con muestra propia, pitch y nivel en vivo.
-    eng_gate: AtomicBool,
-    eng_loop: AtomicBool,
-    eng_pitch: [AtomicU32; 4],
-    eng_level: [AtomicU32; 4],
+    /// Grupos de 4 voces: 0 = motor (Hephaestus), 1 = morphing (Proteus).
+    eng_gate: [AtomicBool; 2],
+    eng_loop: [AtomicBool; 2],
+    eng_pitch: [AtomicU32; 8],
+    eng_level: [AtomicU32; 8],
     eng_new: AtomicU32,
-    eng_src: Mutex<[Option<super::voice::VoiceSrc>; 4]>,
+    eng_src: Mutex<[Option<super::voice::VoiceSrc>; 8]>,
     cap_on: AtomicBool,
     cap: Mutex<Vec<(f32, f32)>>,
 }
@@ -237,19 +238,21 @@ impl AudioEngine {
         }
     }
     pub fn engine_source(&self, i: usize, src: super::voice::VoiceSrc) {
-        if i < 4 {
+        if i < 8 {
             if let Ok(mut s) = self.shared.eng_src.lock() {
                 s[i] = Some(src);
                 self.shared.eng_new.fetch_or(1 << i, Ordering::Relaxed);
             }
         }
     }
-    pub fn engine_params(&self, gate: bool, pitch: [f32; 4], level: [f32; 4], looping: bool) {
-        self.shared.eng_gate.store(gate, Ordering::Relaxed);
-        self.shared.eng_loop.store(looping, Ordering::Relaxed);
+    /// Parámetros de un grupo de 4 voces (`group` 0 = motor, 1 = morphing).
+    pub fn engine_params(&self, group: usize, gate: bool, pitch: [f32; 4], level: [f32; 4], looping: bool) {
+        let g = group.min(1);
+        self.shared.eng_gate[g].store(gate, Ordering::Relaxed);
+        self.shared.eng_loop[g].store(looping, Ordering::Relaxed);
         for i in 0..4 {
-            self.shared.eng_pitch[i].store(pitch[i].to_bits(), Ordering::Relaxed);
-            self.shared.eng_level[i].store(level[i].to_bits(), Ordering::Relaxed);
+            self.shared.eng_pitch[g * 4 + i].store(pitch[i].to_bits(), Ordering::Relaxed);
+            self.shared.eng_level[g * 4 + i].store(level[i].to_bits(), Ordering::Relaxed);
         }
     }
     pub fn voice_params(&self, gate: bool, pitch_st: f32, level: f32, tex_x: f32, tex_y: f32) {
@@ -316,7 +319,7 @@ where
     let (mut seen_n, mut seen_a, mut last_beat) = (0u32, 0u32, i64::MIN);
     let (mut click_left, mut click_len, mut click_freq, mut click_phase) = (0usize, 1usize, 1000.0f32, 0.0f32);
     let mut voice = super::voice::Voice::default();
-    let mut eng: [super::voice::Voice; 4] = Default::default();
+    let mut eng: [super::voice::Voice; 8] = Default::default();
     device
         .build_output_stream(
             cfg,
@@ -346,7 +349,7 @@ where
                 let nm = shared.eng_new.load(Ordering::Relaxed);
                 if nm != 0 {
                     if let Ok(mut s) = shared.eng_src.try_lock() {
-                        for i in 0..4 {
+                        for i in 0..8 {
                             if nm & (1 << i) != 0 {
                                 if let Some(src) = s[i].take() {
                                     eng[i].set_source(src);
@@ -356,10 +359,11 @@ where
                         shared.eng_new.fetch_and(!nm, Ordering::Relaxed);
                     }
                 }
-                let (eg, elp) = (shared.eng_gate.load(Ordering::Relaxed), shared.eng_loop.load(Ordering::Relaxed));
-                let ep: [f32; 4] = std::array::from_fn(|i| f32::from_bits(shared.eng_pitch[i].load(Ordering::Relaxed)));
-                let el: [f32; 4] = std::array::from_fn(|i| f32::from_bits(shared.eng_level[i].load(Ordering::Relaxed)));
-                let eng_live = eg || eng.iter().any(|v| v.is_active());
+                let eg: [bool; 2] = std::array::from_fn(|g| shared.eng_gate[g].load(Ordering::Relaxed));
+                let elp: [bool; 2] = std::array::from_fn(|g| shared.eng_loop[g].load(Ordering::Relaxed));
+                let ep: [f32; 8] = std::array::from_fn(|i| f32::from_bits(shared.eng_pitch[i].load(Ordering::Relaxed)));
+                let el: [f32; 8] = std::array::from_fn(|i| f32::from_bits(shared.eng_level[i].load(Ordering::Relaxed)));
+                let eng_live = eg[0] || eg[1] || eng.iter().any(|v| v.is_active());
                 let voice_live = voice.has_source() && (vp.gate || voice.is_active());
                 let mut cap = if shared.cap_on.load(Ordering::Relaxed) { shared.cap.try_lock().ok() } else { None };
                 let (nn, na) = (shared.click_n.load(Ordering::Relaxed), shared.click_accent.load(Ordering::Relaxed));
@@ -416,8 +420,8 @@ where
                     }
                     let (mut vl, mut vr) = if voice_live { voice.next(&vp, rate) } else { (0.0, 0.0) };
                     if eng_live {
-                        for i in 0..4 {
-                            let pr = super::voice::VoiceParams { gate: eg, pitch_st: ep[i], level: el[i], tex_x: 0.0, tex_y: 0.0, looping: elp };
+                        for i in 0..8 {
+                            let pr = super::voice::VoiceParams { gate: eg[i / 4], pitch_st: ep[i], level: el[i], tex_x: 0.0, tex_y: 0.0, looping: elp[i / 4] };
                             let (a, b) = eng[i].next(&pr, rate);
                             vl += a;
                             vr += b;
