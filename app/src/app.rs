@@ -1480,7 +1480,7 @@ impl LeonWaveApp {
             EditMode::NonDestructive => {
                 let (l, r) = dsp::mixdown(&self.project);
                 self.mix_dirty = false;
-                Some(PlayBuf { l: Arc::new(l), r: Arc::new(r), sr: SESSION_RATE, gain: 1.0 })
+                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 })
             }
         }
     }

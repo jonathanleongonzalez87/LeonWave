@@ -13,6 +13,7 @@ pub mod history;
 pub mod meters;
 pub mod modules;
 pub mod project;
+pub mod samples;
 pub mod registry;
 pub mod session;
 pub mod synth;
