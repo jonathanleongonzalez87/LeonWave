@@ -410,6 +410,8 @@ const ENG_RANGE_ST: [f32; 4] = [12.0, 9.0, 19.0, 7.0];
 const ENG_IDLE_LEVEL: [f32; 4] = [0.55, 0.7, 0.0, 0.8];
 /// Curva de respuesta de las RPM (la misma del diseño: norm^1.35).
 pub const ENG_CURVE: f32 = 1.35;
+/// Categorías de donde sale cada canal al randomizar el motor.
+const ENG_CATS: [&[&str]; 4] = [&["Foleys", "Ambients"], &["Beast", "Impacts", "Foleys"], &["Risers", "Whooshes"], &["Subs", "Impacts"]];
 /// Nombres de la biblioteca que se prueban para armar el motor la primera vez.
 const ENG_DEFAULTS: [&str; 4] = ["Mechanical Motor", "Big motor", "Motor brake sound", "Sub Down"];
 
@@ -772,6 +774,28 @@ impl Kratos {
             l.audio = None;
             l.rx = None;
             l.error = None;
+        }
+    }
+    /// Elige un sonido al azar para cada canal del motor, con niveles nuevos (no toca las RPM ni el encendido).
+    pub fn randomize_engine(&self) {
+        let picks: Vec<Option<usize>> = {
+            let g = self.lock();
+            (0..4)
+                .map(|i| {
+                    let pool: Vec<usize> = g.assets.iter().enumerate().filter(|(_, a)| ENG_CATS[i].contains(&a.category.as_str())).map(|(k, _)| k).collect();
+                    if pool.is_empty() { None } else { Some(pool[(rand_u64() % pool.len() as u64) as usize]) }
+                })
+                .collect()
+        };
+        for (i, p) in picks.into_iter().enumerate() {
+            if let Some(idx) = p {
+                self.assign_eng(i, idx);
+            }
+            let gain = 0.65 + (rand_u64() % 1000) as f32 / 1000.0 * 0.3;
+            self.set_eng_layer(i, |l| {
+                l.gain = gain;
+                l.mute = false;
+            });
         }
     }
     /// La primera vez que se abre el módulo arma el motor con sonidos de la biblioteca (si están).

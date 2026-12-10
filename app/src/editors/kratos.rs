@@ -590,6 +590,14 @@ fn hephaestus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos:
         }
         x = r.max.x + 6.0;
     }
+    let rr = Rect::from_min_size(pos2(x + 6.0, area.min.y), vec2(72.0, 22.0));
+    let rresp = ui.interact(rr, ui.id().with("eng-random"), Sense::click());
+    p.rect_filled(rr, CornerRadius::same(5), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.rect_stroke(rr, CornerRadius::same(5), Stroke::new(1.0, if rresp.hovered() { FIRE } else { LINE }), egui::StrokeKind::Inside);
+    p.text(rr.center(), Align2::CENTER_CENTER, "RANDOM", FontId::monospace(10.0), TEXT);
+    if rresp.on_hover_text("Elige un sonido al azar para cada canal del motor").clicked() {
+        kr.randomize_engine();
+    }
     p.text(pos2(area.max.x, area.min.y + 11.0), Align2::RIGHT_CENTER, "HEPHAESTUS FORGE: MOTOR + TURBINA", mono.clone(), MUTED);
 
     let top = area.min.y + 30.0;

@@ -1389,3 +1389,12 @@ fn la_voz_cambia_de_pitch_sin_escalones() {
     let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
     assert!(jump < 0.5, "salto brusco al cambiar el pitch: {jump}");
 }
+
+#[test]
+fn hephaestus_random_sin_biblioteca_no_rompe_y_deja_niveles_validos() {
+    let k = crate::core::kratos::Kratos::default();
+    k.randomize_engine();
+    for l in k.eng_layers() {
+        assert!(l.name.is_empty() && (0.6..=1.0).contains(&l.gain) && !l.mute);
+    }
+}
