@@ -506,7 +506,9 @@ fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Krato
         if !lv.name.is_empty() || lv.loading {
             let xb = Rect::from_min_size(pos2(r.max.x - 18.0, r.min.y + 3.0), vec2(15.0, 15.0));
             let xr = ui.interact(xb, ui.id().with(("ares-clear", i)), Sense::click());
-            p.text(xb.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(10.0), if xr.hovered() { theme::RED } else { MUTED });
+            let (xc, xcol) = (xb.center(), if xr.hovered() { theme::RED } else { MUTED });
+            p.line_segment([xc + vec2(-3.5, -3.5), xc + vec2(3.5, 3.5)], Stroke::new(1.5, xcol));
+            p.line_segment([xc + vec2(-3.5, 3.5), xc + vec2(3.5, -3.5)], Stroke::new(1.5, xcol));
             if xr.on_hover_text("Quitar el sonido de esta capa").clicked() {
                 kr.clear_layer(i);
             }

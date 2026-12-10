@@ -328,6 +328,15 @@ impl Addon for MultitrackModule {
                     }
                     format!("{}: paneo {:.0}", t.name, v)
                 }
+                "color" => {
+                    let arr = a.get("value").and_then(|v| v.as_array()).ok_or("falta el color [r,g,b]")?;
+                    let c: Vec<u8> = arr.iter().filter_map(|x| x.as_u64().filter(|n| *n <= 255).map(|n| n as u8)).collect();
+                    if c.len() != 3 || arr.len() != 3 {
+                        return Err("color inválido: se esperan 3 valores 0–255".into());
+                    }
+                    t.color = [c[0], c[1], c[2]];
+                    format!("{}: color cambiado", t.name)
+                }
                 "name" => {
                     t.name = s(a, "value").ok_or("falta valor")?.to_string();
                     format!("Pista renombrada: {}", t.name)

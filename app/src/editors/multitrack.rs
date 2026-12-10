@@ -574,7 +574,50 @@ impl Editor for MultitrackEditor {
             if hresp.clicked() {
                 cx.ctx.selected_track = Some(t.id);
             }
-            ph.circle_filled(pos2(hr.min.x + 14.0, hr.min.y + 16.0), 5.0, t.color32());
+            // Círculo de color: clic abre la paleta para elegir otro color de pista.
+            let dot = Rect::from_center_size(pos2(hr.min.x + 14.0, hr.min.y + 16.0), vec2(16.0, 16.0));
+            let dresp = ui.interact(dot, ui.id().with(("trk-color", t.id)), Sense::click()).on_hover_text("Cambiar el color de la pista");
+            ph.circle_filled(dot.center(), if dresp.hovered() { 6.5 } else { 5.0 }, t.color32());
+            if dresp.hovered() {
+                ph.circle_stroke(dot.center(), 8.0, Stroke::new(1.0, theme::cream_a(0.4)));
+            }
+            let pop_id = egui::Id::new("trk-color-pop");
+            if dresp.clicked() {
+                let open: Option<u32> = ui.ctx().data(|d| d.get_temp(pop_id));
+                ui.ctx().data_mut(|d| if open == Some(t.id) { d.remove::<u32>(pop_id) } else { d.insert_temp(pop_id, t.id) });
+            }
+            if ui.ctx().data(|d| d.get_temp::<u32>(pop_id)) == Some(t.id) {
+                let mut chosen: Option<[u8; 3]> = None;
+                let area = egui::Area::new(egui::Id::new(("trk-color-area", t.id))).order(egui::Order::Foreground).fixed_pos(pos2(dot.min.x - 4.0, dot.max.y + 4.0)).show(ui.ctx(), |ui| {
+                    egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.18))).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                        ui.label(egui::RichText::new("COLOR DE LA PISTA").size(9.5).color(theme::GRAY300));
+                        ui.add_space(4.0);
+                        let (sz, gap) = (20.0, 5.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(8.0 * sz + 7.0 * gap, 4.0 * sz + 3.0 * gap), Sense::hover());
+                        for (k, c) in crate::core::project::TRACK_COLORS.iter().enumerate() {
+                            let (col, row) = ((k % 8) as f32, (k / 8) as f32);
+                            let r = Rect::from_min_size(rect.min + vec2(col * (sz + gap), row * (sz + gap)), vec2(sz, sz));
+                            let resp = ui.interact(r, ui.id().with(("swatch", k)), Sense::click());
+                            let cc = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                            ui.painter().rect_filled(r, CornerRadius::same(5), cc);
+                            if *c == t.color {
+                                ui.painter().rect_stroke(r.expand(2.0), CornerRadius::same(6), Stroke::new(2.0, theme::CREAM), egui::StrokeKind::Outside);
+                            } else if resp.hovered() {
+                                ui.painter().rect_stroke(r.expand(1.5), CornerRadius::same(6), Stroke::new(1.5, theme::cream_a(0.7)), egui::StrokeKind::Outside);
+                            }
+                            if resp.clicked() {
+                                chosen = Some(*c);
+                            }
+                        }
+                    });
+                });
+                if let Some(c) = chosen {
+                    cx.invoke("core.mt.set_track", json!({"track": t.id, "field": "color", "value": c}));
+                    ui.ctx().data_mut(|d| d.remove::<u32>(pop_id));
+                } else if ui.input(|i| i.pointer.any_pressed()) && !dresp.hovered() && ui.input(|i| i.pointer.interact_pos()).map(|p| !area.response.rect.contains(p)).unwrap_or(true) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.ctx().data_mut(|d| d.remove::<u32>(pop_id));
+                }
+            }
             let pt = ph.with_clip_rect(Rect::from_min_max(hr.min, pos2(hr.max.x - 80.0, hr.max.y)).intersect(left));
             pt.text(pos2(hr.min.x + 26.0, hr.min.y + 16.0), Align2::LEFT_CENTER, format!("P{} · {}", ti + 1, t.name), FontId::proportional(12.0), theme::CREAM);
             let bx = hr.max.x - 8.0 - 3.0 * 22.0;

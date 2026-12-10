@@ -1313,3 +1313,24 @@ fn la_sesion_guarda_y_recupera_la_disposicion_de_paneles() {
         _ => panic!("la sala debía ser dividida"),
     }
 }
+
+#[test]
+fn el_color_de_la_pista_se_cambia_con_un_operador_validado() {
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    let tid = p.tracks[0].id;
+    let nuevo = crate::core::project::TRACK_COLORS[10];
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "color", "value": nuevo})).unwrap();
+    assert_eq!(p.tracks[0].color, nuevo);
+    // Valores inválidos se rechazan y no cambian nada.
+    for bad in [json!([1, 2]), json!([1, 2, 300]), json!("rojo"), json!([1, 2, 3, 4])] {
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "color", "value": bad})).is_err());
+    }
+    assert_eq!(p.tracks[0].color, nuevo);
+    // La paleta es amplia y sin repetidos.
+    let mut u = crate::core::project::TRACK_COLORS.to_vec();
+    u.sort();
+    u.dedup();
+    assert_eq!(u.len(), 32);
+}
