@@ -178,6 +178,12 @@ impl Editor for KratosEditor {
             }
         });
 
+        let mut detail = detail;
+        if (1..=4).contains(&module) {
+            let bar = Rect::from_min_size(detail.min + vec2(12.0, 6.0), vec2(detail.width() - 24.0, 24.0));
+            presets_bar(ui, cx, &kr, module, bar);
+            detail.min.y += 30.0;
+        }
         if module == 4 {
             tartarus_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
             return;
@@ -1201,4 +1207,43 @@ fn tartarus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::K
             p.text(wv.center(), Align2::CENTER_CENTER, "Pulsa UNLEASH TITAN ROAR para procesar la voz", FontId::proportional(10.5), MUTED);
         }
     }
+}
+
+/// Fila de presets del módulo: elegir uno guardado, guardar el estado actual con un nombre o borrarlo.
+fn presets_bar(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kratos, module: u8, bar: Rect) {
+    let mut bui = ui.new_child(UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("kratos-presets", module)));
+    let name_id = egui::Id::new(("kratos-preset-name", module));
+    let mut name: String = bui.ctx().data(|d| d.get_temp(name_id)).unwrap_or_default();
+    let names = kr.preset_names(module);
+    bui.label(egui::RichText::new("PRESET").monospace().size(9.5).color(MUTED));
+    let mut chosen: Option<String> = None;
+    egui::ComboBox::from_id_salt(("kratos-preset-combo", module)).selected_text(if names.is_empty() { "— ninguno —" } else { "Cargar…" }).width(150.0).show_ui(&mut bui, |ui| {
+        for n in &names {
+            if ui.selectable_label(false, n).clicked() {
+                chosen = Some(n.clone());
+            }
+        }
+    });
+    bui.add(egui::TextEdit::singleline(&mut name).hint_text("Nombre del preset").desired_width(150.0));
+    let can = !name.trim().is_empty();
+    if bui.add_enabled(can, egui::Button::new("GUARDAR")).on_hover_text("Guarda los sonidos y ajustes actuales; si el nombre ya existe, lo reemplaza").clicked() {
+        match kr.preset_save(module, &name) {
+            Ok(()) => cx.toast(&format!("Preset «{}» guardado", name.trim())),
+            Err(e) => cx.toast(&e),
+        }
+    }
+    if bui.add_enabled(names.iter().any(|n| *n == name.trim()), egui::Button::new("BORRAR")).on_hover_text("Borra el preset con ese nombre (solo el preset; tus sonidos no se tocan)").clicked() {
+        kr.preset_delete(module, name.trim());
+        cx.toast(&format!("Preset «{}» borrado", name.trim()));
+        name.clear();
+    }
+    if let Some(n) = chosen {
+        match kr.preset_load(module, &n) {
+            Ok(m) if m.is_empty() => cx.toast(&format!("Preset «{n}» cargado")),
+            Ok(m) => cx.toast(&format!("Preset «{n}» cargado; faltan en la biblioteca: {}", m.join(", "))),
+            Err(e) => cx.toast(&e),
+        }
+        name = n;
+    }
+    bui.ctx().data_mut(|d| d.insert_temp(name_id, name));
 }

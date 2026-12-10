@@ -609,6 +609,13 @@ impl std::fmt::Debug for Kratos {
 }
 
 /// Dónde está la carpeta de ajustes de Kratos.
+fn presets_path() -> PathBuf {
+    match std::env::var_os("LW_PRESETS") {
+        Some(p) => PathBuf::from(p),
+        None => crate::workspaces::config_dir().join("kratos_presets.json"),
+    }
+}
+
 fn config_path() -> PathBuf {
     crate::workspaces::config_dir().join("kratos.json")
 }
@@ -953,6 +960,107 @@ impl Kratos {
             });
         }
     }
+    // ---- Presets ----
+    fn presets_read() -> serde_json::Map<String, serde_json::Value> {
+        std::fs::read_to_string(presets_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+    pub fn preset_names(&self, module: u8) -> Vec<String> {
+        let all = Self::presets_read();
+        let mut v: Vec<String> = all.get(&module.to_string()).and_then(|m| m.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+    fn layer_json(l: &Layer) -> serde_json::Value {
+        serde_json::json!({"name": l.name, "offset_ms": l.offset_ms, "gain": l.gain, "mute": l.mute, "solo": l.solo, "trim_s": l.trim_s})
+    }
+    /// Guarda el estado del módulo con un nombre (los sonidos se guardan por nombre de la biblioteca, no por ruta).
+    pub fn preset_save(&self, module: u8, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err("Escribe un nombre (hasta 60 caracteres)".into());
+        }
+        let v = {
+            let g = self.lock();
+            match module {
+                1 => serde_json::json!({"layers": g.layers.iter().map(Self::layer_json).collect::<Vec<_>>()}),
+                2 => serde_json::json!({"rpm": g.eng.rpm, "oneshot": g.eng.oneshot, "auto": g.eng.auto, "layers": g.eng_layers.iter().map(Self::layer_json).collect::<Vec<_>>()}),
+                3 => serde_json::json!({"x": g.mor.x, "y": g.mor.y, "speed": g.mor.speed, "layers": g.mor_layers.iter().map(Self::layer_json).collect::<Vec<_>>()}),
+                4 => {
+                    let p = g.tar.params;
+                    serde_json::json!({"in_gain_db": p.in_gain_db, "pitch_on": p.pitch_on, "pitch_st": p.pitch_st, "ring_on": p.ring_on, "ring_hz": p.ring_hz, "ring_mix": p.ring_mix, "gran_on": p.gran_on, "grain_ms": p.grain_ms, "chaos": p.chaos, "trig_on": p.trig_on, "trig_thr_db": p.trig_thr_db, "trig_level": p.trig_level, "dry_wet": p.dry_wet, "trigger": g.tar.trig.as_ref().map(|(n, _)| n.clone())})
+                }
+                _ => return Err("Este módulo no tiene presets".into()),
+            }
+        };
+        let mut all = Self::presets_read();
+        let m = all.entry(module.to_string()).or_insert_with(|| serde_json::json!({}));
+        if let Some(o) = m.as_object_mut() {
+            o.insert(name.to_string(), v);
+        }
+        let _ = std::fs::create_dir_all(presets_path().parent().unwrap_or(Path::new(".")));
+        std::fs::write(presets_path(), serde_json::to_string_pretty(&all).unwrap_or_default()).map_err(|e| format!("No se pudo guardar: {e}"))
+    }
+    pub fn preset_delete(&self, module: u8, name: &str) {
+        let mut all = Self::presets_read();
+        if let Some(o) = all.get_mut(&module.to_string()).and_then(|m| m.as_object_mut()) {
+            o.remove(name);
+            let _ = std::fs::write(presets_path(), serde_json::to_string_pretty(&all).unwrap_or_default());
+        }
+    }
+    /// Carga un preset; devuelve los sonidos que ya no están en la biblioteca.
+    pub fn preset_load(&self, module: u8, name: &str) -> Result<Vec<String>, String> {
+        let all = Self::presets_read();
+        let v = all.get(&module.to_string()).and_then(|m| m.get(name)).cloned().ok_or("No existe ese preset")?;
+        let f = |k: &str, d: f32| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(d);
+        let b = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
+        let find = |n: &str| self.lock().assets.iter().position(|a| a.name.eq_ignore_ascii_case(n));
+        let mut missing = vec![];
+        let layers = v.get("layers").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+        for i in 0..4 {
+            let Some(lj) = layers.get(i) else { continue };
+            let n = lj.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let (gain, off, mute, solo) = (lj.get("gain").and_then(|x| x.as_f64()).unwrap_or(0.8) as f32, lj.get("offset_ms").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32, lj.get("mute").and_then(|x| x.as_bool()).unwrap_or(false), lj.get("solo").and_then(|x| x.as_bool()).unwrap_or(false));
+            let trim = lj.get("trim_s").and_then(|x| x.as_f64());
+            match (module, n.is_empty(), find(n)) {
+                (1, true, _) => self.clear_layer(i),
+                (2, true, _) => self.clear_eng(i),
+                (3, true, _) => self.clear_mor(i),
+                (1, false, Some(idx)) => self.assign_layer(i, idx),
+                (2, false, Some(idx)) => self.assign_eng(i, idx),
+                (3, false, Some(idx)) => self.assign_mor(i, idx),
+                (1, false, None) => { self.clear_layer(i); missing.push(n.to_string()) }
+                (2, false, None) => { self.clear_eng(i); missing.push(n.to_string()) }
+                (3, false, None) => { self.clear_mor(i); missing.push(n.to_string()) }
+                _ => {}
+            }
+            match module {
+                1 => self.set_layer(i, |l| { l.gain = gain; l.offset_ms = off; l.mute = mute; l.solo = solo; if l.asset.is_some() { l.trim_s = trim; } }),
+                2 => self.set_eng_layer(i, |l| { l.gain = gain; l.mute = mute; }),
+                3 => self.set_mor_layer(i, |l| { l.gain = gain; l.mute = mute; }),
+                _ => {}
+            }
+        }
+        match module {
+            2 => self.set_engine(|e| { e.rpm = f("rpm", IDLE_RPM); e.oneshot = b("oneshot", false); e.auto = b("auto", false); }),
+            3 => self.set_morph(|m| { m.x = f("x", 0.5); m.y = f("y", 0.5); m.speed = f("speed", 1.0) as u8; }),
+            4 => {
+                let d = super::tartarus::TarParams::default();
+                self.set_tar(|p| {
+                    *p = super::tartarus::TarParams { in_gain_db: f("in_gain_db", d.in_gain_db), pitch_on: b("pitch_on", d.pitch_on), pitch_st: f("pitch_st", d.pitch_st), ring_on: b("ring_on", d.ring_on), ring_hz: f("ring_hz", d.ring_hz), ring_mix: f("ring_mix", d.ring_mix), gran_on: b("gran_on", d.gran_on), grain_ms: f("grain_ms", d.grain_ms), chaos: f("chaos", d.chaos), trig_on: b("trig_on", d.trig_on), trig_thr_db: f("trig_thr_db", d.trig_thr_db), trig_level: f("trig_level", d.trig_level), dry_wet: f("dry_wet", d.dry_wet) }
+                });
+                match v.get("trigger").and_then(|x| x.as_str()) {
+                    Some(n) => match find(n) {
+                        Some(idx) => self.assign_tar_trigger(idx),
+                        None => { self.clear_tar_trigger(); missing.push(n.to_string()) }
+                    },
+                    None => self.clear_tar_trigger(),
+                }
+            }
+            _ => {}
+        }
+        Ok(missing)
+    }
+
     // ---- Tartarus ----
     pub fn tar_params(&self) -> super::tartarus::TarParams {
         self.lock().tar.params

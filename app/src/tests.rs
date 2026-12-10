@@ -1530,3 +1530,50 @@ fn tartarus_toma_la_voz_de_la_sesion_procesa_y_envia_el_resultado() {
     assert_eq!((p.files.len(), p.tracks.iter().map(|t| t.clips.len()).sum::<usize>()), (nf + 1, nc + 1));
     let _ = Kratos::default();
 }
+
+#[test]
+fn kratos_presets_guardan_cargan_y_borran() {
+    use crate::core::kratos::{Kratos, LayerAudio};
+    let f = std::env::temp_dir().join(format!("lw_presets_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&f);
+    std::env::set_var("LW_PRESETS", &f);
+    let k = Kratos::default();
+    assert!(k.preset_save(4, "  ").is_err() && k.preset_save(0, "x").is_err());
+    assert!(k.preset_load(4, "no existe").is_err());
+    // Tartarus: ajustes de ida y vuelta.
+    k.set_tar(|t| {
+        t.pitch_st = -15.0;
+        t.ring_on = true;
+        t.ring_hz = 333.0;
+        t.dry_wet = 0.4;
+    });
+    k.preset_save(4, "Titán").unwrap();
+    k.set_tar(|t| *t = Default::default());
+    assert_eq!(k.preset_load(4, "Titán").unwrap(), Vec::<String>::new());
+    let p = k.tar_params();
+    assert!((p.pitch_st + 15.0).abs() < 1e-4 && p.ring_on && (p.ring_hz - 333.0).abs() < 1e-3 && (p.dry_wet - 0.4).abs() < 1e-4);
+    // Proteus: posición y velocidad; un sonido que no está en la biblioteca se avisa y no rompe.
+    k.test_set_mor_audio(0, LayerAudio { rate: 48_000, l: vec![0.1; 48], r: vec![0.1; 48] });
+    k.set_morph(|m| {
+        m.x = 0.2;
+        m.y = 0.9;
+        m.speed = 2;
+    });
+    k.preset_save(3, "Esquina").unwrap();
+    k.set_morph(|m| {
+        m.x = 0.5;
+        m.y = 0.5;
+        m.speed = 0;
+    });
+    let miss = k.preset_load(3, "Esquina").unwrap();
+    assert_eq!(miss, vec!["prueba".to_string()]);
+    let m = k.morph();
+    assert!((m.x - 0.2).abs() < 1e-5 && (m.y - 0.9).abs() < 1e-5 && m.speed == 2);
+    // Lista ordenada, separada por módulo, y borrado.
+    k.preset_save(4, "abismo").unwrap();
+    assert_eq!(k.preset_names(4), vec!["abismo".to_string(), "Titán".to_string()]);
+    assert_eq!(k.preset_names(3), vec!["Esquina".to_string()]);
+    k.preset_delete(4, "abismo");
+    assert_eq!(k.preset_names(4), vec!["Titán".to_string()]);
+    let _ = std::fs::remove_file(&f);
+}
