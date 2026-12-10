@@ -1,7 +1,7 @@
 //! Mezclador: una tira de canal por pista (paneo, vúmetro, fader vertical, M/S/FX/Ø/●)
 //! y el canal MASTER fijo a la derecha.
 
-use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind};
 use serde_json::json;
 
 use super::multitrack::gesture_key;
@@ -16,25 +16,75 @@ const STRIP_W: f32 = 96.0;
 /// Pasos de paneo al hacer clic en la perilla (prototipo HTML, cycleTrackPan).
 pub const PAN_STEPS: [f32; 5] = [0.0, -35.0, 35.0, -75.0, 75.0];
 
-/// Fader vertical estilo consola. Devuelve la nueva posición si se movió.
-fn fader(ui: &egui::Ui, p: &egui::Painter, r: Rect, id: egui::Id, value: f32) -> (egui::Response, Option<f32>) {
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Rectángulo con degradado vertical (arriba `top`, abajo `bot`).
+fn vgrad(p: &egui::Painter, r: Rect, top: Color32, bot: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), top);
+    m.colored_vertex(r.right_top(), top);
+    m.colored_vertex(r.right_bottom(), bot);
+    m.colored_vertex(r.left_bottom(), bot);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(m));
+}
+
+/// Fader vertical estilo consola: ranura negra, escala con marca de 0 dB, tapa estriada del color de la pista
+/// con una línea indicadora en el centro. Devuelve la nueva posición si se movió.
+fn fader(ui: &egui::Ui, p: &egui::Painter, r: Rect, id: egui::Id, value: f32, col: Color32) -> (egui::Response, Option<f32>) {
     let resp = ui.interact(r, id, Sense::click_and_drag());
     if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let slot = Rect::from_center_size(r.center(), vec2(4.0, r.height()));
-    p.rect_filled(slot, CornerRadius::same(255), theme::DEEP);
+    let cx = r.center().x;
+    let v = value.clamp(0.0, 1.0);
+    // Escala: marcas cada 10 %, la de 0 dB (0,8) más larga y de color.
+    for k in 0..=10 {
+        let f = k as f32 / 10.0;
+        let y = r.max.y - f * r.height();
+        let unity = (f - 0.8).abs() < 1e-3;
+        let (len, c) = if unity { (6.0, theme::BRONZE) } else if k % 5 == 0 { (4.0, theme::cream_a(0.30)) } else { (2.5, theme::cream_a(0.16)) };
+        p.line_segment([pos2(cx - 9.0 - len, y), pos2(cx - 9.0, y)], Stroke::new(1.0, c));
+        p.line_segment([pos2(cx + 9.0, y), pos2(cx + 9.0 + len, y)], Stroke::new(1.0, c));
+    }
+    // Ranura negra hundida con el tramo "encendido" del color de la pista.
+    let slot = Rect::from_center_size(r.center(), vec2(6.0, r.height() + 6.0));
+    p.rect_filled(slot, CornerRadius::same(255), Color32::from_rgb(0x04, 0x04, 0x05));
     p.rect_stroke(slot, CornerRadius::same(255), Stroke::new(1.0, theme::cream_a(0.14)), StrokeKind::Outside);
-    // Marca de 0 dB
+    let y = r.max.y - v * r.height();
+    let lit = Rect::from_min_max(pos2(cx - 1.0, y), pos2(cx + 1.0, r.max.y));
+    p.rect_filled(lit, CornerRadius::ZERO, theme::with_a(col, 0.55));
+    // Marca de 0 dB sobre la ranura.
     let y0 = r.max.y - 0.8 * r.height();
-    p.line_segment([pos2(r.min.x + 2.0, y0), pos2(r.max.x - 2.0, y0)], Stroke::new(1.0, theme::bronze_a(0.5)));
-    let y = r.max.y - value.clamp(0.0, 1.0) * r.height();
-    let cap = Rect::from_center_size(pos2(r.center().x, y), vec2(20.0, 11.0));
-    let third = cap.height() / 3.0;
-    p.rect_filled(Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + third)), CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, theme::CREAM);
-    p.rect_filled(Rect::from_min_max(pos2(cap.min.x, cap.min.y + third), pos2(cap.max.x, cap.min.y + 2.0 * third)), CornerRadius::ZERO, theme::BRONZE);
-    p.rect_filled(Rect::from_min_max(pos2(cap.min.x, cap.min.y + 2.0 * third), cap.max), CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, theme::BRONZE_DEEP);
-    p.rect_stroke(cap, CornerRadius::same(3), Stroke::new(1.0, theme::GRAPHITE900), StrokeKind::Outside);
+    p.line_segment([pos2(cx - 5.0, y0), pos2(cx + 5.0, y0)], Stroke::new(1.0, theme::bronze_a(0.8)));
+    // Tapa: sombra, cuerpo con degradado, estrías, bisel y línea indicadora.
+    let cap = Rect::from_center_size(pos2(cx, y), vec2(26.0, 16.0));
+    p.rect_filled(cap.translate(vec2(0.0, 2.5)).expand(1.0), CornerRadius::same(4), Color32::from_black_alpha(110));
+    p.rect_filled(cap.translate(vec2(0.0, 1.0)), CornerRadius::same(3), Color32::from_black_alpha(90));
+    let body = p.clone();
+    body.rect_filled(cap, CornerRadius::same(3), mix(col, Color32::BLACK, 0.35));
+    vgrad(&body, cap.shrink2(vec2(0.0, 1.0)), mix(col, Color32::WHITE, 0.30), mix(col, Color32::BLACK, 0.40));
+    let mut yy = cap.min.y + 2.0;
+    let mid_y = cap.center().y;
+    while yy < cap.max.y - 1.5 {
+        if (yy - mid_y).abs() > 1.6 {
+            p.line_segment([pos2(cap.min.x + 1.5, yy), pos2(cap.max.x - 1.5, yy)], Stroke::new(1.0, Color32::from_black_alpha(70)));
+            p.line_segment([pos2(cap.min.x + 1.5, yy + 1.0), pos2(cap.max.x - 1.5, yy + 1.0)], Stroke::new(1.0, Color32::from_white_alpha(38)));
+        }
+        yy += 2.0;
+    }
+    let lum = (col.r() as f32 * 0.3 + col.g() as f32 * 0.59 + col.b() as f32 * 0.11) / 255.0;
+    let line = if lum > 0.55 { Color32::from_rgb(0x12, 0x12, 0x14) } else { Color32::WHITE };
+    p.line_segment([pos2(cap.min.x + 1.0, mid_y), pos2(cap.max.x - 1.0, mid_y)], Stroke::new(1.5, line));
+    p.line_segment([pos2(cap.min.x + 2.0, cap.min.y + 0.5), pos2(cap.max.x - 2.0, cap.min.y + 0.5)], Stroke::new(1.0, Color32::from_white_alpha(110)));
+    p.rect_stroke(cap, CornerRadius::same(3), Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
+    if resp.hovered() || resp.dragged() {
+        p.rect_stroke(cap.expand(1.5), CornerRadius::same(4), Stroke::new(1.0, theme::with_a(col, 0.7)), StrokeKind::Outside);
+    }
     let mut out = None;
     if resp.double_clicked() {
         out = Some(0.8);
@@ -46,13 +96,45 @@ fn fader(ui: &egui::Ui, p: &egui::Painter, r: Rect, id: egui::Id, value: f32) ->
     (resp, out)
 }
 
-fn knob(ui: &egui::Ui, p: &egui::Painter, c: egui::Pos2, id: egui::Id, pan: f32) -> (egui::Response, Option<f32>) {
-    let r = Rect::from_center_size(c, vec2(24.0, 24.0));
+/// Perilla de paneo: cuerpo metálico con indicador del color de la pista y un anillo de 11 luces
+/// (la del centro siempre encendida; se iluminan las que quedan entre el centro y el valor).
+fn knob(ui: &egui::Ui, p: &egui::Painter, c: egui::Pos2, id: egui::Id, pan: f32, col: Color32) -> (egui::Response, Option<f32>) {
+    let r = Rect::from_center_size(c, vec2(38.0, 38.0));
     let resp = ui.interact(r, id, Sense::click_and_drag()).on_hover_text("Paneo L/C/R: arrastra, clic para saltar, doble clic al centro");
-    p.circle_filled(c, 11.0, theme::GRAPHITE900);
-    p.circle_stroke(c, 11.0, Stroke::new(1.0, if resp.hovered() { theme::ORANGE } else { theme::cream_a(0.2) }));
-    let ang = (pan / 100.0) * 135f32.to_radians() - std::f32::consts::FRAC_PI_2;
-    p.line_segment([c + vec2(ang.cos(), ang.sin()) * 3.0, c + vec2(ang.cos(), ang.sin()) * 9.0], Stroke::new(2.0, theme::ORANGE));
+    let pan_n = (pan / 100.0).clamp(-1.0, 1.0);
+    let at = |v: f32, rad: f32| {
+        let a = v * 135f32.to_radians() - std::f32::consts::FRAC_PI_2;
+        c + vec2(a.cos(), a.sin()) * rad
+    };
+    for i in 0..11 {
+        let v = -1.0 + 2.0 * i as f32 / 10.0;
+        let on = v.abs() < 1e-3 || (pan_n >= 0.0 && v >= 0.0 && v <= pan_n + 1e-3) || (pan_n < 0.0 && v <= 0.0 && v >= pan_n - 1e-3);
+        let pt = at(v, 16.5);
+        if on {
+            let k = if v.abs() < 1e-3 && pan_n.abs() > 0.05 { 0.55 } else { 1.0 };
+            p.circle_filled(pt, 3.6, theme::with_a(col, 0.22 * k));
+            p.circle_filled(pt, 2.0, theme::with_a(mix(col, Color32::WHITE, 0.25), k));
+        } else {
+            p.circle_filled(pt, 1.6, theme::cream_a(0.16));
+        }
+    }
+    // Cuerpo.
+    p.circle_filled(c + vec2(0.0, 1.5), 12.5, Color32::from_black_alpha(120));
+    p.circle_filled(c, 12.0, Color32::from_rgb(0x0A, 0x0A, 0x0C));
+    p.circle_filled(c, 10.8, theme::GRAPHITE700);
+    p.circle_filled(c + vec2(-1.8, -2.2), 7.5, theme::with_a(Color32::WHITE, 0.06));
+    p.circle_filled(c + vec2(-3.0, -3.4), 3.2, theme::with_a(Color32::WHITE, 0.07));
+    for k in 0..28 {
+        let a = k as f32 / 28.0 * std::f32::consts::TAU;
+        let d = vec2(a.cos(), a.sin());
+        p.line_segment([c + d * 9.4, c + d * 10.8], Stroke::new(1.0, Color32::from_black_alpha(90)));
+    }
+    p.circle_stroke(c, 10.8, Stroke::new(1.0, if resp.hovered() || resp.dragged() { theme::ORANGE } else { theme::cream_a(0.22) }));
+    // Indicador.
+    let a = pan_n * 135f32.to_radians() - std::f32::consts::FRAC_PI_2;
+    let d = vec2(a.cos(), a.sin());
+    p.line_segment([c + d * 3.0, c + d * 9.2], Stroke::new(2.4, col));
+    p.circle_filled(c + d * 9.2, 1.4, mix(col, Color32::WHITE, 0.4));
     let mut out = None;
     if resp.double_clicked() {
         out = Some(0.0);
@@ -126,23 +208,23 @@ impl Editor for MixerEditor {
             ps.line_segment([pos2(r.max.x - 0.5, r.min.y), pos2(r.max.x - 0.5, r.max.y)], Stroke::new(1.0, theme::cream_a(0.1)));
             let inner = r.shrink(6.0);
             // Fila superior: perilla + lecturas
-            let (kresp, kval) = knob(ui, &ps, pos2(inner.min.x + 12.0, inner.min.y + 12.0), ui.id().with(("pan", t.id)), t.pan_at(cx.ctx.playhead));
+            let (kresp, kval) = knob(ui, &ps, pos2(inner.min.x + 20.0, inner.min.y + 20.0), ui.id().with(("pan", t.id)), t.pan_at(cx.ctx.playhead), t.color32());
             if let Some(v) = kval {
                 let key = gesture_key(ui, &kresp, &format!("pan-{}", t.id));
                 cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "pan", "value": v}), key);
             }
             let pan_lab = if t.pan.abs() < 0.5 { "C".to_string() } else if t.pan < 0.0 { format!("{:.0}L", -t.pan) } else { format!("{:.0}R", t.pan) };
-            ps.text(pos2(inner.max.x, inner.min.y + 6.0), Align2::RIGHT_CENTER, pan_lab, FontId::proportional(9.0), theme::BRONZE);
-            ps.text(pos2(inner.max.x, inner.min.y + 18.0), Align2::RIGHT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(9.0), theme::CREAM);
+            ps.text(pos2(inner.max.x, inner.min.y + 13.0), Align2::RIGHT_CENTER, pan_lab, FontId::proportional(9.0), theme::BRONZE);
+            ps.text(pos2(inner.max.x, inner.min.y + 26.0), Align2::RIGHT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(9.0), theme::CREAM);
             // Centro: vúmetro | fader | botones
-            let mid = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 30.0), pos2(inner.max.x, inner.max.y - 26.0));
+            let mid = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 44.0), pos2(inner.max.x, inner.max.y - 26.0));
             if mid.height() > 30.0 {
                 let lv = cx.meters.track(t.id);
                 let audible = !t.mute && (!project.any_solo() || t.solo);
                 let mr = Rect::from_min_max(pos2(mid.min.x + 2.0, mid.min.y), pos2(mid.min.x + 8.0, mid.max.y));
                 theme::meter(&ps, mr, Meters::frac(lv[0].max(lv[1])), true, !audible);
-                let fr = Rect::from_min_max(pos2(mid.min.x + 16.0, mid.min.y + 6.0), pos2(mid.min.x + 40.0, mid.max.y - 6.0));
-                let (fresp, fval) = fader(ui, &ps, fr, ui.id().with(("fader", t.id)), t.vol_at(cx.ctx.playhead));
+                let fr = Rect::from_min_max(pos2(mid.min.x + 14.0, mid.min.y + 10.0), pos2(mid.min.x + 42.0, mid.max.y - 10.0));
+                let (fresp, fval) = fader(ui, &ps, fr, ui.id().with(("fader", t.id)), t.vol_at(cx.ctx.playhead), t.color32());
                 if let Some(v) = fval {
                     let key = gesture_key(ui, &fresp, &format!("fader-{}", t.id));
                     cx.invoke_coalesced("core.mt.set_track", json!({"track": t.id, "field": "vol", "value": v}), key);
@@ -194,8 +276,8 @@ impl Editor for MixerEditor {
             let mr = Rect::from_min_max(pos2(mid.min.x + 31.0, mid.min.y), pos2(mid.min.x + 36.0, mid.max.y));
             theme::meter(&p, ml, Meters::frac(cx.meters.master[0]), true, false);
             theme::meter(&p, mr, Meters::frac(cx.meters.master[1]), true, false);
-            let fr = Rect::from_min_max(pos2(mid.min.x + 46.0, mid.min.y + 6.0), pos2(mid.min.x + 70.0, mid.max.y - 6.0));
-            let (fresp, fval) = fader(ui, &p, fr, ui.id().with("master-fader"), project.master_vol);
+            let fr = Rect::from_min_max(pos2(mid.min.x + 44.0, mid.min.y + 10.0), pos2(mid.min.x + 72.0, mid.max.y - 10.0));
+            let (fresp, fval) = fader(ui, &p, fr, ui.id().with("master-fader"), project.master_vol, theme::GRAY300);
             if let Some(v) = fval {
                 let key = gesture_key(ui, &fresp, "master");
                 cx.invoke_coalesced("core.mt.set_master", json!({"vol": v}), key);
