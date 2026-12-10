@@ -11,6 +11,7 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 - **Multipista** con cuadrícula de compás que sigue el BPM de la sesión, agrupar y mover varios clips, zoom estilo Vegas, envolventes de volumen y paneo, cuchilla, atajo `S` para dividir y paleta de **32 colores por pista**.
 - **Video en la línea de tiempo**: importa MP4/MOV, edición con cuchilla y reproducción en tiempo real.
 - **Grabación**: metrónomo, cuenta previa, monitoreo, punch in/out, **canal de entrada por pista** (clic derecho en R) y **compensación de latencia de entrada**. Dispositivos de entrada y salida y tamaño de buffer a elegir.
+- **Medición de loudness** (LUFS, LRA y true peak) en el Bastidor de Efectos y **timecode SMPTE** en la regla y el contador, con ajuste magnético al cuadro.
 - **Mezclador de consola**: faders con el color de la pista, marca de 0 dB, perillas de paneo con anillo luminoso, mute, solo, fase y FX.
 - **Kratos (diseño sonoro)**: suite de cinco módulos que trabaja con **tus propios sonidos** (una carpeta que eliges; nada se sintetiza):
   - **Olympus**: pads de rendimiento con nivel, pitch y mezcla de texturas, y AUTO PERFORM.
@@ -62,7 +63,7 @@ Las pruebas del núcleo se corren con `cargo test`.
 
 ## Estado
 
-Versión v0.3.0. Todavía **no** hay:
+Versión v0.3.1. Todavía **no** hay:
 
 - procesamiento real del EQ, el compresor y la reducción de ruido del Bastidor (se encienden y apagan, sin cambiar el sonido);
 - cambio de atajos de teclado desde la interfaz;
