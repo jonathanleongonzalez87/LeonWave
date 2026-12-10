@@ -53,6 +53,7 @@ pub struct LeonWaveApp {
     drop_ask: Option<(Vec<PathBuf>, Option<u32>, f64)>,
     audio: AudioEngine,
     recorder: Option<crate::core::record::Recorder>,
+    dyn_input: Option<crate::core::dyninput::DynInput>,
     /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
     rec_file: Option<u32>,
     /// Cuenta previa: 0 = no, 1 = sonando, 2 = terminada; y cuándo toca el próximo clic.
@@ -177,6 +178,7 @@ impl LeonWaveApp {
             drop_ask: None,
             audio,
             recorder: None,
+            dyn_input: None,
             rec_file: None,
             count_state: 0,
             punch_state: 0,
@@ -757,6 +759,32 @@ impl LeonWaveApp {
         for i in 0..4 {
             if let Some(src) = self.ctx.kratos.take_eng_src(i) {
                 self.audio.engine_source(i, src);
+            }
+        }
+        // Proteus: entrada dinámica (solo analiza el dispositivo de entrada mientras está activada).
+        let want = self.ctx.kratos.dyn_in().enabled;
+        if want && self.dyn_input.is_none() {
+            match crate::core::dyninput::DynInput::start(self.audio_prefs.input.as_deref()) {
+                Ok(d) => {
+                    self.dyn_input = Some(d);
+                    self.ctx.kratos.dyn_status(true, None);
+                }
+                Err(e) => {
+                    self.ctx.kratos.dyn_status(false, Some(e.clone()));
+                    self.toast(format!("Entrada dinámica: {e}"), now);
+                }
+            }
+        } else if !want && self.dyn_input.is_some() {
+            self.dyn_input = None;
+        }
+        if let Some(d) = &self.dyn_input {
+            if d.failed() {
+                self.ctx.kratos.dyn_status(false, Some("El dispositivo de entrada falló".into()));
+                self.dyn_input = None;
+            } else {
+                let f = d.read();
+                self.ctx.kratos.dyn_feed(f.level, f.hz, f.onsets);
+                ctx.request_repaint();
             }
         }
         // Proteus: el cursor persigue su punto; las 4 esquinas suenan según sus pesos.

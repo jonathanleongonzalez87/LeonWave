@@ -1577,3 +1577,58 @@ fn kratos_presets_guardan_cargan_y_borran() {
     assert_eq!(k.preset_names(4), vec!["Titán".to_string()]);
     let _ = std::fs::remove_file(&f);
 }
+
+#[test]
+fn entrada_dinamica_mide_nivel_tono_y_ataques_y_mueve_el_pad() {
+    use crate::core::dyninput::Tracker;
+    use crate::core::kratos::Kratos;
+    let rate = 48_000u32;
+    let mut t = Tracker::new(rate);
+    for i in 0..rate as usize / 2 {
+        t.push((i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3);
+    }
+    assert!((t.out.hz - 440.0).abs() < 25.0, "tono {}", t.out.hz);
+    assert!(t.out.level > 0.7 && t.out.level < 0.9, "nivel {}", t.out.level);
+    // Silencio: sin tono y nivel ~0; dos golpes separados dan dos ataques.
+    let mut q = Tracker::new(rate);
+    for _ in 0..rate as usize / 4 {
+        q.push(0.0);
+    }
+    assert_eq!((q.out.hz, q.out.onsets), (0.0, 0));
+    assert!(q.out.level < 0.01);
+    for _ in 0..2 {
+        for i in 0..2400 {
+            q.push((i as f32 * 0.3).sin() * 0.6);
+        }
+        for _ in 0..rate as usize / 4 {
+            q.push(0.0);
+        }
+    }
+    assert_eq!(q.out.onsets, 2);
+    // El pad: apagada no toca nada; encendida, el tono mueve X y el volumen mueve Y; los ataques empujan.
+    let k = Kratos::default();
+    k.set_morph(|m| m.on = true);
+    k.dyn_feed(1.0, 1500.0, 0);
+    k.morph_tick(0.016);
+    assert_eq!((k.morph().tx, k.morph().ty), (0.5, 0.5));
+    k.set_dyn(|d| d.enabled = true);
+    k.dyn_status(true, None);
+    k.dyn_feed(1.0, 1500.0, 0);
+    k.morph_tick(0.016);
+    let m = k.morph();
+    assert!(m.tx > 0.6 && m.ty < 0.4, "tx {} ty {}", m.tx, m.ty);
+    k.set_dyn(|d| d.freq = 0.0);
+    k.morph_tick(0.016);
+    assert!((k.morph().tx - 0.5).abs() < 1e-5, "sin seguimiento de tono no se mueve en X");
+    k.set_dyn(|d| {
+        d.amp = 0.0;
+        d.trans = 1.0;
+    });
+    k.dyn_feed(0.0, 0.0, 1);
+    k.morph_tick(0.016);
+    let m = k.morph();
+    assert!((m.tx - 0.5).abs() > 0.01 || (m.ty - 0.5).abs() > 0.01, "el ataque empuja el cursor");
+    // Si la captura falla, se apaga sola y queda el motivo.
+    k.dyn_status(false, Some("sin micrófono".into()));
+    assert!(!k.dyn_in().enabled && k.dyn_in().error.as_deref() == Some("sin micrófono"));
+}

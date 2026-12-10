@@ -477,11 +477,43 @@ pub struct Morph {
     pub on: bool,
     pub pressed: bool,
     pub active: usize,
+    /// Punto que persigue el cursor: el elegido más lo que aporta la entrada dinámica.
+    pub tx: f32,
+    pub ty: f32,
+}
+
+/// Entrada dinámica de Proteus: ajustes (0..1), lo último medido y el estado de la captura.
+#[derive(Clone, Debug)]
+pub struct DynIn {
+    pub enabled: bool,
+    /// Sensibilidad de amplitud: el volumen mueve el cursor en vertical.
+    pub amp: f32,
+    /// Seguimiento de tono: el tono mueve el cursor en horizontal.
+    pub freq: f32,
+    /// Ancho: cuánto del pad puede recorrer la entrada alrededor del punto elegido.
+    pub band: f32,
+    /// Densidad de transitorios: cada ataque da un empujón al cursor.
+    pub trans: f32,
+    pub level: f32,
+    pub hz: f32,
+    fnorm: f32,
+    onsets_seen: u32,
+    kick: (f32, f32),
+    rng: u64,
+    /// La captura está corriendo.
+    pub live: bool,
+    pub error: Option<String>,
+}
+
+impl Default for DynIn {
+    fn default() -> Self {
+        Self { enabled: false, amp: 0.76, freq: 0.62, band: 0.48, trans: 0.84, level: 0.0, hz: 0.0, fnorm: 0.5, onsets_seen: 0, kick: (0.0, 0.0), rng: 0x2545_F491_4F6C_DD1D, live: false, error: None }
+    }
 }
 
 impl Default for Morph {
     fn default() -> Self {
-        Self { x: 0.5, y: 0.5, cx: 0.5, cy: 0.5, speed: 1, on: false, pressed: false, active: 0 }
+        Self { x: 0.5, y: 0.5, cx: 0.5, cy: 0.5, speed: 1, on: false, pressed: false, active: 0, tx: 0.5, ty: 0.5 }
     }
 }
 
@@ -514,6 +546,7 @@ fn to_sig(a: LayerAudio) -> super::tartarus::Sig {
 
 #[derive(Default)]
 struct Inner {
+    dynin: DynIn,
     tar: TarState,
     mor: Morph,
     mor_layers: [Layer; 4],
@@ -609,6 +642,10 @@ impl std::fmt::Debug for Kratos {
 }
 
 /// Dónde está la carpeta de ajustes de Kratos.
+fn error_set(d: &DynIn) -> bool {
+    d.error.is_some()
+}
+
 fn presets_path() -> PathBuf {
     match std::env::var_os("LW_PRESETS") {
         Some(p) => PathBuf::from(p),
@@ -960,6 +997,49 @@ impl Kratos {
             });
         }
     }
+    // ---- Entrada dinámica de Proteus ----
+    pub fn dyn_in(&self) -> DynIn {
+        self.lock().dynin.clone()
+    }
+    pub fn set_dyn(&self, f: impl FnOnce(&mut DynIn)) {
+        let mut g = self.lock();
+        f(&mut g.dynin);
+        let d = &mut g.dynin;
+        for v in [&mut d.amp, &mut d.freq, &mut d.band, &mut d.trans] {
+            *v = v.clamp(0.0, 1.0);
+        }
+        if !d.enabled {
+            d.live = false;
+            d.level = 0.0;
+        }
+    }
+    /// Lo medido en la entrada: nivel 0..1, tono en Hz (0 = sin tono) y contador de ataques.
+    pub fn dyn_feed(&self, level: f32, hz: f32, onsets: u32) {
+        let mut g = self.lock();
+        let d = &mut g.dynin;
+        d.level = level.clamp(0.0, 1.0);
+        d.hz = hz;
+        if hz > 40.0 {
+            d.fnorm = ((hz / 80.0).log2() / (2000.0f32 / 80.0).log2()).clamp(0.0, 1.0);
+        }
+        if onsets != d.onsets_seen {
+            d.onsets_seen = onsets;
+            d.rng ^= d.rng << 13;
+            d.rng ^= d.rng >> 7;
+            d.rng ^= d.rng << 17;
+            let (a, b) = ((d.rng % 2001) as f32 / 1000.0 - 1.0, ((d.rng >> 20) % 2001) as f32 / 1000.0 - 1.0);
+            d.kick = (a * d.trans * 0.45, b * d.trans * 0.45);
+        }
+    }
+    pub fn dyn_status(&self, live: bool, error: Option<String>) {
+        let mut g = self.lock();
+        g.dynin.live = live;
+        g.dynin.error = error;
+        if error_set(&g.dynin) {
+            g.dynin.enabled = false;
+        }
+    }
+
     // ---- Presets ----
     fn presets_read() -> serde_json::Map<String, serde_json::Value> {
         std::fs::read_to_string(presets_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -1170,10 +1250,24 @@ impl Kratos {
     /// El cursor persigue el punto elegido con la velocidad Slow/Medium/Fast (`dt` en segundos).
     pub fn morph_tick(&self, dt: f32) {
         let mut g = self.lock();
+        let dt = dt.clamp(0.0, 0.2);
+        let (mut tx, mut ty) = (g.mor.x, g.mor.y);
+        if g.dynin.enabled && g.dynin.live {
+            let d = &mut g.dynin;
+            let span = 0.25 + 0.75 * d.band;
+            let lvl = (d.level * (0.5 + 1.5 * d.amp)).clamp(0.0, 1.0);
+            tx += (d.fnorm - 0.5) * 2.0 * span * d.freq;
+            ty += (0.5 - lvl) * 2.0 * span * d.amp;
+            d.kick = (d.kick.0 * (-dt / 0.15).exp(), d.kick.1 * (-dt / 0.15).exp());
+            tx += d.kick.0;
+            ty += d.kick.1;
+        }
         let m = &mut g.mor;
-        let k = 1.0 - (-dt.clamp(0.0, 0.2) / MOR_TAU[m.speed.min(2) as usize]).exp();
-        m.cx += (m.x - m.cx) * k;
-        m.cy += (m.y - m.cy) * k;
+        m.tx = tx.clamp(0.0, 1.0);
+        m.ty = ty.clamp(0.0, 1.0);
+        let k = 1.0 - (-dt / MOR_TAU[m.speed.min(2) as usize]).exp();
+        m.cx += (m.tx - m.cx) * k;
+        m.cy += (m.ty - m.cy) * k;
     }
     pub fn mor_layers(&self) -> Vec<LayerView> {
         self.lock().mor_layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: 0.0, gain: l.gain, mute: l.mute, solo: false, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), full_secs: 0.0, error: l.error.clone() }).collect()
@@ -1253,7 +1347,7 @@ impl Kratos {
         let g = self.lock();
         let w = morph_weights(g.mor.cx, g.mor.cy);
         let level = std::array::from_fn(|i| if g.mor_layers[i].mute || g.mor_layers[i].audio.is_none() { 0.0 } else { g.mor_layers[i].gain * w[i].sqrt() });
-        (g.mor.on || g.mor.pressed, [0.0; 4], level, true)
+        (g.mor.on || g.mor.pressed || (g.dynin.enabled && g.dynin.live && g.dynin.level > 0.2), [0.0; 4], level, true)
     }
     #[cfg(test)]
     pub fn test_set_mor_audio(&self, i: usize, a: LayerAudio) {

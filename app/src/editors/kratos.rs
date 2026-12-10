@@ -826,6 +826,10 @@ fn proteus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kr
     if btn(ui, "mor-hold", if m.on { "■ SOSTENIDO".into() } else { "▶ SOSTENER".into() }, m.on, ready && !m.on, "Sigue sonando sin mantener el clic: mueve el cursor libremente") {
         kr.set_morph(|m| m.on = !m.on);
     }
+    let dy = kr.dyn_in();
+    if btn(ui, "mor-dyn", if dy.enabled { "◉ ENTRADA ON".into() } else { "○ ENTRADA".into() }, dy.enabled, false, "Entrada dinámica: el micrófono o dispositivo de entrada mueve el cursor (solo se analiza, no se escucha ni se guarda)") {
+        kr.set_dyn(|d| d.enabled = !d.enabled);
+    }
     if btn(ui, "mor-rand", "RANDOM".into(), false, false, "Elige un sonido al azar para cada esquina") {
         kr.randomize_morph();
     }
@@ -885,7 +889,7 @@ fn proteus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kr
         kr.set_morph(|m| m.pressed = pressed && ready);
     }
     // Punto elegido (anillo) y cursor (persigue al punto según la velocidad).
-    let target = pos2(pad.min.x + m.x * pad.width(), pad.min.y + m.y * pad.height());
+    let target = pos2(pad.min.x + m.tx * pad.width(), pad.min.y + m.ty * pad.height());
     let cur = pos2(pad.min.x + m.cx * pad.width(), pad.min.y + m.cy * pad.height());
     pc.circle_stroke(target, 6.0, Stroke::new(1.0, theme::orange_a(0.45)));
     pc.line_segment([target, cur], Stroke::new(1.0, theme::orange_a(0.25)));
@@ -917,19 +921,50 @@ fn proteus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kr
     p.text(pos2(right.max.x, right.min.y + 5.0), Align2::RIGHT_CENTER, if live { "EN VIVO" } else { "EN ESPERA" }, mono.clone(), if live { FIRE } else { MUTED });
     let cards_h = 2.0 * 44.0 + 6.0;
     let rad_h = (right.height() - 16.0 - cards_h - 8.0).clamp(50.0, 150.0);
-    let rc = pos2(right.center().x, right.min.y + 16.0 + rad_h / 2.0);
-    let base = rad_h / 2.0 - 8.0;
-    let t = ui.input(|i| i.time) as f32;
-    let energy: f32 = (0..4).map(|i| if chs[i].secs > 0.0 && !chs[i].mute { chs[i].gain * w[i].sqrt() } else { 0.0 }).sum::<f32>() * if live { 1.0 } else { 0.18 };
-    let ring = |amp: f32, k1: f32, k2: f32, ph: f32, r0: f32| -> Vec<egui::Pos2> {
-        (0..=96).map(|i| {
-            let a = i as f32 / 96.0 * std::f32::consts::TAU;
-            let r = r0 + (a * k1 + ph).sin() * amp + (a * k2 - ph).cos() * amp * 0.6;
-            rc + vec2(a.cos(), a.sin()) * r.max(2.0)
-        }).collect()
-    };
-    p.add(egui::Shape::closed_line(ring(base * 0.14 * (0.3 + energy), 4.0 + m.cx * 8.0, 11.0, t * 2.0, base), Stroke::new(2.0, FIRE)));
-    p.add(egui::Shape::closed_line(ring(base * 0.12 * (0.3 + energy), 3.0 + m.cy * 5.0, 5.0, t * 2.6, base * 0.62), Stroke::new(1.5, Color32::from_rgb(0xD9, 0xD9, 0xD9))));
+    if dy.enabled {
+        let pr = Rect::from_min_size(pos2(right.min.x, right.min.y + 16.0), vec2(right.width(), rad_h));
+        p.rect_filled(pr, CornerRadius::same(8), ink);
+        p.rect_stroke(pr, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        let rows: [(&str, f32, &str, &str); 4] = [
+            ("Amplitude Sensitivity", dy.amp, "El volumen de la entrada mueve el cursor arriba/abajo (fuerte = arriba)", "amp"),
+            ("Frequency Tracking", dy.freq, "El tono aproximado (80 Hz–2 kHz) mueve el cursor izquierda/derecha", "freq"),
+            ("Bandwidth", dy.band, "Cuánto del pad puede recorrer la entrada alrededor del punto elegido", "band"),
+            ("Transient Density", dy.trans, "Cada ataque (golpe, sílaba fuerte) da un empujón al cursor", "trans"),
+        ];
+        let rh = ((pr.height() - 24.0) / 4.0).clamp(14.0, 28.0);
+        for (k, (label, v, tip, key)) in rows.into_iter().enumerate() {
+            let y = pr.min.y + 8.0 + k as f32 * rh;
+            p.text(pos2(pr.min.x + 10.0, y + 6.0), Align2::LEFT_CENTER, label, FontId::monospace(8.5), MUTED);
+            p.text(pos2(pr.max.x - 10.0, y + 6.0), Align2::RIGHT_CENTER, format!("{:.0}%", v * 100.0), FontId::monospace(8.5), FIRE);
+            let sl = Rect::from_min_size(pos2(pr.min.x + 10.0, y + 14.0), vec2(pr.width() - 20.0, 4.0));
+            if let Some(nv) = hslider(ui, &p, ui.id().with(("mor-dyn-sl", k)), sl, v, 0.0, 1.0, FIRE) {
+                kr.set_dyn(|d| match key {
+                    "amp" => d.amp = nv,
+                    "freq" => d.freq = nv,
+                    "band" => d.band = nv,
+                    _ => d.trans = nv,
+                });
+            }
+            let _ = tip;
+        }
+        let (txt, col) = if let Some(e) = &dy.error { (format!("Error: {e}"), theme::RED) } else if dy.live { (format!("ENTRADA EN VIVO · nivel {:.0}% · tono {}", dy.level * 100.0, if dy.hz > 40.0 { format!("{:.0} Hz", dy.hz) } else { "—".into() }), FIRE) } else { ("Abriendo la entrada…".into(), MUTED) };
+        p.with_clip_rect(pr).text(pos2(pr.min.x + 10.0, pr.max.y - 7.0), Align2::LEFT_CENTER, txt, FontId::monospace(8.5), col);
+        p.rect_filled(Rect::from_min_size(pos2(pr.min.x + 10.0, pr.max.y - 2.5), vec2((pr.width() - 20.0) * if dy.live { dy.level } else { 0.0 }, 2.0)), CornerRadius::same(1), FIRE);
+    } else {
+        let rc = pos2(right.center().x, right.min.y + 16.0 + rad_h / 2.0);
+        let base = rad_h / 2.0 - 8.0;
+        let t = ui.input(|i| i.time) as f32;
+        let energy: f32 = (0..4).map(|i| if chs[i].secs > 0.0 && !chs[i].mute { chs[i].gain * w[i].sqrt() } else { 0.0 }).sum::<f32>() * if live { 1.0 } else { 0.18 };
+        let ring = |amp: f32, k1: f32, k2: f32, ph: f32, r0: f32| -> Vec<egui::Pos2> {
+            (0..=96).map(|i| {
+                let a = i as f32 / 96.0 * std::f32::consts::TAU;
+                let r = r0 + (a * k1 + ph).sin() * amp + (a * k2 - ph).cos() * amp * 0.6;
+                rc + vec2(a.cos(), a.sin()) * r.max(2.0)
+            }).collect()
+        };
+        p.add(egui::Shape::closed_line(ring(base * 0.14 * (0.3 + energy), 4.0 + m.cx * 8.0, 11.0, t * 2.0, base), Stroke::new(2.0, FIRE)));
+        p.add(egui::Shape::closed_line(ring(base * 0.12 * (0.3 + energy), 3.0 + m.cy * 5.0, 5.0, t * 2.6, base * 0.62), Stroke::new(1.5, Color32::from_rgb(0xD9, 0xD9, 0xD9))));
+    }
     // Cuatro esquinas (2 × 2): nombre, nivel, ✕ y activar.
     let cy0 = right.max.y - cards_h;
     let cw = (right.width() - 6.0) / 2.0;

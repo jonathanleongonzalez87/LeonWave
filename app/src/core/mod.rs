@@ -3,6 +3,7 @@ pub mod record;
 pub mod kratos;
 pub mod voice;
 pub mod tartarus;
+pub mod dyninput;
 pub mod audio_io;
 pub mod caches;
 pub mod context;
