@@ -84,6 +84,9 @@ pub struct AppContext {
     pub saved: HashMap<u32, u64>,
     /// Qué se sabe del archivo de origen de cada medio (canales, avisos, fecha en disco).
     pub src: HashMap<u32, SrcInfo>,
+    /// Última medición de loudness (material medido, resultado) y objetivo elegido.
+    pub loudness: Option<(String, super::loudness::Loudness)>,
+    pub loudness_preset: usize,
 }
 
 /// Un clip copiado: de audio (con su pista de origen) o de video.
@@ -149,6 +152,8 @@ impl Default for AppContext {
             paths: HashMap::new(),
             saved: HashMap::new(),
             src: HashMap::new(),
+            loudness: None,
+            loudness_preset: 0,
         }
     }
 }

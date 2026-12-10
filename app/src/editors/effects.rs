@@ -107,6 +107,53 @@ impl Editor for EffectsEditor {
                     });
                 }
                 ui.add_space(4.0);
+                theme::section(ui, "Loudness (LUFS)");
+                card(ui, |ui| {
+                    let presets = &crate::core::loudness::PRESETS;
+                    let cur = cx.ctx.loudness_preset.min(presets.len() - 1);
+                    egui::ComboBox::from_id_salt("loudness-preset").width(ui.available_width()).selected_text(format!("{} · {:.0} LUFS", presets[cur].name, presets[cur].lufs)).show_ui(ui, |ui| {
+                        for (i, p) in presets.iter().enumerate() {
+                            ui.selectable_value(&mut cx.ctx.loudness_preset, i, format!("{} · {:.0} LUFS", p.name, p.lufs));
+                        }
+                    });
+                    let preset = presets[cx.ctx.loudness_preset.min(presets.len() - 1)];
+                    ui.add_space(4.0);
+                    if let Some((name, m)) = &cx.ctx.loudness {
+                        let v = |x: Option<f64>, u: &str| x.map_or("—".to_string(), |x| format!("{x:.1} {u}"));
+                        let tp = if m.true_peak_db.is_finite() { format!("{:.1} dBTP", m.true_peak_db) } else { "—".into() };
+                        ui.label(RichText::new(name).size(10.0).color(theme::GRAY300));
+                        for (k, val) in [("Integrado", v(m.integrated, "LUFS")), ("Momentáneo máx.", v(m.momentary_max, "LUFS")), ("Corto plazo máx.", v(m.short_term_max, "LUFS")), ("Rango (LRA)", v(m.lra, "LU")), ("True peak", tp)] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(k).size(10.5).color(theme::GRAY300));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(val).size(11.0).strong().color(theme::CREAM));
+                                });
+                            });
+                        }
+                        if let Some(i) = m.integrated {
+                            let ok = (i - preset.lufs).abs() <= 1.0 && m.true_peak_db <= preset.tp_max;
+                            ui.label(RichText::new(if ok { "Cumple el objetivo" } else { "No cumple el objetivo" }).size(10.5).color(if ok { theme::BRONZE } else { theme::ORANGE }));
+                        }
+                    } else {
+                        ui.label(RichText::new("Mide el archivo (o la mezcla en Multipista) contra la norma BS.1770-4.").size(10.0).color(theme::GRAY300));
+                    }
+                    ui.add_space(4.0);
+                    let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
+                    ui.horizontal(|ui| {
+                        if quick(ui, "Medir", "Análisis offline", w).clicked() {
+                            cx.invoke("core.wave.loudness_measure", json!({}));
+                        }
+                        if quick(ui, "Normalizar", "Al objetivo", w).clicked() {
+                            cx.invoke("core.wave.loudness_normalize", json!({}));
+                        }
+                    });
+                    if cx.ctx.loudness.is_some() && quick(ui, "Exportar informe", "Texto (.txt)", ui.available_width()).clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Informe de texto", &["txt"]).set_file_name("informe_loudness.txt").save_file() {
+                            cx.invoke("core.wave.loudness_report", json!({"path": path.to_string_lossy()}));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 egui::Frame::new().fill(theme::GRAPHITE900).stroke(Stroke::new(1.0, theme::cream_a(0.1))).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {

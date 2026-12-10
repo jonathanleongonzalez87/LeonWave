@@ -10,6 +10,7 @@ pub mod context;
 pub mod dsp;
 pub mod events;
 pub mod history;
+pub mod loudness;
 pub mod meters;
 pub mod modules;
 pub mod project;
