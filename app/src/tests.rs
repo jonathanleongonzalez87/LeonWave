@@ -1241,7 +1241,7 @@ fn ares_mute_solo_y_asignacion_de_capas() {
     let v = k.layers();
     assert_eq!((v[1].offset_ms, v[1].gain), (500.0, 1.0), "desfase y ganancia se acotan");
     k.set_module(7);
-    assert_eq!(k.module(), 1);
+    assert_eq!(k.module(), 2, "el módulo se acota al último (Hephaestus)");
 }
 
 #[test]
@@ -1333,4 +1333,59 @@ fn el_color_de_la_pista_se_cambia_con_un_operador_validado() {
     u.sort();
     u.dedup();
     assert_eq!(u.len(), 32);
+}
+
+#[test]
+fn hephaestus_rpm_mapea_pitch_nivel_y_marcha() {
+    use crate::core::kratos::{eng_level, eng_pitch_st, gear_of, rpm_norm, Kratos, LayerAudio, IDLE_RPM, REDLINE_RPM};
+    assert_eq!((rpm_norm(IDLE_RPM), rpm_norm(REDLINE_RPM), rpm_norm(50.0), rpm_norm(99999.0)), (0.0, 1.0, 0.0, 1.0));
+    // El pitch sube con las RPM y cada canal tiene su recorrido; la turbina solo suena acelerando.
+    for ch in 0..4 {
+        assert_eq!(eng_pitch_st(ch, IDLE_RPM), 0.0);
+        assert!(eng_pitch_st(ch, 5000.0) > 0.0 && eng_pitch_st(ch, 9000.0) > eng_pitch_st(ch, 5000.0));
+        assert!((eng_level(ch, REDLINE_RPM) - 1.0).abs() < 1e-6);
+    }
+    assert_eq!(eng_level(2, IDLE_RPM), 0.0);
+    assert!(eng_pitch_st(2, REDLINE_RPM) > eng_pitch_st(0, REDLINE_RPM));
+    assert_eq!((gear_of(IDLE_RPM), gear_of(REDLINE_RPM)), (1, 6));
+    // El motor de audio recibe pitch/nivel por canal; un canal vacío o puenteado no suena.
+    let k = Kratos::default();
+    let a = LayerAudio { rate: 48_000, l: vec![0.3; 4800], r: vec![0.3; 4800] };
+    k.set_eng_layer(0, |l| l.gain = 0.5);
+    let (gate, _, level, looping) = k.engine_audio();
+    assert!(!gate && looping && level.iter().all(|x| *x == 0.0), "sin muestras no hay nivel");
+    k.set_engine(|e| {
+        e.on = true;
+        e.rpm = 9999.0;
+        e.oneshot = true;
+    });
+    assert_eq!(k.engine().rpm, REDLINE_RPM, "las RPM se acotan");
+    let (gate, pitch, _, looping) = k.engine_audio();
+    assert!(gate && !looping && (pitch[0] - eng_pitch_st(0, REDLINE_RPM)).abs() < 1e-6);
+    // Barrido automático: se mueve entre ralentí y línea roja.
+    k.set_engine(|e| e.auto = true);
+    k.engine_tick(0.0);
+    assert!((k.engine().rpm - IDLE_RPM).abs() < 1.0);
+    k.engine_tick(std::f64::consts::PI / 0.9);
+    assert!((k.engine().rpm - REDLINE_RPM).abs() < 1.0);
+    let _ = a;
+}
+
+#[test]
+fn la_voz_cambia_de_pitch_sin_escalones() {
+    use crate::core::voice::{Voice, VoiceParams, VoiceSrc};
+    let rate = 48_000u32;
+    let s: Vec<f32> = (0..rate as usize).map(|i| (i as f32 / rate as f32 * 300.0 * std::f32::consts::TAU).sin() * 0.8).collect();
+    let src = VoiceSrc { l: std::sync::Arc::new(s.clone()), r: std::sync::Arc::new(s), rate };
+    let mut v = Voice::default();
+    v.set_source(src);
+    let mut p = VoiceParams { gate: true, level: 1.0, ..Default::default() };
+    for _ in 0..4800 {
+        v.next(&p, rate);
+    }
+    // Un salto de 12 st repentino debe notarse con suavidad: la lectura no avanza el doble de golpe.
+    p.pitch_st = 12.0;
+    let out: Vec<f32> = (0..2400).map(|_| v.next(&p, rate).0).collect();
+    let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(jump < 0.5, "salto brusco al cambiar el pitch: {jump}");
 }
