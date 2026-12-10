@@ -91,6 +91,8 @@ pub struct AppContext {
     /// Última medición de loudness (material medido, resultado) y objetivo elegido.
     pub loudness: Option<(String, super::loudness::Loudness)>,
     pub loudness_preset: usize,
+    /// Lo que midió la cadena del bastidor en el último buffer de reproducción (y su frecuencia).
+    pub fx_report: Option<(std::sync::Arc<super::fx::FxReport>, f64)>,
 }
 
 /// Un clip copiado: de audio (con su pista de origen) o de video.
@@ -160,6 +162,7 @@ impl Default for AppContext {
             src: HashMap::new(),
             loudness: None,
             loudness_preset: 0,
+            fx_report: None,
         }
     }
 }

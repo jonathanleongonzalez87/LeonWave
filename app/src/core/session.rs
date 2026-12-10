@@ -14,6 +14,9 @@ use serde_json::Value;
 
 use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_VIDEO_LANES};
 
+/// Efectos máximos que se leen de una sesión.
+const MAX_FX_SLOTS: usize = 16;
+
 const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
 /// Límites al abrir (un archivo corrupto o malicioso no puede pedir memoria sin tope).
@@ -66,8 +69,13 @@ fn valid_tc_start(r: super::timecode::FrameRate, tc: [u32; 4]) -> [u32; 4] {
 #[derive(Serialize, Deserialize)]
 struct FxDto {
     name: String,
+    /// Texto de la versión anterior al Issue #4; se escribe por compatibilidad y se ignora al abrir.
+    #[serde(default)]
     detail: String,
     enabled: bool,
+    /// Opcional: las sesiones anteriores al Issue #4 no lo tienen (se deduce del nombre).
+    #[serde(default)]
+    params: Option<super::fx::FxParams>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,7 +169,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         next_id: p.next_id,
         frame_rate: p.frame_rate,
         tc_start: p.tc_start,
-        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail.clone(), enabled: f.enabled }).collect(),
+        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail(), enabled: f.enabled, params: Some(f.params.clone()) }).collect(),
         files: p
             .files
             .iter()
@@ -399,7 +407,17 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         tracks,
         master_vol: h.master_vol.clamp(0.0, 1.0),
         out_gain_db: h.out_gain_db.clamp(-24.0, 12.0),
-        fx_slots: h.fx_slots.iter().map(|f| Ok(FxSlot { name: text(&f.name, "efecto")?, detail: text(&f.detail, "efecto")?, enabled: f.enabled })).collect::<Result<_, String>>()?,
+        fx_slots: h
+            .fx_slots
+            .iter()
+            .take(MAX_FX_SLOTS)
+            .map(|f| {
+                let name = text(&f.name, "efecto")?;
+                let mut params = f.params.clone().unwrap_or_else(|| super::fx::FxParams::from_name(&name));
+                params.sanitize();
+                Ok(FxSlot { name, enabled: f.enabled, params })
+            })
+            .collect::<Result<_, String>>()?,
         tempo: h.tempo,
         bars: h.bars,
         video_clips,

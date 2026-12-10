@@ -29,6 +29,9 @@ pub struct AudioPrefs {
     pub input_latency_ms: f32,
 }
 
+/// Fundido cruzado al cambiar el buffer en plena reproducción (ms).
+pub const XFADE_MS: f64 = 20.0;
+
 /// Tamaños de buffer ofrecidos en la ventana.
 pub const BUFFER_SIZES: [u32; 6] = [64, 128, 256, 512, 1024, 2048];
 
@@ -97,6 +100,10 @@ pub struct PlayBuf {
 #[derive(Default)]
 struct Shared {
     buf: Mutex<Option<PlayBuf>>,
+    /// Buffer anterior a un `swap_buffer`: se funde con el nuevo durante `xfade` muestras
+    /// para que cambiar un parámetro en plena reproducción no suene como un clic.
+    prev: Mutex<Option<PlayBuf>>,
+    xfade: AtomicU32,
     pos: AtomicU64,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -207,6 +214,7 @@ impl AudioEngine {
     }
 
     pub fn start(&self, buf: PlayBuf, from: f64, loop_range: (f64, f64), looping: bool) {
+        self.shared.xfade.store(0, Ordering::Relaxed);
         if let Ok(mut b) = self.shared.buf.lock() {
             *b = Some(buf);
         }
@@ -218,9 +226,14 @@ impl AudioEngine {
     }
 
     /// Cambia el audio en curso (por ejemplo, tras mover un fader) sin cortar la reproducción.
+    /// El buffer anterior se funde con el nuevo en `XFADE_MS` (sin clics al mover parámetros).
     pub fn swap_buffer(&self, buf: PlayBuf) {
-        if let Ok(mut b) = self.shared.buf.lock() {
-            *b = Some(buf);
+        let old = self.shared.buf.lock().ok().and_then(|mut b| b.replace(buf));
+        if let Ok(mut p) = self.shared.prev.lock() {
+            // El buffer que se suelta aquí se libera en este hilo, no en el de audio.
+            *p = old;
+            let n = (self.device_rate as f64 * XFADE_MS / 1000.0) as u32;
+            self.shared.xfade.store(if p.is_some() { n.max(1) } else { 0 }, Ordering::Relaxed);
         }
     }
 
@@ -332,6 +345,10 @@ where
                 let playing = shared.playing.load(Ordering::Relaxed);
                 let guard = if playing { shared.buf.try_lock().ok() } else { None };
                 let buf = guard.as_ref().and_then(|g| g.as_ref());
+                let mut xf_left = shared.xfade.load(Ordering::Relaxed);
+                let prev_guard = if playing && xf_left > 0 { shared.prev.try_lock().ok() } else { None };
+                let prev = prev_guard.as_ref().and_then(|g| g.as_ref());
+                let xf_len = ((rate as f64 * XFADE_MS / 1000.0) as u32).max(1);
                 let mut pos = f64_load(&shared.pos);
                 let ls = f64_load(&shared.loop_start);
                 let le = f64_load(&shared.loop_end);
@@ -404,6 +421,17 @@ where
                                 l = buf.l[i] * buf.gain;
                                 r = buf.r[i] * buf.gain;
                             }
+                            if xf_left > 0 {
+                                if let Some(pb) = prev {
+                                    // Del buffer viejo al nuevo, con ganancias complementarias.
+                                    let w = xf_left.min(xf_len) as f32 / xf_len as f32;
+                                    let j = (pos * pb.sr as f64) as usize;
+                                    let (ol, or) = if j < pb.l.len() { (pb.l[j] * pb.gain, pb.r[j] * pb.gain) } else { (0.0, 0.0) };
+                                    l = l * (1.0 - w) + ol * w;
+                                    r = r * (1.0 - w) + or * w;
+                                }
+                                xf_left -= 1;
+                            }
                             if met {
                                 let beat = (pos * bpm / 60.0).floor() as i64;
                                 if beat != last_beat {
@@ -461,6 +489,9 @@ where
                 }
                 if buf.is_some() {
                     f64_store(&shared.pos, pos.min(end));
+                }
+                if prev.is_some() {
+                    shared.xfade.store(xf_left, Ordering::Relaxed);
                 }
                 shared.peak_l.store(pk_l.to_bits(), Ordering::Relaxed);
                 shared.peak_r.store(pk_r.to_bits(), Ordering::Relaxed);

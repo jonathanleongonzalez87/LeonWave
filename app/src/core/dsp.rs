@@ -364,8 +364,15 @@ pub fn track_audible(p: &Project, t: &super::project::Track) -> bool {
     !t.mute && (!p.any_solo() || t.solo)
 }
 
-/// Mezcla toda la sesión a 48 kHz. Devuelve (L, R).
+/// Mezcla toda la sesión a 48 kHz con la cadena del bastidor. Devuelve (L, R).
 pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
+    let (l, r, _) = mixdown_fx(p);
+    (l, r)
+}
+
+/// Como `mixdown`, y además lo que midió la cadena de efectos (reducción de ganancia).
+/// Reproducción y exportación usan esta misma función: suenan igual.
+pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
     let sr = SESSION_RATE as f64;
     let n = (p.session_len() * sr) as usize + 1;
     let mut l = vec![0.0f32; n];
@@ -405,12 +412,14 @@ pub fn mixdown(p: &Project) -> (Vec<f32>, Vec<f32>) {
             }
         }
     }
+    // Bastidor: inserción en el bus master, antes del fader y de la ganancia de salida.
+    let rep = super::fx::process_chain(&p.fx_slots, sr, &mut l, &mut r);
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;
     for i in 0..n {
         l[i] *= mg;
         r[i] *= mg;
     }
-    (l, r)
+    (l, r, rep)
 }
 
 /// Nivel aproximado (pico) de una pista alrededor del instante `time` de la sesión.
