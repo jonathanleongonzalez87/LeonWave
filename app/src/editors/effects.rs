@@ -102,8 +102,9 @@ impl Editor for EffectsEditor {
                             }
                             let head = ui
                                 .vertical(|ui| {
-                                    ui.label(RichText::new(&s.name).size(11.5).color(if s.enabled { theme::CREAM } else { theme::GRAY300 }));
-                                    ui.label(RichText::new(s.detail()).size(10.0).color(theme::GRAY300));
+                                    // No seleccionables: si no, el clic sostenido selecciona el texto en vez de arrastrar.
+                                    ui.add(egui::Label::new(RichText::new(&s.name).size(11.5).color(if s.enabled { theme::CREAM } else { theme::GRAY300 })).selectable(false));
+                                    ui.add(egui::Label::new(RichText::new(s.detail()).size(10.0).color(theme::GRAY300)).selectable(false));
                                 })
                                 .response;
                             let grip = ui.interact(head.rect, egui::Id::new(("fx-drag", cx.area_id, i)), egui::Sense::drag());
