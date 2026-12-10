@@ -407,17 +407,21 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         tracks,
         master_vol: h.master_vol.clamp(0.0, 1.0),
         out_gain_db: h.out_gain_db.clamp(-24.0, 12.0),
-        fx_slots: h
-            .fx_slots
-            .iter()
-            .take(MAX_FX_SLOTS)
-            .map(|f| {
-                let name = text(&f.name, "efecto")?;
-                let mut params = f.params.clone().unwrap_or_else(|| super::fx::FxParams::from_name(&name));
-                params.sanitize();
-                Ok(FxSlot { name, enabled: f.enabled, params })
-            })
-            .collect::<Result<_, String>>()?,
+        fx_slots: {
+            let mut v = h
+                .fx_slots
+                .iter()
+                .take(MAX_FX_SLOTS)
+                .map(|f| {
+                    let name = text(&f.name, "efecto")?;
+                    let mut params = f.params.clone().unwrap_or_else(|| super::fx::FxParams::from_name(&name));
+                    params.sanitize();
+                    Ok(FxSlot { name, enabled: f.enabled, params })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            super::project::ensure_limiter(&mut v);
+            v
+        },
         tempo: h.tempo,
         bars: h.bars,
         video_clips,

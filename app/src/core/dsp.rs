@@ -412,13 +412,9 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
             }
         }
     }
-    // Bastidor: inserción en el bus master, antes del fader y de la ganancia de salida.
-    let rep = super::fx::process_chain(&p.fx_slots, sr, &mut l, &mut r);
+    // Bus master: inserciones del bastidor, fader × ganancia de salida y, al final, el limitador.
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;
-    for i in 0..n {
-        l[i] *= mg;
-        r[i] *= mg;
-    }
+    let rep = super::fx::render_master(&p.fx_slots, sr, &mut l, &mut r, mg);
     (l, r, rep)
 }
 

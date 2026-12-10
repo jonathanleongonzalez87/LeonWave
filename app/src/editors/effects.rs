@@ -7,7 +7,7 @@ use serde_json::json;
 use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
-use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams};
+use crate::core::fx::{self, BandKind, CompParams, EqParams, FxParams, LimiterParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -78,6 +78,7 @@ impl Editor for EffectsEditor {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, i, eq, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
+                                FxParams::Limiter(lp) => limiter_ui(ui, cx, i, lp, s.enabled),
                                 FxParams::Denoise => {}
                             }
                             if ui.small_button("Restablecer").clicked() {
@@ -305,42 +306,38 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, eq: &EqParams, enabl
     });
 }
 
-type CompRow = (&'static str, &'static str, f32, (f32, f32), &'static str, bool);
+/// (etiqueta, clave del operador, valor, rango, sufijo, escala logarítmica)
+type ParamRow = (&'static str, &'static str, f32, (f32, f32), &'static str, bool);
 
-fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, enabled: bool) {
-    // Medidor de reducción de ganancia: sigue al cabezal sobre la mezcla procesada.
-    let gr = match (&cx.ctx.fx_report, enabled && cx.ctx.playing) {
-        (Some((rep, sr)), true) => rep.gr_at(cx.ctx.playhead, *sr),
+/// Medidor de reducción de ganancia de un efecto: sigue al cabezal sobre el audio procesado.
+fn gr_meter(ui: &mut egui::Ui, cx: &EditorCx, slot: usize, enabled: bool, scale_db: f32) {
+    let meter = cx.ctx.fx_report.as_ref().and_then(|(rep, sr)| rep.meter(slot).map(|m| (m, *sr)));
+    let gr = match (meter, enabled && cx.ctx.playing) {
+        (Some((m, sr)), true) => m.gr_at(cx.ctx.playhead, sr),
         _ => 0.0,
     };
-    let gr_max = cx.ctx.fx_report.as_ref().map(|(r, _)| r.gr_max_db).unwrap_or(0.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Reducción").size(10.5).color(theme::GRAY300));
         let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 70.0).max(40.0), 10.0), egui::Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(3), theme::GRAPHITE900);
-        // Escala de 0 a 24 dB, de derecha a izquierda (como en una consola).
-        let w = (gr / 24.0).clamp(0.0, 1.0) * rect.width();
+        // De derecha a izquierda, como en una consola.
+        let w = (gr / scale_db).clamp(0.0, 1.0) * rect.width();
         p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.right() - w, rect.top()), rect.max), CornerRadius::same(3), theme::ORANGE);
         ui.label(RichText::new(if gr < 0.05 { "0.0 dB".to_string() } else { format!("{:.1} dB", -gr) }).size(10.5).strong().color(theme::CREAM));
     });
-    let max_txt = match &cx.ctx.fx_report {
-        Some(_) if enabled => format!("Máxima en lo reproducido: {:.1} dB", -gr_max),
+    let max_txt = match meter {
+        Some((m, _)) if enabled => format!("Máxima en lo reproducido: {:.1} dB", -m.max_db),
         _ => "Reproduce para medir la reducción".to_string(),
     };
     ui.label(RichText::new(max_txt).size(10.0).color(theme::GRAY300));
+}
+
+/// Deslizadores de parámetros; cada arrastre es un solo paso de deshacer.
+fn param_rows(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, rows: &[ParamRow]) {
     // Etiqueta (78) + deslizador + valor (≈70).
     ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(50.0);
-    // (etiqueta, clave del operador, valor, rango, sufijo, escala logarítmica)
-    let rows: [CompRow; 6] = [
-        ("Umbral", "threshold_db", c.threshold_db, fx::COMP_THRESHOLD_RANGE, " dB", false),
-        ("Ratio", "ratio", c.ratio, fx::COMP_RATIO_RANGE, ":1", true),
-        ("Ataque", "attack_ms", c.attack_ms, fx::COMP_ATTACK_RANGE, " ms", true),
-        ("Liberación", "release_ms", c.release_ms, fx::COMP_RELEASE_RANGE, " ms", true),
-        ("Rodilla", "knee_db", c.knee_db, fx::COMP_KNEE_RANGE, " dB", false),
-        ("Compensación", "makeup_db", c.makeup_db, fx::COMP_MAKEUP_RANGE, " dB", false),
-    ];
-    for (label, key, val, (lo, hi), suffix, log) in rows {
+    for &(label, key, val, (lo, hi), suffix, log) in rows {
         ui.horizontal(|ui| {
             ui.add_sized([78.0, 16.0], egui::Label::new(RichText::new(label).size(10.5).color(theme::GRAY300)));
             let mut v = val;
@@ -351,6 +348,38 @@ fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, en
             }
         });
     }
+}
+
+fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, enabled: bool) {
+    gr_meter(ui, cx, slot, enabled, 24.0);
+    param_rows(
+        ui,
+        cx,
+        slot,
+        &[
+            ("Umbral", "threshold_db", c.threshold_db, fx::COMP_THRESHOLD_RANGE, " dB", false),
+            ("Ratio", "ratio", c.ratio, fx::COMP_RATIO_RANGE, ":1", true),
+            ("Ataque", "attack_ms", c.attack_ms, fx::COMP_ATTACK_RANGE, " ms", true),
+            ("Liberación", "release_ms", c.release_ms, fx::COMP_RELEASE_RANGE, " ms", true),
+            ("Rodilla", "knee_db", c.knee_db, fx::COMP_KNEE_RANGE, " dB", false),
+            ("Compensación", "makeup_db", c.makeup_db, fx::COMP_MAKEUP_RANGE, " dB", false),
+        ],
+    );
+}
+
+fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, lp: &LimiterParams, enabled: bool) {
+    ui.label(RichText::new("Siempre al final del master, después de la ganancia de salida: nada pasa del techo.").size(10.0).color(theme::GRAY300));
+    gr_meter(ui, cx, slot, enabled, 12.0);
+    param_rows(
+        ui,
+        cx,
+        slot,
+        &[
+            ("Techo", "ceiling_db", lp.ceiling_db, fx::LIM_CEILING_RANGE, " dBFS", false),
+            ("Lookahead", "lookahead_ms", lp.lookahead_ms, fx::LIM_LOOKAHEAD_RANGE, " ms", true),
+            ("Liberación", "release_ms", lp.release_ms, fx::LIM_RELEASE_RANGE, " ms", true),
+        ],
+    );
 }
 
 /// Lee «3200», «3.2k» o «3,2 kHz» como hercios.

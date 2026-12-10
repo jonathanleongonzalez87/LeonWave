@@ -444,6 +444,7 @@ impl Addon for MultitrackModule {
 
         // Parámetros de un efecto. EQ: {"slot", "band", "on"?, "freq"?, "gain_db"?, "q"?}.
         // Compresor: {"slot", "threshold_db"?, "ratio"?, "attack_ms"?, "release_ms"?, "knee_db"?, "makeup_db"?}.
+        // Limitador: {"slot", "ceiling_db"?, "lookahead_ms"?, "release_ms"?}.
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
             use crate::core::fx::FxParams;
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
@@ -473,6 +474,13 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
+                FxParams::Limiter(lp) => {
+                    for (k, dst) in [("ceiling_db", &mut lp.ceiling_db), ("lookahead_ms", &mut lp.lookahead_ms), ("release_ms", &mut lp.release_ms)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
                 FxParams::Denoise => return Err("La reducción de ruido todavía no tiene parámetros".into()),
             }
             slot.params.sanitize();
@@ -480,12 +488,13 @@ impl Addon for MultitrackModule {
         }).category("Efectos"))?;
 
         r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
-            use crate::core::fx::{CompParams, EqParams, FxParams};
+            use crate::core::fx::{CompParams, EqParams, FxParams, LimiterParams};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
             slot.params = match slot.params {
                 FxParams::Eq(_) => FxParams::Eq(EqParams::default()),
                 FxParams::Comp(_) => FxParams::Comp(CompParams::default()),
+                FxParams::Limiter(_) => FxParams::Limiter(LimiterParams::default()),
                 FxParams::Denoise => FxParams::Denoise,
             };
             Ok(format!("{}: valores por defecto", slot.name))

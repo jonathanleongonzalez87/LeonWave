@@ -60,7 +60,7 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 ## Bastidor de efectos (Issue #4)
 | Valor | Número | Origen |
 |---|---|---|
-| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida | diseño |
+| Lugar de la cadena | bus master, después de las pistas y antes del fader master y la ganancia de salida; el limitador, siempre al final (después de ambos) | diseño |
 | Filtros del EQ | biquads de 2.º orden, fórmulas del «Audio EQ Cookbook» (R. Bristow-Johnson) | referencia pública |
 | Bandas del EQ | HP 80 Hz (apagado), estante grave 120 Hz, campanas 400 Hz / 1.2 kHz / 3.2 kHz, estante agudo 8 kHz, LP 18 kHz (apagado) | **estimado** |
 | Rangos del EQ | 20 Hz a 20 kHz, ±18 dB, Q 0.1 a 18; HP/LP y estantes con Q de Butterworth (0.707) | **estimado** |
@@ -70,4 +70,6 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Detector del compresor | pico enlazado en estéreo, envolvente en dB; ataque y liberación = constante de tiempo (63 %) | diseño (verificado en pruebas) |
 | Fundido al cambiar el buffer en plena reproducción | 20 ms, ganancias complementarias | **estimado** |
 | Medidor de reducción | un valor máximo cada 480 muestras (10 ms a 48 kHz), escala 0 a 24 dB | **estimado** |
-
+| Limitador por defecto | techo −1.0 dBFS, lookahead 5 ms, liberación 100 ms; apagado | **estimado** |
+| Rangos del limitador | techo −24 a 0 dBFS, lookahead 0.5 a 20 ms, liberación 5 a 2000 ms | **estimado** |
+| Limitador: forma de la reducción | mínimo de las próximas L muestras y media móvil de L (rampa lineal); techo exacto por muestra (pico de muestra, no true peak) | diseño (verificado en pruebas) |

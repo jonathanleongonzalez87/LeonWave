@@ -1,4 +1,4 @@
-//! Efectos reales del Bastidor (Issue #4): EQ paramétrico y compresor.
+//! Efectos reales del Bastidor (Issue #4): EQ paramétrico, compresor y limitador.
 //!
 //! La cadena se procesa sobre la mezcla ya hecha (después de las pistas y antes del fader master),
 //! con la misma función en la reproducción y en la exportación: ambos dan el mismo resultado.
@@ -7,6 +7,9 @@
 //!   7 bandas: pasa altos, estante grave, 3 de campana, estante agudo y pasa bajos.
 //! - Compresor: de alimentación hacia adelante, detector de pico enlazado en estéreo, rodilla suave
 //!   y suavizado del envolvente en dB con constantes de tiempo de ataque y liberación (63 %).
+//! - Limitador: va siempre al final del bus master (después del fader y de la ganancia de salida),
+//!   así el techo es de verdad el pico máximo de lo que sale. Mira hacia adelante (lookahead):
+//!   la ganancia baja en rampa antes de que llegue el pico y el techo se cumple muestra a muestra.
 
 use serde::{Deserialize, Serialize};
 
@@ -139,12 +142,34 @@ impl CompParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LimiterParams {
+    /// Techo: pico máximo de la salida (dBFS).
+    pub ceiling_db: f32,
+    /// Cuánto se adelanta la reducción al pico (ms): también es la duración de la rampa de bajada.
+    pub lookahead_ms: f32,
+    /// Constante de tiempo de la recuperación (63 %), en ms.
+    pub release_ms: f32,
+}
+
+pub const LIM_CEILING_RANGE: (f32, f32) = (-24.0, 0.0);
+pub const LIM_LOOKAHEAD_RANGE: (f32, f32) = (0.5, 20.0);
+pub const LIM_RELEASE_RANGE: (f32, f32) = (5.0, 2_000.0);
+
+impl Default for LimiterParams {
+    fn default() -> Self {
+        LimiterParams { ceiling_db: -1.0, lookahead_ms: 5.0, release_ms: 100.0 }
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FxParams {
     Eq(EqParams),
     Comp(CompParams),
+    /// Limitador con lookahead: se procesa siempre al final del bus master.
+    Limiter(LimiterParams),
     /// Reducción de ruido: todavía sin procesamiento (siguiente paso del Issue #4).
     Denoise,
 }
@@ -165,6 +190,8 @@ impl FxParams {
             FxParams::Eq(EqParams::default())
         } else if n.contains("compres") {
             FxParams::Comp(CompParams::default())
+        } else if n.contains("limit") {
+            FxParams::Limiter(LimiterParams::default())
         } else {
             FxParams::Denoise
         }
@@ -191,6 +218,11 @@ impl FxParams {
                 c.release_ms = clampf(c.release_ms, COMP_RELEASE_RANGE, 120.0);
                 c.knee_db = clampf(c.knee_db, COMP_KNEE_RANGE, 6.0);
                 c.makeup_db = clampf(c.makeup_db, COMP_MAKEUP_RANGE, 0.0);
+            }
+            FxParams::Limiter(lp) => {
+                lp.ceiling_db = clampf(lp.ceiling_db, LIM_CEILING_RANGE, -1.0);
+                lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
+                lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
             FxParams::Denoise => {}
         }
@@ -219,6 +251,7 @@ impl FxParams {
                 }
             }
             FxParams::Comp(c) => format!("{:.1}:1 · Umbral {:.0} dB · {:.0}/{:.0} ms", c.ratio, c.threshold_db, c.attack_ms, c.release_ms),
+            FxParams::Limiter(lp) => format!("Techo {:.1} dBFS · {:.1}/{:.0} ms", lp.ceiling_db, lp.lookahead_ms, lp.release_ms),
             FxParams::Denoise => "Pendiente: aún no procesa el audio".into(),
         }
     }
@@ -306,21 +339,64 @@ impl Biquad {
 /// Muestras por punto del registro de reducción de ganancia (10 ms a 48 kHz).
 pub const GR_BLOCK: usize = 480;
 
-/// Lo que mide la cadena al procesar: reducción de ganancia del compresor (dB, ≥ 0), un valor
-/// máximo por bloque de `GR_BLOCK` muestras, para el medidor que sigue al cabezal.
+/// Reducción de ganancia (dB, ≥ 0) de un efecto: un valor máximo por bloque de `GR_BLOCK`
+/// muestras, para el medidor que sigue al cabezal, y la máxima de todo lo procesado.
 #[derive(Clone, Debug, Default)]
-pub struct FxReport {
+pub struct SlotMeter {
+    pub slot: usize,
     pub gr_db: Vec<f32>,
-    pub gr_max_db: f32,
+    pub max_db: f32,
 }
 
-impl FxReport {
-    /// Reducción de ganancia en el instante `t` (segundos) de la mezcla procesada a `sr`.
+impl SlotMeter {
+    /// Reducción en el instante `t` (segundos) del audio procesado a `sr`.
     pub fn gr_at(&self, t: f64, sr: f64) -> f32 {
         if t < 0.0 {
             return 0.0;
         }
         self.gr_db.get((t * sr) as usize / GR_BLOCK).copied().unwrap_or(0.0)
+    }
+}
+
+/// Lo que midió la cadena al procesar: un medidor por cada compresor o limitador activo.
+#[derive(Clone, Debug, Default)]
+pub struct FxReport {
+    pub meters: Vec<SlotMeter>,
+}
+
+impl FxReport {
+    pub fn meter(&self, slot: usize) -> Option<&SlotMeter> {
+        self.meters.iter().find(|m| m.slot == slot)
+    }
+}
+
+/// Acumula la reducción muestra a muestra en bloques de `GR_BLOCK`.
+struct GrLog {
+    blocks: Vec<f32>,
+    bmax: f32,
+    gmax: f32,
+    i: usize,
+}
+
+impl GrLog {
+    fn new(n: usize) -> Self {
+        GrLog { blocks: Vec::with_capacity(n / GR_BLOCK + 1), bmax: 0.0, gmax: 0.0, i: 0 }
+    }
+    fn push(&mut self, gr_db: f32) {
+        self.bmax = self.bmax.max(gr_db);
+        self.i += 1;
+        if self.i.is_multiple_of(GR_BLOCK) {
+            self.blocks.push(self.bmax);
+            self.gmax = self.gmax.max(self.bmax);
+            self.bmax = 0.0;
+        }
+    }
+    fn finish(mut self) -> (Vec<f32>, f32) {
+        if !self.i.is_multiple_of(GR_BLOCK) {
+            self.blocks.push(self.bmax);
+            self.gmax = self.gmax.max(self.bmax);
+        }
+        (self.blocks, self.gmax)
     }
 }
 
@@ -330,7 +406,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
         s.enabled
             && match &s.params {
                 FxParams::Eq(eq) => !eq.is_neutral(),
-                FxParams::Comp(_) => true,
+                FxParams::Comp(_) | FxParams::Limiter(_) => true,
                 FxParams::Denoise => false,
             }
     })
@@ -344,15 +420,18 @@ pub fn eq_process(eq: &EqParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
     }
 }
 
+/// Coeficiente de un filtro de un polo con constante de tiempo `ms` (63 %).
+fn time_coef(ms: f32, sr: f64) -> f64 {
+    (-1.0 / ((ms as f64 / 1000.0) * sr).max(1e-9)).exp()
+}
+
 /// Compresor enlazado en estéreo. Devuelve la reducción de ganancia por bloque y la máxima.
 pub fn comp_process(c: &CompParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (Vec<f32>, f32) {
-    let coef = |ms: f32| (-1.0 / ((ms as f64 / 1000.0) * sr).max(1e-9)).exp();
-    let (ca, cr) = (coef(c.attack_ms), coef(c.release_ms));
+    let (ca, cr) = (time_coef(c.attack_ms, sr), time_coef(c.release_ms, sr));
     let makeup = c.makeup_db as f64;
     let n = l.len().min(r.len());
     let mut env = 0.0f64;
-    let mut blocks = Vec::with_capacity(n / GR_BLOCK + 1);
-    let (mut bmax, mut gmax) = (0.0f32, 0.0f32);
+    let mut log = GrLog::new(n);
     for i in 0..n {
         let peak = (l[i].abs().max(r[i].abs()) as f64).max(1e-12);
         let target = c.gain_reduction_db(20.0 * peak.log10());
@@ -361,36 +440,111 @@ pub fn comp_process(c: &CompParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (V
         let g = super::dsp::db_to_lin(makeup - env) as f32;
         l[i] *= g;
         r[i] *= g;
-        bmax = bmax.max(env as f32);
-        if (i + 1).is_multiple_of(GR_BLOCK) {
-            blocks.push(bmax);
-            gmax = gmax.max(bmax);
-            bmax = 0.0;
-        }
+        log.push(env as f32);
     }
-    if !n.is_multiple_of(GR_BLOCK) {
-        blocks.push(bmax);
-        gmax = gmax.max(bmax);
-    }
-    (blocks, gmax)
+    log.finish()
 }
 
-/// Procesa la cadena del bastidor sobre (L, R) en orden. Los efectos apagados se saltan.
+/// Muestras de lookahead del limitador a `sr`.
+pub fn limiter_lookahead(p: &LimiterParams, sr: f64) -> usize {
+    ((p.lookahead_ms as f64 / 1000.0) * sr).round().max(1.0) as usize
+}
+
+/// Limitador con lookahead, enlazado en estéreo. El techo se cumple en cada muestra.
+///
+/// Con `L` = muestras de lookahead y `req[n]` = ganancia que deja la muestra `n` en el techo:
+/// 1. `h[k] = min(req[k..k+L])`: lo que pide el pico más alto de las próximas `L` muestras;
+/// 2. `s[n] = media(h[n-L+1..=n])`: rampa lineal de `L` muestras (sin saltos, sin clics), y como
+///    todas esas ventanas contienen `n`, `s[n] ≤ req[n]`;
+/// 3. la recuperación sube con constante de tiempo `release_ms` y nunca por encima de `s`.
+///
+/// Se procesa en flujo (línea de retardo de `L` muestras): la memoria no depende del largo.
+/// Fuera de línea no hay latencia: la salida se escribe en la posición de su entrada.
+pub fn limiter_process(p: &LimiterParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> (Vec<f32>, f32) {
+    use std::collections::VecDeque;
+    let n = l.len().min(r.len());
+    let ceil = super::dsp::db_to_lin(p.ceiling_db as f64);
+    let la = limiter_lookahead(p, sr);
+    let cr = time_coef(p.release_ms, sr);
+    let mut delay: VecDeque<(f32, f32)> = VecDeque::with_capacity(la + 1);
+    // Mínimo deslizante: (índice, req) con req creciente desde el frente.
+    let mut mins: VecDeque<(usize, f64)> = VecDeque::with_capacity(la + 1);
+    // Últimos `L` valores de h (antes del inicio valen 1: sin reducción) y su suma.
+    let mut hs: VecDeque<f64> = std::iter::repeat_n(1.0, la - 1).collect();
+    let mut sum = (la - 1) as f64;
+    let mut g = 1.0f64;
+    let mut log = GrLog::new(n);
+    for i in 0..n + la - 1 {
+        let x = if i < n { (l[i], r[i]) } else { (0.0, 0.0) };
+        let pk = x.0.abs().max(x.1.abs()) as f64;
+        let req = if pk > ceil { ceil / pk } else { 1.0 };
+        while mins.back().is_some_and(|&(_, v)| v >= req) {
+            mins.pop_back();
+        }
+        mins.push_back((i, req));
+        delay.push_back(x);
+        if i + 1 < la {
+            continue;
+        }
+        // Ya se conoce h[k] para k = i - L + 1 y, con él, la salida de la muestra k.
+        let k = i + 1 - la;
+        while mins.front().is_some_and(|&(j, _)| j < k) {
+            mins.pop_front();
+        }
+        let h = mins.front().map_or(1.0, |&(_, v)| v);
+        hs.push_back(h);
+        sum += h;
+        if hs.len() > la {
+            sum -= hs.pop_front().unwrap_or(1.0);
+        }
+        let s = (sum / la as f64).min(1.0);
+        g = if s < g { s } else { g + (s - g) * (1.0 - cr) };
+        let (xl, xr) = delay.pop_front().unwrap_or((0.0, 0.0));
+        if k < n {
+            // Red de seguridad ante el redondeo: el techo es una garantía.
+            let c = ceil as f32;
+            l[k] = ((xl as f64 * g) as f32).clamp(-c, c);
+            r[k] = ((xr as f64 * g) as f32).clamp(-c, c);
+            log.push((-20.0 * g.max(1e-12).log10()) as f32);
+        }
+    }
+    log.finish()
+}
+
+/// Inserciones del bastidor sobre (L, R), en orden, antes del fader master. Los efectos apagados
+/// se saltan y el limitador no va aquí (ver `process_final`).
 pub fn process_chain(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) -> FxReport {
     let mut rep = FxReport::default();
-    for s in slots.iter().filter(|s| s.enabled) {
+    for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
         match &s.params {
             FxParams::Eq(eq) => eq_process(eq, sr, l, r),
             FxParams::Comp(c) => {
-                let (gr, max) = comp_process(c, sr, l, r);
-                // Con dos compresores en cadena se muestra el que más reduce.
-                if max >= rep.gr_max_db {
-                    rep.gr_db = gr;
-                    rep.gr_max_db = max;
-                }
+                let (gr_db, max_db) = comp_process(c, sr, l, r);
+                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
             }
-            FxParams::Denoise => {}
+            FxParams::Limiter(_) | FxParams::Denoise => {}
         }
     }
+    rep
+}
+
+/// Limitadores activos: la última etapa del bus master, después del fader y la ganancia de salida.
+pub fn process_final(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32], rep: &mut FxReport) {
+    for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
+        if let FxParams::Limiter(lp) = &s.params {
+            let (gr_db, max_db) = limiter_process(lp, sr, l, r);
+            rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
+        }
+    }
+}
+
+/// Bus master completo: inserciones, ganancia (fader × salida) y limitador. Es lo único que
+/// usan la reproducción y la exportación, así suenan igual.
+pub fn render_master(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32], gain: f32) -> FxReport {
+    let mut rep = process_chain(slots, sr, l, r);
+    if gain != 1.0 {
+        l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= gain);
+    }
+    process_final(slots, sr, l, r, &mut rep);
     rep
 }
