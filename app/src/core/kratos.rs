@@ -259,8 +259,133 @@ pub fn prepare_slice(loaded: &Loaded, start: f64, end: f64) -> (Vec<f32>, Vec<f3
     (l, r)
 }
 
+// ---- Ares: arsenal de 4 capas ----
+
+pub const LAYER_NAMES: [&str; 4] = ["STRIKE", "FORGE", "QUAKE", "ECHO"];
+pub const LAYER_ROLES: [&str; 4] = ["Transient", "Core Body", "Sub Thump", "Canyon Tail"];
+/// Categorías de la biblioteca de donde sale cada capa al randomizar.
+const LAYER_CATS: [&[&str]; 4] = [&["Impacts", "Foleys"], &["Impacts", "Beast", "Foleys"], &["Subs", "Impacts"], &["Ambients", "Whooshes", "Risers"]];
+pub const LAYER_MAX_SECS: f64 = 6.0;
+pub const OFFSET_MAX_MS: f32 = 500.0;
+pub const ARES_RATE: u32 = 48_000;
+
+/// Audio de una capa ya preparado: sin silencio en los extremos, con fundidos y máximo `LAYER_MAX_SECS`.
+pub struct LayerAudio {
+    pub rate: u32,
+    pub l: Vec<f32>,
+    pub r: Vec<f32>,
+}
+
+impl LayerAudio {
+    pub fn secs(&self) -> f64 {
+        self.l.len() as f64 / self.rate.max(1) as f64
+    }
+}
+
+fn layer_from(loaded: &Loaded) -> LayerAudio {
+    let mut l = (*loaded.l).clone();
+    let mut r = (*loaded.r).clone();
+    trim_silence(&mut l, &mut r, loaded.rate);
+    let max = (LAYER_MAX_SECS * loaded.rate as f64) as usize;
+    l.truncate(max);
+    r.truncate(max);
+    let n = l.len();
+    let (fi, fo) = (((loaded.rate as usize) / 500).min(n / 2), ((loaded.rate as usize) / 50).min(n / 2));
+    for i in 0..fi {
+        let g = i as f32 / fi as f32;
+        l[i] *= g;
+        r[i] *= g;
+    }
+    for i in 0..fo {
+        let g = i as f32 / fo as f32;
+        l[n - 1 - i] *= g;
+        r[n - 1 - i] *= g;
+    }
+    LayerAudio { rate: loaded.rate, l, r }
+}
+
+/// Mezcla capas (audio, desfase en segundos, ganancia) a `out_rate`. Si pasa de −0,3 dBFS, baja el conjunto.
+pub fn render_layers(layers: &[(&LayerAudio, f32, f32)], out_rate: u32) -> (Vec<f32>, Vec<f32>) {
+    let total = layers.iter().map(|(a, off, _)| off.max(0.0) as f64 + a.secs()).fold(0.0, f64::max);
+    let n = (total * out_rate as f64).ceil() as usize;
+    let (mut ol, mut or) = (vec![0.0f32; n], vec![0.0f32; n]);
+    for (a, off, gain) in layers {
+        let start = (off.max(0.0) as f64 * out_rate as f64) as usize;
+        let step = a.rate as f64 / out_rate as f64;
+        let len = a.l.len().min(a.r.len());
+        let mut i = 0usize;
+        loop {
+            let pos = i as f64 * step;
+            let k = pos as usize;
+            if k + 1 >= len || start + i >= n {
+                break;
+            }
+            let f = (pos - k as f64) as f32;
+            ol[start + i] += (a.l[k] + (a.l[k + 1] - a.l[k]) * f) * gain;
+            or[start + i] += (a.r[k] + (a.r[k + 1] - a.r[k]) * f) * gain;
+            i += 1;
+        }
+    }
+    let peak = ol.iter().chain(or.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak > 0.966 {
+        let g = 0.966 / peak;
+        ol.iter_mut().for_each(|x| *x *= g);
+        or.iter_mut().for_each(|x| *x *= g);
+    }
+    (ol, or)
+}
+
+pub struct Layer {
+    pub asset: Option<usize>,
+    pub name: String,
+    pub offset_ms: f32,
+    pub gain: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub error: Option<String>,
+    audio: Option<Arc<LayerAudio>>,
+    rx: Option<Receiver<Result<LayerAudio, String>>>,
+}
+
+impl Default for Layer {
+    fn default() -> Self {
+        Self { asset: None, name: String::new(), offset_ms: 0.0, gain: 0.9, mute: false, solo: false, error: None, audio: None, rx: None }
+    }
+}
+
+/// Lo que la pantalla necesita saber de una capa.
+#[derive(Clone, Debug)]
+pub struct LayerView {
+    pub name: String,
+    pub offset_ms: f32,
+    pub gain: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub loading: bool,
+    pub secs: f64,
+    pub error: Option<String>,
+}
+
+fn rand_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static S: AtomicU64 = AtomicU64::new(0);
+    let mut x = S.load(Ordering::Relaxed);
+    if x == 0 {
+        x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(88172645463325252) | 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    S.store(x, Ordering::Relaxed);
+    x
+}
+
 #[derive(Default)]
 struct Inner {
+    /// Módulo visible: 0 = Olympus, 1 = Ares.
+    module: u8,
+    layers: [Layer; 4],
+    layer_active: usize,
     root: Option<PathBuf>,
     assets: Vec<Asset>,
     scan_rx: Option<Receiver<Result<Vec<Asset>, String>>>,
@@ -413,6 +538,22 @@ impl Kratos {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        for l in g.layers.iter_mut() {
+            if let Some(rx) = &l.rx {
+                match rx.try_recv() {
+                    Ok(Ok(a)) => {
+                        l.audio = Some(Arc::new(a));
+                        l.rx = None;
+                    }
+                    Ok(Err(e)) => {
+                        l.error = Some(e);
+                        l.rx = None;
+                    }
+                    Err(TryRecvError::Disconnected) => l.rx = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
         if let Some((id, rx)) = &g.load_rx {
             let id = *id;
             match rx.try_recv() {
@@ -434,7 +575,7 @@ impl Kratos {
 
     pub fn busy(&self) -> bool {
         let g = self.lock();
-        g.scan_rx.is_some() || g.load_rx.is_some()
+        g.scan_rx.is_some() || g.load_rx.is_some() || g.layers.iter().any(|l| l.rx.is_some())
     }
 
     /// Selecciona un archivo y lo carga en un hilo.
@@ -468,6 +609,100 @@ impl Kratos {
         let mut g = self.lock();
         g.stop_req = true;
         g.preview = None;
+    }
+
+    // ---- Ares ----
+    pub fn module(&self) -> u8 {
+        self.lock().module
+    }
+    pub fn set_module(&self, m: u8) {
+        self.lock().module = m.min(1);
+    }
+    pub fn layer_active(&self) -> usize {
+        self.lock().layer_active
+    }
+    pub fn set_layer_active(&self, i: usize) {
+        self.lock().layer_active = i.min(3);
+    }
+    pub fn layers(&self) -> Vec<LayerView> {
+        self.lock().layers.iter().map(|l| LayerView { name: l.name.clone(), offset_ms: l.offset_ms, gain: l.gain, mute: l.mute, solo: l.solo, loading: l.rx.is_some(), secs: l.audio.as_ref().map(|a| a.secs()).unwrap_or(0.0), error: l.error.clone() }).collect()
+    }
+    pub fn layer_assets(&self) -> [Option<usize>; 4] {
+        let g = self.lock();
+        [g.layers[0].asset, g.layers[1].asset, g.layers[2].asset, g.layers[3].asset]
+    }
+    pub fn set_layer(&self, i: usize, f: impl FnOnce(&mut Layer)) {
+        if i < 4 {
+            let mut g = self.lock();
+            f(&mut g.layers[i]);
+            let l = &mut g.layers[i];
+            l.offset_ms = l.offset_ms.clamp(0.0, OFFSET_MAX_MS);
+            l.gain = l.gain.clamp(0.0, 1.0);
+        }
+    }
+    /// Pone un sonido de la biblioteca en una capa (se carga en un hilo).
+    pub fn assign_layer(&self, i: usize, idx: usize) {
+        let mut g = self.lock();
+        let Some(a) = g.assets.get(idx).cloned() else { return };
+        if i >= 4 {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(idx, &a.path).map(|l| layer_from(&l)));
+        });
+        let l = &mut g.layers[i];
+        l.asset = Some(idx);
+        l.name = a.name.clone();
+        l.audio = None;
+        l.error = None;
+        l.rx = Some(rx);
+    }
+    /// Reparte sonidos de la biblioteca a las 4 capas, con desfases y niveles al azar.
+    pub fn randomize_arsenal(&self) {
+        let picks: Vec<Option<usize>> = {
+            let g = self.lock();
+            (0..4)
+                .map(|i| {
+                    let pool: Vec<usize> = g.assets.iter().enumerate().filter(|(_, a)| LAYER_CATS[i].contains(&a.category.as_str())).map(|(k, _)| k).collect();
+                    if pool.is_empty() { None } else { Some(pool[(rand_u64() % pool.len() as u64) as usize]) }
+                })
+                .collect()
+        };
+        let range = [(0.0f32, 0.0f32), (0.0, 60.0), (0.0, 40.0), (20.0, 200.0)];
+        for i in 0..4 {
+            if let Some(idx) = picks[i] {
+                self.assign_layer(i, idx);
+            }
+            let (a, b) = range[i];
+            let off = a + (rand_u64() % 1000) as f32 / 1000.0 * (b - a);
+            let gain = 0.65 + (rand_u64() % 1000) as f32 / 1000.0 * 0.3;
+            self.set_layer(i, |l| {
+                l.offset_ms = off;
+                l.gain = gain;
+                l.mute = false;
+                l.solo = false;
+            });
+        }
+    }
+    /// Mezcla de las capas audibles (silencio/solo aplicados). None si no hay ninguna lista.
+    pub fn render_arsenal(&self) -> Option<(u32, Vec<f32>, Vec<f32>)> {
+        let g = self.lock();
+        let any_solo = g.layers.iter().any(|l| l.solo);
+        let parts: Vec<(&LayerAudio, f32, f32)> = g.layers.iter().filter(|l| if any_solo { l.solo } else { !l.mute }).filter_map(|l| l.audio.as_ref().map(|a| (&**a, l.offset_ms / 1000.0, l.gain))).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let (l, r) = render_layers(&parts, ARES_RATE);
+        Some((ARES_RATE, l, r))
+    }
+    /// STRIKE WEAPON: suena la mezcla por la salida de audio.
+    pub fn fire_arsenal(&self) -> Result<(), String> {
+        let (rate, l, r) = self.render_arsenal().ok_or("Asigna al menos un sonido a una capa (clic en la lista)")?;
+        let mut g = self.lock();
+        g.play_req = Some((l, r, rate));
+        g.preview = None;
+        Ok(())
     }
 
     // ---- Pad de rendimiento ----

@@ -1205,3 +1205,54 @@ fn kratos_voz_pitch_bucle_y_liberacion() {
         assert!(pk > 0.05 && pk <= 1.0, "textura ({tex_x},{tex_y}): pico {pk}");
     }
 }
+
+#[test]
+fn ares_mezcla_capas_con_desfase_ganancia_y_sin_pasar_de_0_dbfs() {
+    use crate::core::kratos::{render_layers, LayerAudio};
+    let rate = 48_000u32;
+    let mk = |v: f32, secs: f32| LayerAudio { rate, l: vec![v; (rate as f32 * secs) as usize], r: vec![v; (rate as f32 * secs) as usize] };
+    let (a, b) = (mk(0.5, 0.2), mk(0.25, 0.2));
+    // b entra a los 100 ms: la mezcla dura 0,3 s y en 150 ms suman 0,5·1 + 0,25·1.
+    let (l, _r) = render_layers(&[(&a, 0.0, 1.0), (&b, 0.1, 1.0)], rate);
+    assert!((l.len() as f32 / rate as f32 - 0.3).abs() < 0.01, "{}", l.len());
+    assert!((l[1_000] - 0.5).abs() < 1e-3 && (l[7_200] - 0.75).abs() < 1e-3 && (l[12_000] - 0.25).abs() < 1e-3);
+    // La ganancia escala y el conjunto nunca pasa de 0,97.
+    let (l2, _) = render_layers(&[(&a, 0.0, 0.5)], rate);
+    assert!((l2[100] - 0.25).abs() < 1e-3);
+    let loud = mk(0.9, 0.1);
+    let (l3, _) = render_layers(&[(&loud, 0.0, 1.0), (&loud, 0.0, 1.0)], rate);
+    assert!(l3.iter().all(|x| x.abs() <= 0.97) && l3[100] > 0.9);
+    // Capas de otra frecuencia se remuestrean: 24 kHz dura lo mismo.
+    let slow = LayerAudio { rate: 24_000, l: vec![0.3; 12_000], r: vec![0.3; 12_000] };
+    let (l4, _) = render_layers(&[(&slow, 0.0, 1.0)], rate);
+    assert!((l4.len() as f32 / rate as f32 - 0.5).abs() < 0.01);
+}
+
+#[test]
+fn ares_mute_solo_y_asignacion_de_capas() {
+    use crate::core::kratos::Kratos;
+    let k = Kratos::default();
+    assert!(k.render_arsenal().is_none(), "sin sonidos no hay mezcla");
+    assert!(k.fire_arsenal().is_err());
+    k.set_layer(1, |l| {
+        l.offset_ms = 9999.0;
+        l.gain = 5.0;
+    });
+    let v = k.layers();
+    assert_eq!((v[1].offset_ms, v[1].gain), (500.0, 1.0), "desfase y ganancia se acotan");
+    k.set_module(7);
+    assert_eq!(k.module(), 1);
+}
+
+#[test]
+#[ignore]
+fn ares_randomiza_con_el_pack_real() {
+    let k = crate::core::kratos::Kratos::default();
+    k.set_root(std::path::Path::new(r"C:\Users\leont\OneDrive\Documents\LeonWave\reference\SFX Pack"), false).unwrap();
+    for _ in 0..100 { k.poll(); if !k.busy() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    k.randomize_arsenal();
+    for _ in 0..200 { k.poll(); if !k.busy() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    for l in k.layers() { println!("{} · {:.2} s · +{:.0} ms · {:.0}% {:?}", l.name, l.secs, l.offset_ms, l.gain * 100.0, l.error); }
+    let (r, l, _) = k.render_arsenal().unwrap();
+    println!("mezcla {:.2} s, pico {:.3}", l.len() as f32 / r as f32, l.iter().fold(0.0f32, |m, x| m.max(x.abs())));
+}

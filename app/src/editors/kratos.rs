@@ -39,12 +39,22 @@ impl Editor for KratosEditor {
         p.text(pos2(head.min.x + 14.0, head.center().y), Align2::LEFT_CENTER, "KRATOS", FontId::proportional(15.0), FIRE);
         p.text(pos2(head.min.x + 84.0, head.center().y + 1.0), Align2::LEFT_CENTER, "SUITE v1.0 · diseño sonoro", FontId::proportional(10.0), MUTED);
         let mut x = head.max.x - 12.0;
-        for (name, on) in [("HEPHAESTUS", false), ("PROTEUS", false), ("ARES", false), ("TARTARUS", false), ("OLYMPUS", true)] {
+        let module = kr.module();
+        for (name, idx) in [("HEPHAESTUS", None), ("PROTEUS", None), ("ARES", Some(1u8)), ("TARTARUS", None), ("OLYMPUS", Some(0u8))] {
+            let on = idx == Some(module);
             let g = p.layout_no_wrap(name.to_string(), FontId::proportional(10.5), if on { FIRE } else { MUTED });
             x -= g.size().x;
-            p.galley(pos2(x, head.center().y - g.size().y / 2.0), g, if on { FIRE } else { MUTED });
+            let r = Rect::from_min_size(pos2(x, head.min.y), vec2(g.size().x, head.height()));
+            if let Some(i) = idx {
+                let resp = ui.interact(r, ui.id().with(("kratos-tab", i)), Sense::click());
+                if resp.clicked() {
+                    kr.set_module(i);
+                }
+            }
+            let col = if on { FIRE } else if idx.is_some() { TEXT } else { theme::with_a(MUTED, 0.6) };
+            p.galley(pos2(x, head.center().y - g.size().y / 2.0), g.clone(), col);
             if on {
-                p.line_segment([pos2(x, head.max.y - 1.0), pos2(x + 60.0, head.max.y - 1.0)], Stroke::new(2.0, FIRE));
+                p.line_segment([pos2(x, head.max.y - 1.0), pos2(x + r.width(), head.max.y - 1.0)], Stroke::new(2.0, FIRE));
             }
             x -= 18.0;
         }
@@ -59,7 +69,7 @@ impl Editor for KratosEditor {
         let (total, scanning, root, cats, cur_cat, mut query, err) = kr.view(|v| (v.assets().len(), v.scanning(), v.root().map(|r| r.to_string_lossy().to_string()), v.categories(), v.category().map(|s| s.to_string()), v.query().to_string(), v.error().map(|s| s.to_string())));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(side.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-side"));
         sui.set_clip_rect(side);
-        sui.label(RichText::new(format!("OLYMPUS ARCHIVE · {total} sonidos")).size(10.0).color(MUTED));
+        sui.label(RichText::new(format!("{} · {total} sonidos", if module == 1 { "ARES ARMORY" } else { "OLYMPUS ARCHIVE" })).size(10.0).color(MUTED));
         sui.add_space(4.0);
         let r = sui.add(egui::TextEdit::singleline(&mut query).hint_text("Buscar…").desired_width(side.width() - 20.0));
         if r.changed() {
@@ -114,6 +124,8 @@ impl Editor for KratosEditor {
 
         let filtered = kr.view(|v| v.filtered());
         let sel = kr.view(|v| v.selected());
+        let layer_assets = kr.layer_assets();
+        let active_layer = kr.layer_active();
         let mut lui = ui.new_child(UiBuilder::new().max_rect(list.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-list"));
         lui.set_clip_rect(list);
         if scanning {
@@ -131,7 +143,7 @@ impl Editor for KratosEditor {
                 let idx = filtered[k];
                 let Some(a) = kr.view(|v| v.assets().get(idx).cloned()) else { continue };
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 2.0), Sense::click());
-                let on = sel == Some(idx);
+                let on = if module == 1 { layer_assets[active_layer] == Some(idx) } else { sel == Some(idx) };
                 if on {
                     ui.painter().rect_filled(rect, CornerRadius::same(4), theme::orange_a(0.16));
                 } else if resp.hovered() {
@@ -144,7 +156,11 @@ impl Editor for KratosEditor {
                 let (rate_txt, col) = (format!("{:.1} kHz", a.rate as f32 / 1000.0), if a.low_quality() { theme::AMBER } else { MUTED });
                 pt.text(pos2(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, rate_txt, FontId::proportional(10.5), col);
                 if resp.clicked() {
-                    cx.invoke("core.kratos.select", json!({"index": idx}));
+                    if module == 1 {
+                        kr.assign_layer(active_layer, idx);
+                    } else {
+                        cx.invoke("core.kratos.select", json!({"index": idx}));
+                    }
                 }
                 if a.low_quality() {
                     resp.on_hover_text("Frecuencia baja: sin agudos; al subirle el pitch suena opaco");
@@ -152,6 +168,10 @@ impl Editor for KratosEditor {
             }
         });
 
+        if module == 1 {
+            ares_ui(ui, cx, &kr, detail.shrink2(vec2(12.0, 8.0)));
+            return;
+        }
         // ---- Detalle: Olympus Performance Core (cabecera, onda, acciones y dos pads) ----
         let mut dui = ui.new_child(UiBuilder::new().max_rect(detail.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-detail"));
         dui.set_clip_rect(detail);
@@ -351,4 +371,137 @@ impl Editor for KratosEditor {
 
 fn brow_bottom(y: f32) -> f32 {
     y
+}
+
+const LAYER_COLORS: [Color32; 4] = [Color32::from_rgb(0xFB, 0xBF, 0x24), theme::ORANGE, Color32::from_rgb(0xFB, 0x71, 0x85), Color32::from_rgb(0x22, 0xD3, 0xEE)];
+
+/// Ares: cuatro capas con línea de tiempo de desfases y mezcla (diseño del HTML, pestaña 3).
+fn ares_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos::Kratos, area: Rect) {
+    use crate::core::kratos::{LAYER_NAMES, LAYER_ROLES, OFFSET_MAX_MS};
+    let p = ui.painter_at(area);
+    let layers = kr.layers();
+    let active = kr.layer_active();
+    let any_audio = layers.iter().any(|l| l.secs > 0.0);
+    // Fila superior: capas y disparadores.
+    let mut x = area.min.x;
+    for i in 0..4 {
+        let label = LAYER_NAMES[i].to_string();
+        let g = p.layout_no_wrap(label, FontId::proportional(11.0), LAYER_COLORS[i]);
+        let r = Rect::from_min_size(pos2(x, area.min.y), vec2(g.size().x + 16.0, 24.0));
+        let resp = ui.interact(r, ui.id().with(("ares-chip", i)), Sense::click());
+        p.rect_filled(r, CornerRadius::same(5), theme::with_a(LAYER_COLORS[i], if active == i { 0.30 } else { 0.12 }));
+        p.rect_stroke(r, CornerRadius::same(5), Stroke::new(1.0, theme::with_a(LAYER_COLORS[i], if active == i { 0.9 } else { 0.4 })), egui::StrokeKind::Inside);
+        p.galley(pos2(r.min.x + 10.0, r.center().y - g.size().y / 2.0), g, LAYER_COLORS[i]);
+        if resp.on_hover_text("Elige la capa y luego un sonido de la lista").clicked() {
+            kr.set_layer_active(i);
+        }
+        x = r.max.x + 6.0;
+    }
+    let fire = Rect::from_min_size(pos2(area.max.x - 118.0, area.min.y), vec2(118.0, 24.0));
+    let fresp = ui.interact(fire, ui.id().with("ares-fire"), Sense::click());
+    p.rect_filled(fire, CornerRadius::same(6), if any_audio { if fresp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE } } else { theme::with_a(FIRE, 0.35) });
+    p.text(fire.center(), Align2::CENTER_CENTER, "STRIKE WEAPON", FontId::proportional(11.0), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    if fresp.clicked() {
+        if let Err(e) = kr.fire_arsenal() {
+            cx.toast(&e);
+        }
+    }
+    let rand = Rect::from_min_size(pos2(fire.min.x - 96.0, area.min.y), vec2(90.0, 24.0));
+    let rresp = ui.interact(rand, ui.id().with("ares-rand"), Sense::click());
+    p.rect_filled(rand, CornerRadius::same(6), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.rect_stroke(rand, CornerRadius::same(6), Stroke::new(1.0, if rresp.hovered() { FIRE } else { LINE }), egui::StrokeKind::Inside);
+    p.text(rand.center(), Align2::CENTER_CENTER, "RANDOMIZE", FontId::monospace(10.0), TEXT);
+    if rresp.on_hover_text("Elige un sonido al azar para cada capa, con desfases y niveles nuevos").clicked() {
+        kr.randomize_arsenal();
+    }
+
+    // Línea de tiempo multicapa: arrastra una barra para cambiar su desfase.
+    let tl = Rect::from_min_max(pos2(area.min.x, area.min.y + 32.0), pos2(area.max.x, area.min.y + 32.0 + 98.0));
+    p.rect_filled(tl, CornerRadius::same(8), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+    p.rect_stroke(tl, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    p.text(pos2(tl.min.x + 8.0, tl.min.y + 9.0), Align2::LEFT_CENTER, "MULTI-LAYER TIMELINE OFFSET", FontId::monospace(9.0), MUTED);
+    let span_ms = layers.iter().map(|l| l.offset_ms as f64 + l.secs * 1000.0).fold(500.0, f64::max).min(OFFSET_MAX_MS as f64 + 6000.0);
+    p.text(pos2(tl.max.x - 8.0, tl.min.y + 9.0), Align2::RIGHT_CENTER, format!("0 ms ——— {:.0} ms", span_ms), FontId::monospace(9.0), MUTED);
+    let lane_x0 = tl.min.x + 8.0;
+    let lane_w = tl.width() - 16.0;
+    for i in 0..4 {
+        let lane = Rect::from_min_size(pos2(lane_x0, tl.min.y + 20.0 + i as f32 * 19.0), vec2(lane_w, 17.0));
+        p.rect_filled(lane, CornerRadius::same(4), PANEL);
+        let lv = &layers[i];
+        if lv.loading {
+            p.text(lane.min + vec2(6.0, 8.5), Align2::LEFT_CENTER, "cargando…", FontId::proportional(9.0), MUTED);
+            continue;
+        }
+        if lv.secs <= 0.0 {
+            continue;
+        }
+        let bx = lane.min.x + (lv.offset_ms as f64 / span_ms) as f32 * lane_w;
+        let bw = ((lv.secs * 1000.0 / span_ms) as f32 * lane_w).max(6.0);
+        let bar = Rect::from_min_size(pos2(bx, lane.min.y + 2.5), vec2(bw.min(lane.max.x - bx), 12.0));
+        let resp = ui.interact(bar, ui.id().with(("ares-bar", i)), Sense::click_and_drag());
+        if resp.dragged() {
+            let dms = resp.drag_delta().x / lane_w * span_ms as f32;
+            kr.set_layer(i, |l| l.offset_ms += dms);
+        }
+        if resp.clicked() || resp.drag_started() {
+            kr.set_layer_active(i);
+        }
+        let col = if lv.mute { theme::with_a(LAYER_COLORS[i], 0.25) } else { theme::with_a(LAYER_COLORS[i], if i == 1 { 1.0 } else { 0.8 }) };
+        p.rect_filled(bar, CornerRadius::same(3), col);
+        p.text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, format!("{:.0} ms", lv.offset_ms), FontId::monospace(8.5), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+        resp.on_hover_text(format!("{} · arrastra para el desfase", lv.name));
+    }
+
+    // Cuatro canales de mezcla.
+    let top = tl.max.y + 8.0;
+    let gap = 8.0;
+    let cw = (area.width() - 3.0 * gap) / 4.0;
+    let ch = (area.max.y - top - 22.0).clamp(60.0, 112.0);
+    for i in 0..4 {
+        let r = Rect::from_min_size(pos2(area.min.x + i as f32 * (cw + gap), top), vec2(cw, ch));
+        p.rect_filled(r, CornerRadius::same(8), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+        p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, if active == i { theme::with_a(LAYER_COLORS[i], 0.6) } else { LINE }), egui::StrokeKind::Inside);
+        let lv = &layers[i];
+        p.text(pos2(r.center().x, r.min.y + 11.0), Align2::CENTER_CENTER, LAYER_NAMES[i], FontId::proportional(11.5), LAYER_COLORS[i]);
+        p.text(pos2(r.center().x, r.min.y + 24.0), Align2::CENTER_CENTER, LAYER_ROLES[i], FontId::monospace(9.0), MUTED);
+        let nm = if let Some(e) = &lv.error { e.clone() } else if lv.name.is_empty() { "— sin sonido —".to_string() } else { lv.name.clone() };
+        let pt = p.with_clip_rect(r.shrink2(vec2(4.0, 0.0)));
+        pt.text(pos2(r.center().x, r.min.y + 38.0), Align2::CENTER_CENTER, nm, FontId::proportional(9.5), if lv.error.is_some() { theme::RED } else { TEXT });
+        // Fader horizontal de ganancia.
+        let sl = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y + 50.0), vec2(r.width() - 20.0, 14.0));
+        let sresp = ui.interact(sl, ui.id().with(("ares-gain", i)), Sense::click_and_drag());
+        if sresp.dragged() || sresp.clicked() {
+            if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
+                let g = ((pp.x - sl.min.x) / sl.width()).clamp(0.0, 1.0);
+                kr.set_layer(i, |l| l.gain = g);
+            }
+        }
+        let cy = sl.center().y;
+        p.line_segment([pos2(sl.min.x, cy), pos2(sl.max.x, cy)], Stroke::new(3.0, LINE));
+        p.line_segment([pos2(sl.min.x, cy), pos2(sl.min.x + lv.gain * sl.width(), cy)], Stroke::new(3.0, LAYER_COLORS[i]));
+        p.circle_filled(pos2(sl.min.x + lv.gain * sl.width(), cy), 5.5, Color32::WHITE);
+        p.text(pos2(r.center().x, r.min.y + 76.0), Align2::CENTER_CENTER, format!("{:.0}%", lv.gain * 100.0), FontId::monospace(9.0), MUTED);
+        // M y S.
+        for (k, (txt, on)) in [("M", lv.mute), ("S", lv.solo)].into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(r.center().x - 24.0 + k as f32 * 26.0, r.min.y + 88.0), vec2(22.0, 17.0));
+            let resp = ui.interact(b, ui.id().with(("ares-ms", i, k)), Sense::click());
+            p.rect_filled(b, CornerRadius::same(4), if on { theme::with_a(LAYER_COLORS[i], 0.45) } else { LINE });
+            p.text(b.center(), Align2::CENTER_CENTER, txt, FontId::monospace(9.5), if on { Color32::WHITE } else { MUTED });
+            if resp.clicked() {
+                kr.set_layer(i, |l| if k == 0 { l.mute = !l.mute } else { l.solo = !l.solo });
+            }
+        }
+        if ui.interact(Rect::from_min_size(r.min, vec2(r.width(), 46.0)), ui.id().with(("ares-sel", i)), Sense::click()).clicked() {
+            kr.set_layer_active(i);
+        }
+    }
+    // Añadir a la sesión.
+    if any_audio {
+        let b = Rect::from_min_size(pos2(area.max.x - 170.0, top + ch + 4.0), vec2(170.0, 18.0));
+        let resp = ui.interact(b, ui.id().with("ares-add"), Sense::click());
+        p.text(b.right_center(), Align2::RIGHT_CENTER, "+ Añadir mezcla a la sesión", FontId::proportional(10.5), if resp.hovered() { Color32::WHITE } else { FIRE });
+        if resp.clicked() {
+            cx.invoke("core.kratos.add_arsenal", json!({}));
+        }
+    }
 }

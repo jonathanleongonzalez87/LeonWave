@@ -59,6 +59,12 @@ impl Addon for KratosModule {
             let n = cx.project.files.len() + 1;
             insert_clip(cx, &format!("Olympus {n}"), rate, l, r)
         }).category("Kratos"))?;
+        // La mezcla de las capas de Ares entra como un clip nuevo.
+        r.operator(op("add_arsenal", "Añadir arsenal de Ares a la sesión", |cx, _| {
+            let (rate, l, r) = cx.ctx.kratos.render_arsenal().ok_or("Asigna al menos un sonido a una capa de Ares")?;
+            let n = cx.project.files.len() + 1;
+            insert_clip(cx, &format!("Ares {n}"), rate, l, r)
+        }).category("Kratos"))?;
         Ok(())
     }
 }
