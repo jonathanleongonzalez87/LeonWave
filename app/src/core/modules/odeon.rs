@@ -1,0 +1,250 @@
+//! Odeón — escena acústica (Issue #125): operadores `core.odeon.*`. Todos se deshacen (el despachador
+//! guarda el proyecto antes); un arrastre en el visor usa `coalesce` y queda en un solo paso.
+
+use serde_json::Value;
+
+use super::{b, f, s, u};
+use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
+use crate::core::spatial::{env, DistanceCurve, Scene, Source, MAX_COORD};
+
+pub struct OdeonModule;
+
+fn num(a: &Value, k: &str, lo: f32, hi: f32) -> Result<f32, String> {
+    let v = f(a, k).ok_or_else(|| format!("falta \"{k}\""))?;
+    if !v.is_finite() {
+        return Err(format!("\"{k}\" no es un número válido"));
+    }
+    Ok((v as f32).clamp(lo, hi))
+}
+
+fn source_mut<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(String, &'a mut Source), String> {
+    let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+    let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
+    let name = t.name.clone();
+    let src = t.spatial.as_mut().ok_or_else(|| format!("{name} no es una fuente de la escena"))?;
+    Ok((name, src))
+}
+
+impl Addon for OdeonModule {
+    fn manifest(&self) -> AddonManifest {
+        AddonManifest { id: "odeon".into(), name: "Odeón".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Espacialización: fuentes, oyente y entorno acústico de la sesión.".into(), permissions: vec![], stage: Stage::Core }
+    }
+    fn register(&self, r: &mut Registrar) -> Result<(), String> {
+        // Convierte una pista en fuente (o deja de serlo). Las nuevas se reparten alrededor del oyente.
+        r.operator(op("make_source", "Hacer fuente de la escena", |cx, a| {
+            let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let lis = cx.project.spatial.listener.pos;
+            let count = cx.project.tracks.iter().filter(|t| t.spatial.is_some()).count();
+            let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
+            let on = b(a, "value").unwrap_or(t.spatial.is_none());
+            if on == t.spatial.is_some() {
+                return Ok(format!("{}: sin cambios", t.name));
+            }
+            if on {
+                // Abanico al frente: 0°, +35°, −35°, +70°… a 2,5 m.
+                let k = count as f32;
+                let side = if count % 2 == 1 { 1.0 } else { -1.0 };
+                let ang = (35.0 * ((k + 1.0) / 2.0).floor() * side).to_radians();
+                t.spatial = Some(Source { pos: [lis[0] + 2.5 * ang.sin(), lis[1] + 2.5 * ang.cos(), lis[2]], ..Default::default() });
+                Ok(format!("{} es ahora una fuente de la escena", t.name))
+            } else {
+                t.spatial = None;
+                Ok(format!("{} ya no es fuente: vuelve a su paneo", t.name))
+            }
+        }))?;
+
+        // Un parámetro de la fuente. "pos" = [x, y] (arrastre en el visor). Con automatización de
+        // posición, mover la fuente edita el nodo bajo el cabezal (como el fader con envolvente).
+        r.operator(op("set_source", "Ajustar fuente", |cx, a| {
+            let playhead = cx.ctx.playhead;
+            let field = s(a, "field").ok_or("falta el campo")?.to_string();
+            let (name, src) = source_mut(cx, a)?;
+            let set_axis = |env: &mut crate::core::project::Env, fixed: &mut f32, v: f32| {
+                if env.is_empty() {
+                    *fixed = v;
+                } else {
+                    env.set_node(playhead, v, 0.05);
+                }
+            };
+            let msg = match field.as_str() {
+                "pos" => {
+                    let arr = a.get("value").and_then(|v| v.as_array()).ok_or("falta la posición [x, y]")?;
+                    let xy: Vec<f32> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-MAX_COORD, MAX_COORD)).collect();
+                    if xy.len() != 2 || arr.len() != 2 {
+                        return Err("posición inválida: se esperan [x, y] en metros".into());
+                    }
+                    set_axis(&mut src.x_env, &mut src.pos[0], xy[0]);
+                    set_axis(&mut src.y_env, &mut src.pos[1], xy[1]);
+                    format!("{name}: posición {:.2}, {:.2} m", xy[0], xy[1])
+                }
+                "x" => {
+                    let v = num(a, "value", -MAX_COORD, MAX_COORD)?;
+                    set_axis(&mut src.x_env, &mut src.pos[0], v);
+                    format!("{name}: X {v:.2} m")
+                }
+                "y" => {
+                    let v = num(a, "value", -MAX_COORD, MAX_COORD)?;
+                    set_axis(&mut src.y_env, &mut src.pos[1], v);
+                    format!("{name}: Y {v:.2} m")
+                }
+                "z" => {
+                    src.pos[2] = num(a, "value", -50.0, 50.0)?;
+                    format!("{name}: Z {:.2} m", src.pos[2])
+                }
+                "gain_db" => {
+                    src.gain_db = num(a, "value", -48.0, 12.0)?;
+                    format!("{name}: ganancia {:+.1} dB", src.gain_db)
+                }
+                "spread" => {
+                    src.spread = num(a, "value", 0.0, 1.0)?;
+                    format!("{name}: dispersión {:.0} %", src.spread * 100.0)
+                }
+                "send" => {
+                    src.send = num(a, "value", 0.0, 2.0)?;
+                    format!("{name}: envío a reverberación {:.0} %", src.send * 100.0)
+                }
+                other => return Err(format!("campo de fuente desconocido: {other}")),
+            };
+            Ok(msg)
+        }))?;
+
+        // Automatización de la posición: guarda la posición actual como nodo en el cabezal, o la borra.
+        r.operator(op("key_pos", "Fijar posición en el cabezal", |cx, a| {
+            let playhead = cx.ctx.playhead;
+            let (name, src) = source_mut(cx, a)?;
+            let p = src.pos_at(playhead);
+            src.x_env.set_node(playhead, p[0], 0.01);
+            src.y_env.set_node(playhead, p[1], 0.01);
+            Ok(format!("{name}: posición fijada en {playhead:.2} s"))
+        }))?;
+        r.operator(op("clear_pos_auto", "Borrar automatización de posición", |cx, a| {
+            let playhead = cx.ctx.playhead;
+            let (name, src) = source_mut(cx, a)?;
+            // La posición fija queda donde estaba la fuente en el cabezal.
+            src.pos = src.pos_at(playhead);
+            src.x_env.nodes.clear();
+            src.y_env.nodes.clear();
+            Ok(format!("{name}: sin automatización de posición"))
+        }))?;
+
+        r.operator(op("set_listener", "Mover oyente", |cx, a| {
+            let l = &mut cx.project.spatial.listener;
+            if let Some(arr) = a.get("pos").and_then(|v| v.as_array()) {
+                let xy: Vec<f32> = arr.iter().filter_map(|v| v.as_f64()).filter(|v| v.is_finite()).map(|v| (v as f32).clamp(-MAX_COORD, MAX_COORD)).collect();
+                if xy.len() != 2 || arr.len() != 2 {
+                    return Err("posición inválida: se esperan [x, y] en metros".into());
+                }
+                l.pos[0] = xy[0];
+                l.pos[1] = xy[1];
+            }
+            if a.get("yaw").is_some() {
+                l.yaw_deg = num(a, "yaw", -180.0, 180.0)?;
+            }
+            // Un solo campo (los controles numéricos del panel): {"field": "x"|"y"|"yaw", "value"}.
+            match s(a, "field") {
+                Some("x") => l.pos[0] = num(a, "value", -MAX_COORD, MAX_COORD)?,
+                Some("y") => l.pos[1] = num(a, "value", -MAX_COORD, MAX_COORD)?,
+                Some("yaw") => l.yaw_deg = num(a, "value", -180.0, 180.0)?,
+                Some(other) => return Err(format!("campo del oyente desconocido: {other}")),
+                None => {}
+            }
+            Ok(format!("Oyente: {:.2}, {:.2} m · {:.0}°", l.pos[0], l.pos[1], l.yaw_deg))
+        }))?;
+
+        // Parámetros de la escena (distancia, mezcla, salida).
+        r.operator(op("set_scene", "Ajustar escena", |cx, a| {
+            let sc = &mut cx.project.spatial;
+            let field = s(a, "field").ok_or("falta el campo")?;
+            let msg = match field {
+                "enabled" => {
+                    sc.enabled = b(a, "value").unwrap_or(!sc.enabled);
+                    format!("Escena acústica {}", if sc.enabled { "encendida" } else { "en bypass" })
+                }
+                "delay" => {
+                    sc.delay = b(a, "value").unwrap_or(!sc.delay);
+                    format!("Retardo de propagación {}", if sc.delay { "encendido" } else { "apagado" })
+                }
+                "curve" => {
+                    sc.curve = s(a, "value").and_then(DistanceCurve::from_id).ok_or("curva desconocida (physical, cinematic, custom)")?;
+                    format!("Curva de distancia: {}", sc.curve.label())
+                }
+                "curve_k" => {
+                    sc.curve_k = num(a, "value", 0.0, 4.0)?;
+                    format!("Exponente de la curva: {:.2}", sc.curve_k)
+                }
+                "min_dist" => {
+                    sc.min_dist = num(a, "value", 0.05, 50.0)?;
+                    sc.max_dist = sc.max_dist.max(sc.min_dist);
+                    format!("Distancia mínima: {:.2} m", sc.min_dist)
+                }
+                "max_dist" => {
+                    sc.max_dist = num(a, "value", sc.min_dist, 2000.0)?;
+                    format!("Distancia máxima: {:.0} m", sc.max_dist)
+                }
+                "air" => {
+                    sc.air = num(a, "value", 0.0, 4.0)?;
+                    format!("Absorción del aire: ×{:.2}", sc.air)
+                }
+                "wet" => {
+                    sc.wet = num(a, "value", 0.0, 1.0)?;
+                    format!("Dry/Wet: {:.0} %", sc.wet * 100.0)
+                }
+                "out_gain_db" => {
+                    sc.out_gain_db = num(a, "value", -48.0, 12.0)?;
+                    format!("Salida de la escena: {:+.1} dB", sc.out_gain_db)
+                }
+                other => return Err(format!("campo de escena desconocido: {other}")),
+            };
+            Ok(msg)
+        }))?;
+
+        // Propiedades del entorno (la copia editable de la escena; el preset de fábrica no cambia).
+        r.operator(op("set_env", "Ajustar entorno", |cx, a| {
+            let e = &mut cx.project.spatial.env;
+            let field = s(a, "field").ok_or("falta el campo")?;
+            let (label, v) = match field {
+                "size_x" => ("Ancho", &mut e.size[0]),
+                "size_y" => ("Largo", &mut e.size[1]),
+                "size_z" => ("Alto", &mut e.size[2]),
+                "rt60_lo" => ("RT60 graves", &mut e.rt60[0]),
+                "rt60_mid" => ("RT60 medios", &mut e.rt60[1]),
+                "rt60_hi" => ("RT60 agudos", &mut e.rt60[2]),
+                "predelay_ms" => ("Pre-delay", &mut e.predelay_ms),
+                "diffusion" => ("Difusión", &mut e.diffusion),
+                "width" => ("Amplitud", &mut e.width),
+                "modulation" => ("Modulación", &mut e.modulation),
+                "openness" => ("Apertura", &mut e.openness),
+                "late" => ("Nivel de cola", &mut e.late),
+                other => return Err(format!("campo de entorno desconocido: {other}")),
+            };
+            let (lo, hi) = match field {
+                "size_x" | "size_y" | "size_z" => (0.0, 1000.0),
+                "rt60_lo" | "rt60_mid" | "rt60_hi" => (0.05, 30.0),
+                "predelay_ms" => (0.0, 500.0),
+                "width" => (0.0, 1.5),
+                "late" => (0.0, 2.0),
+                _ => (0.0, 1.0),
+            };
+            *v = num(a, "value", lo, hi)?;
+            let shown = *v;
+            if !e.name.ends_with(" (editado)") {
+                e.name = format!("{} (editado)", e.name);
+            }
+            Ok(format!("{label}: {shown:.2}"))
+        }))?;
+
+        r.operator(op("load_env", "Cargar entorno", |cx, a| {
+            let name = s(a, "preset").ok_or("falta el entorno (\"preset\")")?;
+            let p = env::preset(name).ok_or_else(|| format!("entorno desconocido: {name}"))?;
+            cx.project.spatial.env = p.build();
+            Ok(format!("Entorno: {}", p.name))
+        }))?;
+
+        // Vuelve la escena a la de fábrica; las fuentes conservan su posición.
+        r.operator(op("reset", "Restablecer escena", |cx, _| {
+            cx.project.spatial = Scene::default();
+            Ok("Escena acústica restablecida".into())
+        }))?;
+        Ok(())
+    }
+}

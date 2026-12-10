@@ -19,6 +19,7 @@ pub mod project;
 pub mod samples;
 pub mod registry;
 pub mod session;
+pub mod spatial;
 pub mod synth;
 pub mod video;
 pub mod video_import;

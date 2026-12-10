@@ -182,6 +182,8 @@ pub struct Track {
     /// Cadena de efectos de la pista (Issue #110): antes de su volumen y paneo. Suena solo con el
     /// botón FX (`fx`) encendido.
     pub fx_slots: Vec<FxSlot>,
+    /// Fuente de la escena acústica (Issue #125). `None` = la pista no es fuente y suena como siempre.
+    pub spatial: Option<super::spatial::Source>,
 }
 
 /// Nodos máximos por envolvente.
@@ -338,6 +340,8 @@ pub struct Project {
     /// Datos de addons/módulos por espacio de nombres ("addon.spectrum", "core.spectrum").
     pub ext: BTreeMap<String, Value>,
     pub next_id: u32,
+    /// Escena acústica de la sesión (Issue #125): entorno y oyente compartidos por las fuentes.
+    pub spatial: super::spatial::Scene,
 }
 
 pub const PALETTE: [[u8; 3]; 6] = [
@@ -469,6 +473,7 @@ impl Project {
             tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
+            spatial: Default::default(),
         }
     }
 
@@ -506,6 +511,7 @@ impl Project {
             tc_start: super::timecode::DEFAULT_START,
             ext: BTreeMap::new(),
             next_id: 100,
+            spatial: Default::default(),
         };
         let s = p.session_len();
         // (nombre, color, pan, vol, fx, arm, clips: (título, archivo, inicio%, ancho%, offset s, ganancia))
@@ -518,7 +524,7 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);

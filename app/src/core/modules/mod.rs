@@ -6,6 +6,7 @@ pub mod edit;
 pub mod env;
 pub mod kratos;
 pub mod multitrack;
+pub mod odeon;
 pub mod transport;
 pub mod video;
 pub mod wave;
@@ -25,6 +26,7 @@ pub fn core_modules() -> Vec<(String, Arc<dyn Addon>)> {
         ("edit".into(), Arc::new(edit::EditModule)),
         ("env".into(), Arc::new(env::EnvModule)),
         ("kratos".into(), Arc::new(kratos::KratosModule)),
+        ("odeon".into(), Arc::new(odeon::OdeonModule)),
         ("editors".into(), Arc::new(crate::editors::CoreEditors)),
     ]
 }

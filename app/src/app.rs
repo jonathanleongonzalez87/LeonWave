@@ -150,14 +150,11 @@ impl LeonWaveApp {
         let host = AddonHost::new(&mut registry, &mut log, persist);
         let (workspaces, active_ws) = match persist.then(workspaces::load).flatten() {
             Some(s) => {
-                let a = s.active.min(s.list.len() - 1);
                 let mut list = s.list;
-                // Salas predefinidas nuevas (p. ej. «Video») que la lista guardada todavía no tiene.
-                for p in workspaces::presets() {
-                    if !list.iter().any(|w| w.builtin && w.name == p.name) {
-                        list.push(p);
-                    }
-                }
+                // Salas predefinidas nuevas (p. ej. «Video») que la lista guardada todavía no tiene,
+                // y fuera las predefinidas que ya no existen.
+                workspaces::merge_presets(&mut list);
+                let a = s.active.min(list.len() - 1);
                 (list, a)
             }
             None => (workspaces::presets(), 0),
@@ -1169,11 +1166,7 @@ impl LeonWaveApp {
             return;
         }
         let mut list = s.list;
-        for p in workspaces::presets() {
-            if !list.iter().any(|w| w.builtin && w.name == p.name) {
-                list.push(p);
-            }
-        }
+        workspaces::merge_presets(&mut list);
         self.active_ws = s.active.min(list.len() - 1);
         self.workspaces = list;
         self.ctx.mode = self.workspaces[self.active_ws].mode;

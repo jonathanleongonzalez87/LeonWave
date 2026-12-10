@@ -379,6 +379,8 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
     let mut l = vec![0.0f32; n];
     let mut r = vec![0.0f32; n];
     let mut rep = fx::FxReport::default();
+    // Escena acústica (Issue #125): un solo bus de reverberación para todas las fuentes.
+    let mut scene_bus: Option<super::spatial::render::SceneBus> = None;
     for t in &p.tracks {
         if !track_audible(p, t) {
             continue;
@@ -386,7 +388,9 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
         // Con cadena activa (y el botón FX encendido), los clips se suman en el bus de la pista,
         // la cadena lo procesa y recién después van el volumen, la fase y el paneo de la pista.
         // Sin cadena, la ruta de siempre (idéntica muestra a muestra).
-        let bus = t.fx && fx::chain_active(&t.fx_slots);
+        // Una fuente espacial también pasa por el bus: la escena reemplaza al paneo de la pista.
+        let source = if super::spatial::is_source(p, t) { t.spatial.as_ref() } else { None };
+        let bus = (t.fx && fx::chain_active(&t.fx_slots)) || source.is_some();
         let (mut bl, mut br) = if bus { (vec![0.0f32; n], vec![0.0f32; n]) } else { (vec![], vec![]) };
         let (pl, pr) = pan_gains(t.pan);
         let tg = fader_gain(t.vol) * if t.phase { -1.0 } else { 1.0 };
@@ -453,9 +457,14 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
                 }
             }
         }
-        if bus {
+        if bus && t.fx && fx::chain_active(&t.fx_slots) {
             let tr = fx::process_chain_of(FxTarget::Track(t.id), 0.0, &t.fx_slots, sr, &mut bl, &mut br);
             rep.meters.extend(tr.meters);
+        }
+        if let Some(src) = source {
+            let sb = scene_bus.get_or_insert_with(|| super::spatial::render::SceneBus::new(n));
+            super::spatial::render::render_source(&p.spatial, src, t, &bl, &br, sr, &mut l, &mut r, sb);
+        } else if bus {
             let ph = if t.phase { -1.0 } else { 1.0 };
             for o in 0..n {
                 if bl[o] == 0.0 && br[o] == 0.0 {
@@ -471,6 +480,9 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
                 r[o] += br[o] * g * qr;
             }
         }
+    }
+    if let Some(sb) = &scene_bus {
+        super::spatial::render::finish(&p.spatial, sb, sr, &mut l, &mut r);
     }
     // Bus master: la pila del bastidor y después el fader × la ganancia de salida.
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;

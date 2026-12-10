@@ -27,11 +27,14 @@ src/
 │  ├─ events.rs            Event + EventLog (consola)
 │  ├─ catalog.rs          Catálogo único de efectos (pila) y procesos (Edición de Onda) por categorías; arma «Agregar Efecto» y el menú Efectos
 │  ├─ fx.rs               Bastidor como pila (catálogo «Agregar Efecto»): puerta/expansor, EQ (biquads), compresor, de-esser y limitador; `process_one` para «Aplicar»; cadenas de master, pista y clip (`FxTarget`, `process_chain_of`) en `dsp::mixdown_fx`
+│  ├─ spatial/            Motor de Odeón, la escena acústica (Issue #125): modelo (mod.rs), entornos (env.rs), DSP y FDN (dsp.rs),
+│  │                      motor que llama `dsp::mixdown_fx` (render.rs), sesión versionada (persist.rs)
 │  ├─ dsp.rs, synth.rs, wav.rs, audio.rs, caches.rs, meters.rs
 │  └─ modules/             módulos del NÚCLEO, escritos con la misma API que un addon
 │     ├─ transport.rs      core.transport.*
 │     ├─ wave.rs           core.wave.*   (destructivo)
-│     └─ multitrack.rs     core.mt.*     (no destructivo)
+│     ├─ multitrack.rs     core.mt.*     (no destructivo)
+│     └─ odeon.rs          core.odeon.*  (Odeón: escena acústica)
 ├─ editors/                editores del núcleo (core.editors.*): waveform, multitrack, mixer,
 │                          effects, files, inspector, console, addons_ui (+ timeline util)
 ├─ workspaces/             Node (árbol de divisiones), Area, Workspace, presets, guardar/cargar

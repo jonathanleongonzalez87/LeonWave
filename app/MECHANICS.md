@@ -90,4 +90,12 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Efecto y proceso | efecto: va en la pila y suena en tiempo real en cualquier sala; proceso: solo Edición de Onda, escribe en el archivo (selección o todo) | diseño (Issue #112) |
 | Categorías | 11, en este orden: Amplitud y compresión, Retardo y eco, Diagnóstico, Filtro y ecualizador, Modulación, Reducción de ruido / Restauración, Reverberación, Especiales, Imagen estéreo, Tiempo y tono, Generar; Diagnóstico y Generar son solo procesos | diseño (Issue #112) |
 | Procesos de addons | un operador de addon cuya categoría se llame como una del catálogo aparece en esa categoría del menú Efectos (ej.: Generar tono → Generar) | diseño (Issue #112) |
-
+| Odeón (escena acústica): dónde actúa | en cada pista que es fuente, después de su cadena de efectos: retardo de propagación → atenuación por distancia → filtro de aire → paneo por azimut (reemplaza al paneo de la pista) → fader; el envío a reverberación sale tras el retardo y antes de la atenuación | diseño (Issue #125) |
+| Reverberación de la escena | UNA para todas las fuentes (bus compartido): FDN de 8 líneas, matriz de Householder, RT60 en graves/medios/agudos (< 250 Hz, > 4 kHz), pre-delay, difusión, amplitud y modulación en 2 de 8 líneas | diseño (RT60 ± 10 % verificado en pruebas) |
+| Curvas de distancia | Física (mín/d), −6 dB por duplicar; Cine (mín/d)^0.5, −3 dB; Personalizada (mín/d)^k. Nunca sube más allá de la distancia mínima ni baja más allá de la máxima | diseño (verificado en pruebas) |
+| Aire | corte ≈ 20 kHz · e^(−aire·d/30) (≈ 10 kHz a 20 m con aire = 1), transparente a la distancia mínima | aproximación perceptual |
+| Retardo de propagación | 343 m/s (aire a 20 °C): 10 m = 29,15 ms; se puede apagar | física (verificado en pruebas) |
+| Dry/Wet de la escena | 0 = solo directo, 50 % = directo y reverberación completos, 100 % = solo reverberación | diseño |
+| Entornos de fábrica | 18 presets con tamaño, RT60 por banda, pre-delay, difusión, amplitud y apertura: aproximaciones artísticas, no mediciones | diseño (Issue #125) |
+| Escena en bypass o pista sin fuente | la mezcla es idéntica muestra a muestra a la de sin escena | diseño (verificado en pruebas) |
+| Delante y detrás | en estéreo suenan igual (el paneo sigue al seno del azimut); binaural en fase 3 | limitación conocida |

@@ -106,7 +106,7 @@ fn insert_clip(cx: &mut crate::api::OpCx, title: &str, rate: u32, l: Vec<f32>, r
         Some(t) => t,
         None => {
             let id = cx.project.alloc_id();
-            cx.project.tracks.push(Track { id, name: title.chars().take(24).collect(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], clips: vec![] });
+            cx.project.tracks.push(Track { id, name: title.chars().take(24).collect(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![] });
             id
         }
     };

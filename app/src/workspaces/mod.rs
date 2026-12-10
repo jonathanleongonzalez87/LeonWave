@@ -16,6 +16,7 @@ pub const ED_INSPECTOR: &str = "core.editors.inspector";
 pub const ED_CONSOLE: &str = "core.editors.console";
 pub const ED_ADDONS: &str = "core.editors.addons";
 pub const ED_VIDEO: &str = "core.editors.video";
+pub const ED_ODEON: &str = "core.editors.odeon";
 /// Editor del addon de espectro (id de addon: sigue sirviendo tras promoverlo, por alias).
 pub const ED_SPECTRUM: &str = "addon.spectrum.view";
 
@@ -83,7 +84,22 @@ pub fn presets() -> Vec<Workspace> {
         Workspace { name: "Mezcla".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: h(0.76, v(0.58, leaf(1, ED_MIXER), leaf(2, ED_MT)), leaf(3, ED_INSPECTOR)) },
         Workspace { name: "Video".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: h(0.40, leaf(1, ED_VIDEO), v(0.62, leaf(2, ED_MT), leaf(3, ED_MIXER))) },
         Workspace { name: "Pruebas y Scripting".into(), mode: EditMode::Destructive, builtin: true, maximized: None, root: h(0.36, leaf(1, ED_ADDONS), v(0.55, h(0.66, leaf(2, ED_WAVE), leaf(3, ED_INSPECTOR)), leaf(4, ED_CONSOLE))) },
+        // Issue #125: Odeón (escena acústica) arriba; pistas y mezclador abajo.
+        Workspace { name: "Odeón".into(), mode: EditMode::NonDestructive, builtin: true, maximized: None, root: v(0.62, leaf(1, ED_ODEON), h(0.55, leaf(2, ED_MT), leaf(3, ED_MIXER))) },
     ]
+}
+
+/// Une una lista guardada con las salas predefinidas actuales: quita las predefinidas que ya no
+/// existen (renombradas o retiradas, p. ej. «Espacialización» → «Odeón») y agrega las nuevas.
+/// Las salas del usuario no se tocan.
+pub fn merge_presets(list: &mut Vec<Workspace>) {
+    let presets = presets();
+    list.retain(|w| !w.builtin || presets.iter().any(|p| p.name == w.name));
+    for p in presets {
+        if !list.iter().any(|w| w.builtin && w.name == p.name) {
+            list.push(p);
+        }
+    }
 }
 
 impl Node {

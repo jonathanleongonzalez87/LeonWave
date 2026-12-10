@@ -108,7 +108,7 @@ fn draw_node(ui: &mut egui::Ui, rect: Rect, node: &mut Node, env: &mut Env) {
 }
 
 /// Grupos del selector de paneles (por función) con los editores del núcleo que contienen, en orden.
-pub const PANEL_GROUPS: [(&str, &[&str]); 5] = [("Edición", &["waveform", "multitrack", "files"]), ("Mezcla", &["mixer", "effects"]), ("Video", &["video"]), ("Diseño sonoro", &["kratos"]), ("Sistema", &["inspector", "console", "addons"])];
+pub const PANEL_GROUPS: [(&str, &[&str]); 5] = [("Edición", &["waveform", "multitrack", "files"]), ("Mezcla", &["mixer", "effects"]), ("Video", &["video"]), ("Diseño sonoro", &["kratos", "odeon"]), ("Sistema", &["inspector", "console", "addons"])];
 
 /// Parte final del id de un editor (`core.editors.waveform` → `waveform`).
 pub fn short_id(id: &str) -> &str {
