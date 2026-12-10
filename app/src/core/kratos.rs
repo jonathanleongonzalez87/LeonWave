@@ -291,13 +291,15 @@ pub struct Pad {
     pub x: f32,
     pub y: f32,
     pub gate: bool,
-    pub style: u8,
+    /// Pad de textura (0..1; ty=0 es la fila de arriba: Regular/Noisy).
+    pub tx: f32,
+    pub ty: f32,
     pub auto: bool,
 }
 
 impl Default for Pad {
     fn default() -> Self {
-        Self { x: 0.5, y: 0.5, gate: false, style: super::voice::STYLE_REGULAR, auto: false }
+        Self { x: 0.5, y: 0.5, gate: false, tx: 0.42, ty: 0.38, auto: false }
     }
 }
 

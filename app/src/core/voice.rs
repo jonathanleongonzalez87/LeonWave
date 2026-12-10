@@ -11,10 +11,7 @@ pub struct VoiceSrc {
     pub rate: u32,
 }
 
-/// Estilos del pad: cómo se procesa la muestra.
-pub const STYLE_REGULAR: u8 = 0;
-pub const STYLE_NOISY: u8 = 1;
-pub const STYLE_WINDY: u8 = 2;
+// Pad de textura: esquinas Regular (arriba-izq), Noisy (arriba-der), Windy (abajo-izq), Soft (abajo-der).
 
 #[derive(Clone, Copy, Debug)]
 pub struct VoiceParams {
@@ -24,14 +21,16 @@ pub struct VoiceParams {
     pub pitch_st: f32,
     /// Nivel lineal 0..1.
     pub level: f32,
-    pub style: u8,
+    /// Pad de textura: tex_x 0=Regular/Windy … 1=Noisy/Soft; tex_y 0=arriba (Regular/Noisy) … 1=abajo (Windy/Soft).
+    pub tex_x: f32,
+    pub tex_y: f32,
     /// Repite la muestra con fundido cruzado mientras se mantiene; si no, suena una vez.
     pub looping: bool,
 }
 
 impl Default for VoiceParams {
     fn default() -> Self {
-        Self { gate: false, pitch_st: 0.0, level: 1.0, style: STYLE_REGULAR, looping: true }
+        Self { gate: false, pitch_st: 0.0, level: 1.0, tex_x: 0.0, tex_y: 0.0, looping: true }
     }
 }
 
@@ -42,8 +41,11 @@ pub struct Voice {
     env: f32,
     was_gate: bool,
     done: bool,
+    lp_n: [f32; 2],
     lp_a: [f32; 2],
     lp_b: [f32; 2],
+    lp_c: [f32; 2],
+    lp_d: [f32; 2],
 }
 
 fn one_pole(cut: f32, rate: f32) -> f32 {
@@ -119,26 +121,25 @@ impl Voice {
                 self.pos = lenf - 1.0;
             }
         }
-        // Estilos: procesan la muestra real, no añaden sonido nuevo.
+        // Textura: mezcla de cuatro versiones procesadas de la propia muestra (no añade sonido nuevo).
+        let (tx, ty) = (p.tex_x.clamp(0.0, 1.0), p.tex_y.clamp(0.0, 1.0));
+        let (w_reg, w_noisy, w_windy, w_soft) = ((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
         let ch = [l, r];
         let mut out = [0.0f32; 2];
         for c in 0..2 {
             let x = ch[c];
-            out[c] = match p.style {
-                STYLE_NOISY => {
-                    // Realza agudos (más rasgado) y satura suave.
-                    self.lp_a[c] += one_pole(900.0, rate) * (x - self.lp_a[c]);
-                    let y = x + 0.9 * (x - self.lp_a[c]);
-                    (y * 2.2).tanh() / 2.2f32.tanh()
-                }
-                STYLE_WINDY => {
-                    // Pasa-bajos en dos etapas (aire, sin filo) con un poco de cuerpo.
-                    self.lp_a[c] += one_pole(1600.0, rate) * (x - self.lp_a[c]);
-                    self.lp_b[c] += one_pole(1600.0, rate) * (self.lp_a[c] - self.lp_b[c]);
-                    self.lp_b[c] * 1.25
-                }
-                _ => x,
-            };
+            // Noisy: realza agudos y satura (más rasgado).
+            self.lp_n[c] += one_pole(900.0, rate) * (x - self.lp_n[c]);
+            let noisy = ((x + 0.9 * (x - self.lp_n[c])) * 2.2).tanh() / 2.2f32.tanh();
+            // Windy: pasa-bajos de dos etapas (aire, sin filo).
+            self.lp_a[c] += one_pole(1600.0, rate) * (x - self.lp_a[c]);
+            self.lp_b[c] += one_pole(1600.0, rate) * (self.lp_a[c] - self.lp_b[c]);
+            let windy = self.lp_b[c] * 1.25;
+            // Soft: pasa-bajos más cerrado (suave, sin ataque duro).
+            self.lp_c[c] += one_pole(550.0, rate) * (x - self.lp_c[c]);
+            self.lp_d[c] += one_pole(550.0, rate) * (self.lp_c[c] - self.lp_d[c]);
+            let soft = self.lp_d[c] * 1.5;
+            out[c] = x * w_reg + noisy * w_noisy + windy * w_windy + soft * w_soft;
         }
         // Limitador suave para que ninguna combinación pase de 0 dBFS.
         ((out[0] * self.env).tanh(), (out[1] * self.env).tanh())

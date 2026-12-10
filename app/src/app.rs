@@ -749,7 +749,7 @@ impl LeonWaveApp {
         if let Some(src) = self.ctx.kratos.take_voice_src() {
             self.audio.voice_source(src);
         }
-        self.audio.voice_params(pad.gate, pad.pitch_st(), pad.level(), pad.style);
+        self.audio.voice_params(pad.gate, pad.pitch_st(), pad.level(), pad.tx, pad.ty);
         if let Some(on) = self.ctx.kratos.take_capture_req() {
             if on {
                 self.audio.voice_capture(true);

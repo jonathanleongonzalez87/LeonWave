@@ -107,7 +107,7 @@ impl Editor for KratosEditor {
         });
 
         // ---- Zona principal: lista y detalle ----
-        let detail_h = 290.0_f32.min(main.height() * 0.62);
+        let detail_h = (main.height() * 0.72).clamp(250.0, 400.0).min(main.height() - 70.0);
         let list = Rect::from_min_max(main.min, pos2(main.max.x, main.max.y - detail_h));
         let detail = Rect::from_min_max(pos2(main.min.x, list.max.y), main.max);
         p.line_segment([pos2(detail.min.x, detail.min.y), pos2(detail.max.x, detail.min.y)], Stroke::new(1.0, LINE));
@@ -152,31 +152,39 @@ impl Editor for KratosEditor {
             }
         });
 
-        // ---- Detalle: onda del sonido elegido, golpes detectados y acciones ----
+        // ---- Detalle: Olympus Performance Core (cabecera, onda, acciones y dos pads) ----
         let mut dui = ui.new_child(UiBuilder::new().max_rect(detail.shrink2(vec2(12.0, 8.0))).layout(egui::Layout::top_down(egui::Align::Min)).id_salt("kratos-detail"));
         dui.set_clip_rect(detail);
         let Some(asset) = kr.selected_asset() else {
-            dui.label(RichText::new("Elige un sonido para verlo y preescucharlo.").size(11.5).color(MUTED));
+            dui.label(RichText::new("Elige un sonido para verlo y tocarlo en los pads.").size(11.5).color(MUTED));
             return;
         };
         let loaded = kr.loaded();
+        let ready = loaded.is_some();
         let hit_id = ui.id().with("kratos-hit");
         let mut sel_hit: Option<usize> = ui.ctx().data(|d| d.get_temp(hit_id));
         let preview = kr.view(|v| v.preview());
-        dui.horizontal(|ui| {
-            ui.label(RichText::new(&asset.name).size(13.0).color(TEXT));
-            ui.label(RichText::new(format!("{} · {} · {:.1} kHz{}", asset.category, fmt_dur(asset.duration), asset.rate as f32 / 1000.0, if asset.channels == 1 { " · mono" } else { "" })).size(10.5).color(MUTED));
-            if let Some(l) = &loaded {
-                if l.truncated {
-                    ui.label(RichText::new("(se cargan los primeros 2 min)").size(10.5).color(theme::AMBER));
-                }
-            }
-        });
-        // El pad de rendimiento ocupa la derecha del detalle; la onda, el resto.
-        let pad_w = 250.0_f32.min(detail.width() * 0.4);
-        let wave = Rect::from_min_size(dui.cursor().min, vec2((detail.width() - 24.0 - pad_w).max(120.0), (detail.height() - 70.0).max(40.0)));
-        let wresp = dui.allocate_rect(wave, Sense::click());
-        let wp = dui.painter_at(wave);
+        let inner = detail.shrink2(vec2(12.0, 8.0));
+        // Cabecera: título del módulo, sonido activo y AUTO PERFORM.
+        p.text(pos2(inner.min.x, inner.min.y + 5.0), Align2::LEFT_CENTER, "OLYMPUS PERFORMANCE CORE", FontId::proportional(9.5), MUTED);
+        let meta = format!("{} · {} · {:.1} kHz{}{}", asset.category, fmt_dur(asset.duration), asset.rate as f32 / 1000.0, if asset.channels == 1 { " · mono" } else { "" }, if loaded.as_ref().map(|l| l.truncated).unwrap_or(false) { " · primeros 2 min" } else { "" });
+        p.text(pos2(inner.min.x, inner.min.y + 21.0), Align2::LEFT_CENTER, &asset.name, FontId::proportional(13.5), Color32::WHITE);
+        p.text(pos2(inner.min.x, inner.min.y + 36.0), Align2::LEFT_CENTER, meta, FontId::proportional(10.0), MUTED);
+        let mut pad = kr.pad();
+        let auto_rect = Rect::from_min_size(pos2(inner.max.x - 128.0, inner.min.y + 6.0), vec2(128.0, 26.0));
+        let aresp = ui.interact(auto_rect, ui.id().with("kratos-auto"), Sense::click());
+        p.rect_filled(auto_rect, CornerRadius::same(6), if pad.auto { theme::ORANGE } else if aresp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { theme::ORANGE });
+        p.text(auto_rect.center(), Align2::CENTER_CENTER, if pad.auto { "■ AUTO PERFORM" } else { "▶ AUTO PERFORM" }, FontId::proportional(11.0), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+        if aresp.clicked() {
+            kr.set_pad(|p| p.auto = !p.auto);
+            pad.auto = !pad.auto;
+        }
+        p.line_segment([pos2(inner.min.x, inner.min.y + 44.0), pos2(inner.max.x, inner.min.y + 44.0)], Stroke::new(1.0, LINE));
+
+        // Onda con los golpes (franja baja).
+        let wave = Rect::from_min_size(pos2(inner.min.x, inner.min.y + 50.0), vec2(inner.width(), 42.0));
+        let wresp = ui.interact(wave, ui.id().with("kratos-wave"), Sense::click());
+        let wp = ui.painter_at(wave);
         wp.rect_filled(wave, CornerRadius::same(6), PANEL);
         match &loaded {
             None => {
@@ -185,14 +193,12 @@ impl Editor for KratosEditor {
             Some(l) => {
                 let dur = l.l.len() as f64 / l.rate as f64;
                 let xs = |t: f64| wave.min.x + (t / dur) as f32 * wave.width();
-                // Golpes detectados.
                 if l.hits.len() > 1 {
                     for (i, (s, e)) in l.hits.iter().enumerate() {
                         let r = Rect::from_min_max(pos2(xs(*s), wave.min.y), pos2(xs(*e), wave.max.y));
                         let active = sel_hit == Some(i);
                         let playing = preview.map(|(a, b)| (a - s).abs() < 1e-6 && (b - e).abs() < 1e-6).unwrap_or(false);
                         wp.rect_filled(r, CornerRadius::ZERO, theme::orange_a(if playing { 0.40 } else if active { 0.28 } else { 0.10 }));
-                        wp.text(pos2(r.min.x + 3.0, wave.min.y + 8.0), Align2::LEFT_CENTER, format!("{}", i + 1), FontId::proportional(9.0), if active { FIRE } else { MUTED });
                     }
                 }
                 let cy = wave.center().y;
@@ -216,101 +222,133 @@ impl Editor for KratosEditor {
                 }
             }
         }
-        dui.add_space(4.0);
-        dui.horizontal(|ui| {
-            let ready = loaded.is_some();
-            let (hits_n, range) = loaded.as_ref().map(|l| (l.hits.len(), sel_hit.and_then(|i| l.hits.get(i).copied()))).unwrap_or((0, None));
-            if ui.add_enabled(ready, egui::Button::new("▶ Todo")).clicked() {
-                cx.invoke("core.kratos.preview", json!({}));
-            }
-            if ui.add_enabled(ready && range.is_some(), egui::Button::new("▶ Golpe")).clicked() {
-                if let Some((s, e)) = range {
-                    cx.invoke("core.kratos.preview", json!({"start": s, "end": e}));
-                }
-            }
-            if ui.button("■").on_hover_text("Detener preescucha").clicked() {
-                cx.invoke("core.kratos.stop", json!({}));
-            }
-            ui.separator();
-            let label = if hits_n > 1 && range.is_some() { "+ Añadir golpe a la sesión" } else { "+ Añadir a la sesión" };
-            if ui.add_enabled(ready, egui::Button::new(RichText::new(label).color(FIRE))).on_hover_text("Crea un clip en el cabezal (un paso de deshacer; el archivo original no se toca)").clicked() {
-                match range {
-                    Some((s, e)) if hits_n > 1 => cx.invoke("core.kratos.add_to_session", json!({"start": s, "end": e, "hit": sel_hit})),
-                    _ => cx.invoke("core.kratos.add_to_session", json!({})),
-                }
-            }
-            if hits_n > 1 {
-                ui.label(RichText::new(format!("{hits_n} golpes detectados: clic en uno para elegirlo")).size(10.5).color(MUTED));
-            }
-        });
-        // ---- Olympus Performance Core: pad X (pitch) / Y (nivel) ----
-        let pad_rect = Rect::from_min_max(pos2(detail.max.x - pad_w - 6.0, detail.min.y + 34.0), pos2(detail.max.x - 12.0, detail.min.y + 34.0 + (detail.height() - 100.0).clamp(80.0, 170.0)));
-        let mut pad = kr.pad();
-        p.text(pos2(pad_rect.min.x, pad_rect.min.y - 12.0), Align2::LEFT_CENTER, "PERFORMANCE CORE", FontId::proportional(10.0), MUTED);
-        p.rect_filled(pad_rect, CornerRadius::same(8), PANEL);
-        p.rect_stroke(pad_rect, CornerRadius::same(8), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-        for k in 1..4 {
-            let f = k as f32 / 4.0;
-            p.line_segment([pos2(pad_rect.min.x + f * pad_rect.width(), pad_rect.min.y), pos2(pad_rect.min.x + f * pad_rect.width(), pad_rect.max.y)], Stroke::new(1.0, theme::with_a(LINE, 0.6)));
-            p.line_segment([pos2(pad_rect.min.x, pad_rect.min.y + f * pad_rect.height()), pos2(pad_rect.max.x, pad_rect.min.y + f * pad_rect.height())], Stroke::new(1.0, theme::with_a(LINE, 0.6)));
+        // Acciones.
+        let mut brow = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(inner.min.x, wave.max.y + 5.0), vec2(inner.width(), 24.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("kratos-actions"));
+        let (hits_n, range) = loaded.as_ref().map(|l| (l.hits.len(), sel_hit.and_then(|i| l.hits.get(i).copied()))).unwrap_or((0, None));
+        if brow.add_enabled(ready, egui::Button::new("▶ Todo")).clicked() {
+            cx.invoke("core.kratos.preview", json!({}));
         }
-        let presp = ui.interact(pad_rect, ui.id().with("kratos-pad"), Sense::click_and_drag());
-        let pressed = presp.is_pointer_button_down_on();
-        let ready = loaded.is_some();
-        if pressed && ready {
-            if let Some(pp) = ui.input(|i| i.pointer.interact_pos()) {
-                pad.x = ((pp.x - pad_rect.min.x) / pad_rect.width()).clamp(0.0, 1.0);
-                pad.y = (1.0 - (pp.y - pad_rect.min.y) / pad_rect.height()).clamp(0.0, 1.0);
-            }
-            // Cada pulsación suena sobre el golpe elegido (o el archivo entero).
-            let range = loaded.as_ref().and_then(|l| sel_hit.and_then(|i| l.hits.get(i).copied()).or_else(|| Some((0.0, l.l.len() as f64 / l.rate as f64))));
+        if brow.add_enabled(ready && range.is_some(), egui::Button::new("▶ Golpe")).clicked() {
             if let Some((s, e)) = range {
-                kr.pad_source(s, e);
-            }
-        } else if pad.auto && ready {
-            // Auto Perform: el cursor recorre el pad solo, en una trayectoria suave.
-            let t = ui.input(|i| i.time) as f32;
-            pad.x = 0.5 + 0.38 * (t * 0.7).sin();
-            pad.y = 0.55 + 0.30 * (t * 0.43 + 1.0).sin();
-            if let Some(l) = &loaded {
-                let (s, e) = sel_hit.and_then(|i| l.hits.get(i).copied()).unwrap_or((0.0, l.l.len() as f64 / l.rate as f64));
-                kr.pad_source(s, e);
+                cx.invoke("core.kratos.preview", json!({"start": s, "end": e}));
             }
         }
-        pad.gate = ready && (pressed || pad.auto);
-        kr.set_pad(|p| *p = pad);
-        let cur = pos2(pad_rect.min.x + pad.x * pad_rect.width(), pad_rect.max.y - pad.y * pad_rect.height());
-        let pp = ui.painter_at(pad_rect);
-        pp.line_segment([pos2(cur.x, pad_rect.min.y), pos2(cur.x, pad_rect.max.y)], Stroke::new(1.0, theme::orange_a(0.35)));
-        pp.line_segment([pos2(pad_rect.min.x, cur.y), pos2(pad_rect.max.x, cur.y)], Stroke::new(1.0, theme::orange_a(0.35)));
-        pp.circle_filled(cur, if pad.gate { 11.0 } else { 7.0 }, theme::orange_a(if pad.gate { 0.35 } else { 0.15 }));
-        pp.circle_filled(cur, 4.5, FIRE);
-        pp.text(pos2(pad_rect.center().x, pad_rect.max.y - 9.0), Align2::CENTER_CENTER, if ready { "Mantén el clic y arrastra para tocar" } else { "Elige un sonido" }, FontId::proportional(9.5), theme::with_a(MUTED, 0.8));
-        let semis = pad.pitch_st();
-        p.text(pos2(pad_rect.min.x, pad_rect.max.y + 10.0), Align2::LEFT_CENTER, format!("PITCH {semis:+.1} st   NIVEL {:.0}%", pad.y * 100.0), FontId::proportional(10.0), MUTED);
-        // Estilos, Auto Perform y captura.
-        let mut brow = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(pad_rect.min.x, pad_rect.max.y + 20.0), vec2(pad_w - 6.0, 24.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("kratos-pad-btns"));
-        for (label, style) in [("Regular", 0u8), ("Noisy", 1), ("Windy", 2)] {
-            if theme::button(&mut brow, label, pad.style == style).on_hover_text(match style { 1 => "Realza agudos y satura: más rasgado", 2 => "Pasa-bajos suave: aire y viento", _ => "La muestra sin procesar" }).clicked() {
-                kr.set_pad(|p| p.style = style);
+        if brow.button("■").on_hover_text("Detener preescucha").clicked() {
+            cx.invoke("core.kratos.stop", json!({}));
+        }
+        brow.separator();
+        let label = if hits_n > 1 && range.is_some() { "+ Golpe a la sesión" } else { "+ Añadir a la sesión" };
+        if brow.add_enabled(ready, egui::Button::new(RichText::new(label).color(FIRE))).on_hover_text("Crea un clip en el cabezal (un paso de deshacer; el original no se toca)").clicked() {
+            match range {
+                Some((s, e)) if hits_n > 1 => cx.invoke("core.kratos.add_to_session", json!({"start": s, "end": e, "hit": sel_hit})),
+                _ => cx.invoke("core.kratos.add_to_session", json!({})),
             }
         }
-        if theme::button(&mut brow, "Auto", pad.auto).on_hover_text("Auto Perform: el pad se mueve solo").clicked() {
-            kr.set_pad(|p| p.auto = !p.auto);
-        }
-        let mut crow = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(pad_rect.min.x, pad_rect.max.y + 46.0), vec2(pad_w - 6.0, 24.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("kratos-pad-cap"));
+        brow.separator();
         let capturing = kr.capturing();
-        if theme::button(&mut crow, if capturing { "■ Terminar captura" } else { "● Capturar" }, capturing).on_hover_text("Graba lo que toques en el pad para añadirlo a la sesión").clicked() {
+        if theme::button(&mut brow, if capturing { "■ Terminar captura" } else { "● Capturar" }, capturing).on_hover_text("Graba lo que toques en los pads para añadirlo a la sesión").clicked() {
             kr.request_capture(!capturing);
         }
         if let Some(secs) = kr.captured_secs() {
-            if !capturing && theme::button(&mut crow, &format!("+ Captura ({secs:.1} s)"), false).on_hover_text("Añade la interpretación capturada a la sesión").clicked() {
+            if !capturing && theme::button(&mut brow, &format!("+ Captura ({secs:.1} s)"), false).on_hover_text("Añade la interpretación capturada a la sesión").clicked() {
                 cx.invoke("core.kratos.add_capture", json!({}));
             }
         }
+        if hits_n > 1 {
+            brow.label(RichText::new(format!("{hits_n} golpes: clic en la onda para elegir")).size(10.0).color(MUTED));
+        }
+
+        // ---- Los dos pads, como en el diseño ----
+        let top = brow_bottom(wave.max.y + 5.0 + 24.0 + 6.0);
+        let gap = 14.0;
+        let col_w = (inner.width() - gap) / 2.0;
+        let pad_h = (inner.max.y - top - 34.0).max(70.0);
+        let r1 = Rect::from_min_size(pos2(inner.min.x, top + 16.0), vec2(col_w, pad_h));
+        let r2 = Rect::from_min_size(pos2(inner.min.x + col_w + gap, top + 16.0), vec2(col_w, pad_h));
+        let mono = FontId::monospace(10.0);
+        // Rótulos.
+        p.text(pos2(r1.min.x, top + 7.0), Align2::LEFT_CENTER, "LEVEL (Y)", mono.clone(), MUTED);
+        p.text(pos2(r1.max.x, top + 7.0), Align2::RIGHT_CENTER, format!("X: {:.0}% | Y: {:.0}%", pad.x * 100.0, pad.y * 100.0), mono.clone(), FIRE);
+        p.text(pos2(r1.max.x, r1.max.y + 10.0), Align2::RIGHT_CENTER, format!("PITCH (X) {:+.1} st", pad.pitch_st()), mono.clone(), MUTED);
+        p.text(pos2(r2.min.x, top + 7.0), Align2::LEFT_CENTER, "REGULAR", mono.clone(), MUTED);
+        p.text(pos2(r2.max.x, top + 7.0), Align2::RIGHT_CENTER, "NOISY", mono.clone(), MUTED);
+        p.text(pos2(r2.min.x, r2.max.y + 10.0), Align2::LEFT_CENTER, "WINDY", mono.clone(), MUTED);
+        p.text(pos2(r2.center().x, r2.max.y + 10.0), Align2::CENTER_CENTER, format!("{:.0}% / {:.0}%", pad.tx * 100.0, (1.0 - pad.ty) * 100.0), mono.clone(), theme::CREAM);
+        p.text(pos2(r2.max.x, r2.max.y + 10.0), Align2::RIGHT_CENTER, "SOFT", mono.clone(), MUTED);
+        // Fondo, retícula y adornos de cada pad.
+        let pp = ui.painter();
+        for (r, which) in [(r1, 1), (r2, 2)] {
+            let pc = pp.with_clip_rect(r);
+            pc.rect_filled(r, CornerRadius::same(10), Color32::from_rgb(0x0A, 0x0A, 0x0B));
+            let g = Stroke::new(1.0, Color32::from_white_alpha(10));
+            let mut x = r.min.x + 24.0;
+            while x < r.max.x {
+                pc.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], g);
+                x += 24.0;
+            }
+            let mut y = r.min.y + 24.0;
+            while y < r.max.y {
+                pc.line_segment([pos2(r.min.x, y), pos2(r.max.x, y)], g);
+                y += 24.0;
+            }
+            if which == 1 {
+                pc.rect_stroke(r.shrink(24.0), CornerRadius::same(255), Stroke::new(1.0, theme::with_a(LINE, 0.8)), egui::StrokeKind::Inside);
+                pc.rect_stroke(r.shrink(64.0_f32.min(r.height() * 0.3)), CornerRadius::same(255), Stroke::new(1.0, theme::orange_a(0.22)), egui::StrokeKind::Inside);
+            } else {
+                let s = r.width().min(r.height()) / 200.0;
+                let c = r.center();
+                pc.circle_stroke(pos2(c.x - 30.0 * s, c.y), 65.0 * s, Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xD9, 0xD9, 0xD9, 70)));
+                pc.circle_stroke(pos2(c.x + 30.0 * s, c.y), 65.0 * s, Stroke::new(1.0, theme::orange_a(0.30)));
+            }
+            pc.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+        }
+        p.text(pos2(r1.center().x, r1.max.y - 10.0), Align2::CENTER_CENTER, if ready { "Click o arrastra para disparar sonido" } else { "Elige un sonido" }, mono.clone(), theme::with_a(MUTED, 0.85));
+        // Interacción.
+        let (h1, h2) = (ui.interact(r1, ui.id().with("kratos-pad1"), Sense::click_and_drag()), ui.interact(r2, ui.id().with("kratos-pad2"), Sense::click_and_drag()));
+        let (d1, d2) = (h1.is_pointer_button_down_on(), h2.is_pointer_button_down_on());
+        let pos = ui.input(|i| i.pointer.interact_pos());
+        if ready {
+            if let Some(pt) = pos {
+                if d1 {
+                    pad.x = ((pt.x - r1.min.x) / r1.width()).clamp(0.0, 1.0);
+                    pad.y = (1.0 - (pt.y - r1.min.y) / r1.height()).clamp(0.0, 1.0);
+                }
+                if d2 {
+                    pad.tx = ((pt.x - r2.min.x) / r2.width()).clamp(0.0, 1.0);
+                    pad.ty = ((pt.y - r2.min.y) / r2.height()).clamp(0.0, 1.0);
+                }
+            }
+            if pad.auto && !d1 && !d2 {
+                // Auto Perform: los cursores recorren los pads solos con trayectorias suaves.
+                let t = ui.input(|i| i.time) as f32;
+                pad.x = 0.5 + 0.38 * (t * 0.7).sin();
+                pad.y = 0.55 + 0.30 * (t * 0.43 + 1.0).sin();
+                pad.tx = 0.5 + 0.40 * (t * 0.31 + 0.5).sin();
+                pad.ty = 0.5 + 0.40 * (t * 0.53).cos();
+            }
+            if d1 || d2 || pad.auto {
+                let (s, e) = loaded.as_ref().map(|l| sel_hit.and_then(|i| l.hits.get(i).copied()).unwrap_or((0.0, l.l.len() as f64 / l.rate as f64))).unwrap_or((0.0, 0.0));
+                kr.pad_source(s, e);
+            }
+        }
+        pad.gate = ready && (d1 || d2 || pad.auto);
+        kr.set_pad(|p| *p = pad);
+        let pp = ui.painter();
+        let c1 = pos2(r1.min.x + pad.x * r1.width(), r1.max.y - pad.y * r1.height());
+        let c2 = pos2(r2.min.x + pad.tx * r2.width(), r2.min.y + pad.ty * r2.height());
+        pp.circle_filled(c1, if pad.gate { 15.0 } else { 11.0 }, theme::orange_a(if pad.gate { 0.30 } else { 0.12 }));
+        pp.circle_filled(c1, 8.0, theme::orange_a(0.30));
+        pp.circle_stroke(c1, 8.0, Stroke::new(2.0, FIRE));
+        pp.circle_filled(c2, if pad.gate { 14.0 } else { 10.0 }, Color32::from_white_alpha(if pad.gate { 40 } else { 18 }));
+        pp.circle_filled(c2, 8.0, Color32::from_white_alpha(40));
+        pp.circle_stroke(c2, 8.0, Stroke::new(2.0, Color32::WHITE));
         ui.ctx().data_mut(|d| match sel_hit {
             Some(v) => d.insert_temp(hit_id, v),
             None => d.remove::<usize>(hit_id),
         });
     }
+}
+
+fn brow_bottom(y: f32) -> f32 {
+    y
 }

@@ -111,7 +111,8 @@ struct Shared {
     voice_gate: AtomicBool,
     voice_pitch: AtomicU32,
     voice_level: AtomicU32,
-    voice_style: AtomicU32,
+    voice_tx: AtomicU32,
+    voice_ty: AtomicU32,
     voice_new: AtomicBool,
     voice_src: Mutex<Option<super::voice::VoiceSrc>>,
     /// Captura de la salida de la voz (para guardar la interpretación).
@@ -228,11 +229,12 @@ impl AudioEngine {
             self.shared.voice_new.store(true, Ordering::Relaxed);
         }
     }
-    pub fn voice_params(&self, gate: bool, pitch_st: f32, level: f32, style: u8) {
+    pub fn voice_params(&self, gate: bool, pitch_st: f32, level: f32, tex_x: f32, tex_y: f32) {
         self.shared.voice_gate.store(gate, Ordering::Relaxed);
         self.shared.voice_pitch.store(pitch_st.to_bits(), Ordering::Relaxed);
         self.shared.voice_level.store(level.to_bits(), Ordering::Relaxed);
-        self.shared.voice_style.store(style as u32, Ordering::Relaxed);
+        self.shared.voice_tx.store(tex_x.to_bits(), Ordering::Relaxed);
+        self.shared.voice_ty.store(tex_y.to_bits(), Ordering::Relaxed);
     }
     /// Empieza (o termina) la captura de lo que toca la voz. Al terminar devuelve lo capturado.
     pub fn voice_capture(&self, on: bool) -> Vec<(f32, f32)> {
@@ -316,7 +318,7 @@ where
                         shared.voice_new.store(true, Ordering::Relaxed);
                     }
                 }
-                let vp = super::voice::VoiceParams { gate: shared.voice_gate.load(Ordering::Relaxed), pitch_st: f32::from_bits(shared.voice_pitch.load(Ordering::Relaxed)), level: f32::from_bits(shared.voice_level.load(Ordering::Relaxed)), style: shared.voice_style.load(Ordering::Relaxed) as u8, looping: true };
+                let vp = super::voice::VoiceParams { gate: shared.voice_gate.load(Ordering::Relaxed), pitch_st: f32::from_bits(shared.voice_pitch.load(Ordering::Relaxed)), level: f32::from_bits(shared.voice_level.load(Ordering::Relaxed)), tex_x: f32::from_bits(shared.voice_tx.load(Ordering::Relaxed)), tex_y: f32::from_bits(shared.voice_ty.load(Ordering::Relaxed)), looping: true };
                 let voice_live = voice.has_source() && (vp.gate || voice.is_active());
                 let mut cap = if shared.cap_on.load(Ordering::Relaxed) { shared.cap.try_lock().ok() } else { None };
                 let (nn, na) = (shared.click_n.load(Ordering::Relaxed), shared.click_accent.load(Ordering::Relaxed));

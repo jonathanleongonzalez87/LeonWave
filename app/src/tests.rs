@@ -1196,12 +1196,12 @@ fn kratos_voz_pitch_bucle_y_liberacion() {
     let tail: Vec<f32> = (0..rate as usize).map(|_| v.next(&off, rate).0).collect();
     assert!(tail[tail.len() - 100..].iter().all(|x| x.abs() < 1e-3) && !v.is_active());
     // Los estilos no pasan de 0 dBFS y siguen sonando.
-    for style in [1u8, 2] {
+    for (tex_x, tex_y) in [(1.0f32, 0.0f32), (0.0, 1.0), (1.0, 1.0)] {
         let mut v = Voice::default();
         v.set_source(src.clone());
-        let p = VoiceParams { gate: true, level: 1.0, style, ..Default::default() };
+        let p = VoiceParams { gate: true, level: 1.0, tex_x, tex_y, ..Default::default() };
         let o: Vec<f32> = (0..rate as usize / 2).map(|_| v.next(&p, rate).0).collect();
         let pk = o.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        assert!(pk > 0.05 && pk <= 1.0, "estilo {style}: pico {pk}");
+        assert!(pk > 0.05 && pk <= 1.0, "textura ({tex_x},{tex_y}): pico {pk}");
     }
 }
