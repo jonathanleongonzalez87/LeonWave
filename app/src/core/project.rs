@@ -292,38 +292,24 @@ impl FxSlot {
     }
 }
 
-/// Cadena del bastidor por defecto: puerta (apagada), EQ, compresor, de-esser (apagado), reducción
-/// de ruido (aún sin procesar) y limitador (apagado; siempre actúa al final del bus master).
-pub fn default_fx_slots(on: bool) -> Vec<FxSlot> {
+/// Efectos máximos en la pila del bastidor.
+pub const MAX_FX_SLOTS: usize = 16;
+
+/// Bastidor de la sesión de demostración: EQ (realce vocal) y compresor, encendidos.
+pub fn demo_fx_slots() -> Vec<FxSlot> {
     use super::fx::{CompParams, EqParams, FxParams};
-    let mut v = vec![
-        FxSlot { name: "EQ Paramétrico 7 Bandas".into(), enabled: on, params: FxParams::Eq(EqParams::vocal_lift()) },
-        FxSlot { name: "Compresor Dinámico Studio".into(), enabled: on, params: FxParams::Comp(CompParams::default()) },
-        FxSlot { name: "Reducción de Ruido Adaptativa".into(), enabled: false, params: FxParams::Denoise },
-    ];
-    ensure_fx_defaults(&mut v);
-    v
+    vec![
+        FxSlot { name: "EQ Paramétrico".into(), enabled: true, params: FxParams::Eq(EqParams::vocal_lift()) },
+        FxSlot { name: "Compresor".into(), enabled: true, params: FxParams::Comp(CompParams::default()) },
+    ]
 }
 
-/// Agrega, apagados, los efectos que la cadena no tenga: la puerta al principio, el de-esser tras el
-/// compresor y el limitador al final (sesiones guardadas antes de que existieran). Apagados no
-/// cambian cómo suena la sesión.
-pub fn ensure_fx_defaults(slots: &mut Vec<FxSlot>) {
-    use super::fx::{DeesserParams, FxParams, GateParams, LimiterParams};
-    if !slots.iter().any(|s| matches!(s.params, FxParams::Gate(_))) {
-        slots.insert(0, FxSlot { name: "Puerta de Ruido".into(), enabled: false, params: FxParams::Gate(GateParams::default()) });
+/// Nombre para un efecto nuevo: el del tipo y, si ya hay uno igual, «Compresor 2», «Compresor 3»…
+pub fn fx_unique_name(slots: &[FxSlot], base: &str) -> String {
+    if !slots.iter().any(|s| s.name == base) {
+        return base.to_string();
     }
-    if !slots.iter().any(|s| matches!(s.params, FxParams::Deesser(_))) {
-        // Tras el último compresor; si no hay, antes del limitador; si tampoco, al final.
-        let at = match slots.iter().rposition(|s| matches!(s.params, FxParams::Comp(_))) {
-            Some(c) => c + 1,
-            None => slots.iter().position(|s| matches!(s.params, FxParams::Limiter(_))).unwrap_or(slots.len()),
-        };
-        slots.insert(at, FxSlot { name: "De-esser".into(), enabled: false, params: FxParams::Deesser(DeesserParams::default()) });
-    }
-    if !slots.iter().any(|s| matches!(s.params, FxParams::Limiter(_))) {
-        slots.push(FxSlot { name: "Limitador Brickwall".into(), enabled: false, params: FxParams::Limiter(LimiterParams::default()) });
-    }
+    (2..).map(|n| format!("{base} {n}")).find(|c| !slots.iter().any(|s| &s.name == c)).unwrap_or_else(|| base.to_string())
 }
 
 #[derive(Clone)]
@@ -443,7 +429,7 @@ impl Project {
             tracks: vec![],
             master_vol: 0.8,
             out_gain_db: 0.0,
-            fx_slots: default_fx_slots(false),
+            fx_slots: vec![],
             tempo: 120.0,
             bars: 16,
             video_clips: vec![],
@@ -480,7 +466,7 @@ impl Project {
             tracks: vec![],
             master_vol: 0.8,
             out_gain_db: 0.0,
-            fx_slots: default_fx_slots(true),
+            fx_slots: demo_fx_slots(),
             tempo: 92.0,
             bars: 16,
             video_clips: vec![],

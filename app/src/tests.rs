@@ -1844,6 +1844,12 @@ mod fx_rack {
     }
 
     /// Posición en el bastidor del primer efecto de ese tipo.
+    /// Agrega un efecto al final de la pila con el operador y devuelve su lugar.
+    fn add(reg: &Registry, p: &mut Project, c: &mut AppContext, kind: &str) -> usize {
+        call(reg, p, c, "core.mt.fx_add", json!({"kind": kind})).unwrap();
+        p.fx_slots.len() - 1
+    }
+
     fn slot_of(p: &Project, kind: fn(&FxParams) -> bool) -> usize {
         p.fx_slots.iter().position(|s| kind(&s.params)).expect("el bastidor tiene ese efecto")
     }
@@ -1890,7 +1896,6 @@ mod fx_rack {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
         let (eq, cp) = (slot_of(&p, is_eq), slot_of(&p, is_comp));
-        let denoise = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Denoise)).unwrap();
         let mut c = AppContext::default();
         let mut hist = History::default();
         let before = p.clone();
@@ -1902,7 +1907,7 @@ mod fx_rack {
         let FxParams::Comp(k) = &p.fx_slots[cp].params else { panic!("es el compresor") };
         assert_eq!((k.ratio, k.attack_ms), (8.0, fx::COMP_ATTACK_RANGE.0));
         assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": eq, "band": 99, "q": 1.0})).is_err());
-        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": denoise})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": 99})).is_err());
         hist.undo(&mut p);
         assert_eq!(p.fx_slots[eq], Project::demo().fx_slots[eq]);
         call(&reg, &mut p, &mut c, "core.mt.fx_reset", json!({"slot": eq})).unwrap();
@@ -1927,7 +1932,8 @@ mod fx_rack {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
         let mut c = AppContext::default();
-        let (cp, gi) = (slot_of(&p, is_comp), slot_of(&p, is_gate));
+        let cp = slot_of(&p, is_comp);
+        let gi = add(&reg, &mut p, &mut c, "gate");
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": cp, "threshold_db": -30.0, "makeup_db": 3.0})).unwrap();
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "mode": "expander", "ratio": 3.0})).unwrap();
         let path = tmp_path("fx_rack.lwx");
@@ -1935,43 +1941,143 @@ mod fx_rack {
         let q = crate::core::session::load(&path).unwrap();
         assert_eq!(q.fx_slots, p.fx_slots);
         let bytes = std::fs::read(&path).unwrap();
-        // Sin "params" (antes del Issue #4): los efectos se deducen del nombre.
-        let o = reparse(&bytes, |h| {
-            for s in h["fx_slots"].as_array_mut().unwrap() {
-                s.as_object_mut().unwrap().remove("params");
-            }
-        });
-        let kinds: Vec<&str> = o
-            .fx_slots
-            .iter()
-            .map(|s| match s.params {
-                FxParams::Gate(_) => "puerta",
-                FxParams::Eq(_) => "eq",
-                FxParams::Comp(_) => "comp",
-                FxParams::Deesser(_) => "deesser",
-                FxParams::Denoise => "ruido",
-                FxParams::Limiter(_) => "lim",
-            })
-            .collect();
-        assert_eq!(kinds, ["puerta", "eq", "comp", "deesser", "ruido", "lim"]);
-        // Con solo los tres efectos originales: la puerta, el de-esser y el limitador se agregan
-        // apagados, cada uno en su lugar.
+        // Sin "params" (antes del Issue #4): los efectos se deducen del nombre, y la reducción de
+        // ruido de entonces (que no procesaba) y los efectos desconocidos se omiten.
         let o = reparse(&bytes, |h| {
             let v = h["fx_slots"].as_array_mut().unwrap();
-            v.retain(|s| {
-                let n = s["name"].as_str().unwrap_or("");
-                !n.contains("Puerta") && !n.contains("Limitador") && !n.contains("De-esser")
-            });
-            for s in v {
+            for s in v.iter_mut() {
                 s.as_object_mut().unwrap().remove("params");
             }
+            v.insert(1, json!({"name": "Reducción de Ruido Adaptativa", "detail": "", "enabled": true}));
+            v.push(json!({"name": "Futuro", "enabled": true, "params": {"type": "reverb_9000"}}));
         });
-        assert_eq!(o.fx_slots.len(), 6);
-        assert!(is_gate(&o.fx_slots[0].params) && !o.fx_slots[0].enabled);
-        assert!(is_comp(&o.fx_slots[2].params));
-        assert!(matches!(o.fx_slots[3].params, FxParams::Deesser(_)) && !o.fx_slots[3].enabled);
-        assert!(is_lim(&o.fx_slots[5].params) && !o.fx_slots[5].enabled);
+        let kinds: Vec<&str> = o.fx_slots.iter().map(|s| s.params.key()).collect();
+        assert_eq!(kinds, ["eq", "comp", "gate"]);
+        assert!(o.fx_slots.iter().all(|s| s.enabled));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sesiones_nuevas_arrancan_con_el_bastidor_vacio() {
+        assert!(Project::empty().fx_slots.is_empty());
+        let kinds: Vec<&str> = Project::demo().fx_slots.iter().map(|s| s.params.key()).collect();
+        assert_eq!(kinds, ["eq", "comp"]);
+    }
+
+    #[test]
+    fn pila_agregar_quitar_mover_duplicar_con_deshacer() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let mut hist = History::default();
+        let names = |p: &Project| p.fx_slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        // Todo el catálogo se puede agregar a una pila vacía; entra encendido y al final.
+        p.fx_slots.clear();
+        for (k, label) in fx::CATALOG {
+            let i = add(&reg, &mut p, &mut c, k);
+            assert_eq!((p.fx_slots[i].params.key(), p.fx_slots[i].name.as_str()), (k, label));
+            assert!(p.fx_slots[i].enabled);
+        }
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "denoise"})).is_err());
+        // El mismo efecto otra vez, en un lugar dado: nombre único.
+        call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "limiter", "at": 0})).unwrap();
+        assert_eq!(p.fx_slots[0].name, "Limitador 2");
+        let i = add(&reg, &mut p, &mut c, "limiter");
+        assert_eq!(p.fx_slots[i].name, "Limitador 3");
+        call(&reg, &mut p, &mut c, "core.mt.fx_remove", json!({"slot": i})).unwrap();
+        // Mover, duplicar y quitar se deshacen.
+        let before = p.clone();
+        call(&reg, &mut p, &mut c, "core.mt.fx_move", json!({"slot": 0, "delta": 1})).unwrap();
+        hist.push("Mover".into(), before.clone(), None);
+        assert_eq!(names(&p)[..2], ["Puerta de Ruido", "Limitador 2"]);
+        call(&reg, &mut p, &mut c, "core.mt.fx_move", json!({"slot": 1, "to": 99})).unwrap();
+        assert_eq!(p.fx_slots.last().unwrap().name, "Limitador 2");
+        call(&reg, &mut p, &mut c, "core.mt.fx_move", json!({"slot": 0, "delta": -1})).unwrap();
+        assert_eq!(p.fx_slots[0].name, "Puerta de Ruido", "subir el primero no hace nada");
+        hist.undo(&mut p);
+        assert_eq!(names(&p), names(&before));
+        let n = p.fx_slots.len();
+        call(&reg, &mut p, &mut c, "core.mt.fx_duplicate", json!({"slot": 2})).unwrap();
+        assert_eq!(p.fx_slots.len(), n + 1);
+        assert_eq!(p.fx_slots[3].params, p.fx_slots[2].params);
+        assert_ne!(p.fx_slots[3].name, p.fx_slots[2].name);
+        call(&reg, &mut p, &mut c, "core.mt.fx_remove", json!({"slot": 3})).unwrap();
+        assert_eq!(names(&p), names(&before));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_remove", json!({"slot": 99})).is_err());
+        // Tope de la pila.
+        while p.fx_slots.len() < crate::core::project::MAX_FX_SLOTS {
+            add(&reg, &mut p, &mut c, "eq");
+        }
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "eq"})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_duplicate", json!({"slot": 0})).is_err());
+    }
+
+    #[test]
+    fn arrastrar_tarjetas_calcula_el_lugar_final() {
+        use crate::editors::effects::drop_target;
+        use eframe::egui::{pos2, Rect};
+        // Tres tarjetas de 0–100, 110–210 y 220–320 (centros en 50, 160 y 270).
+        let r: Vec<Rect> = (0..3).map(|i| Rect::from_min_max(pos2(0.0, i as f32 * 110.0), pos2(100.0, i as f32 * 110.0 + 100.0))).collect();
+        assert_eq!(drop_target(&r, 0, 40.0), 0, "soltada sobre su mitad de arriba: no se mueve");
+        assert_eq!(drop_target(&r, 0, 170.0), 1, "pasado el centro de la segunda: queda segunda");
+        assert_eq!(drop_target(&r, 0, 999.0), 2, "debajo de todo: última");
+        assert_eq!(drop_target(&r, 2, -50.0), 0, "encima de todo: primera");
+        assert_eq!(drop_target(&r, 2, 150.0), 1);
+        assert_eq!(drop_target(&r, 1, 120.0), 1, "sobre sí misma: no se mueve");
+    }
+
+    /// Bastidor de un solo efecto activo sobre el archivo 1 completo: lo que se oiría en Edición de Onda.
+    fn heard(p: &Project, params: &FxParams) -> (Vec<f32>, Vec<f32>) {
+        let f = p.file(1).unwrap();
+        let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
+        fx::process_one(params, f.sample_rate as f64, &mut l, &mut r);
+        (l, r)
+    }
+
+    #[test]
+    fn aplicar_escribe_lo_que_se_oia_y_se_deshace() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        c.selection = (0.0, 0.0);
+        let mut hist = History::default();
+        p.fx_slots.clear();
+        let ci = add(&reg, &mut p, &mut c, "comp");
+        let params = p.fx_slots[ci].params.clone();
+        let want = heard(&p, &params);
+        let before = p.clone();
+        let msg = call(&reg, &mut p, &mut c, "core.wave.fx_apply", json!({"slot": ci})).unwrap();
+        hist.push("Aplicar".into(), before.clone(), None);
+        assert!(!msg.contains("atención"), "{msg}");
+        let f = p.file(1).unwrap();
+        assert_eq!((f.l.to_vec(), f.r.to_vec()), want, "lo escrito es lo que se oía");
+        assert!(p.fx_slots.is_empty(), "y sale de la pila");
+        hist.undo(&mut p);
+        assert_eq!(p.fx_slots, before.fx_slots);
+        assert_eq!(p.file(1).unwrap().l.to_vec(), before.file(1).unwrap().l.to_vec());
+    }
+
+    #[test]
+    fn aplicar_solo_toca_la_seleccion_y_avisa_si_no_es_el_primero() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let orig = p.file(1).unwrap().l.to_vec();
+        let sr = p.file(1).unwrap().sample_rate as usize;
+        // Selección de 1 s a 2 s; el compresor de la demo va segundo, detrás del EQ encendido.
+        c.selection = (1.0, 2.0);
+        let cp = slot_of(&p, is_comp);
+        assert!(cp > 0 && p.fx_slots[0].enabled);
+        let msg = call(&reg, &mut p, &mut c, "core.wave.fx_apply", json!({"slot": cp})).unwrap();
+        assert!(msg.contains("atención") && msg.contains("selección"), "{msg}");
+        let l = p.file(1).unwrap().l.to_vec();
+        assert_eq!(l[..sr], orig[..sr], "antes de la selección no cambia");
+        assert_eq!(l[2 * sr..], orig[2 * sr..], "después de la selección no cambia");
+        assert_ne!(l[sr..2 * sr], orig[sr..2 * sr], "la selección sí");
+        assert_eq!(p.fx_slots.len(), 1);
+        // En Multipista no se aplica.
+        c.mode = crate::core::context::EditMode::NonDestructive;
+        assert!(call(&reg, &mut p, &mut c, "core.wave.fx_apply", json!({"slot": 0})).is_err());
     }
 
     fn lim(ceiling_db: f32, lookahead_ms: f32, release_ms: f32) -> LimiterParams {
@@ -2056,22 +2162,27 @@ mod fx_rack {
     }
 
     #[test]
-    fn limitador_va_al_final_del_master() {
-        // La ganancia de salida de +12 dB no puede empujar la mezcla sobre el techo.
+    fn limitador_respeta_el_orden_de_la_pila() {
+        let (reg, _h, _l) = setup();
         let mut p = Project::demo();
+        let mut c = AppContext::default();
         for s in &mut p.fx_slots {
             s.enabled = false;
         }
-        p.out_gain_db = 12.0;
-        let li = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Limiter(_))).unwrap();
-        p.fx_slots[li].enabled = true;
+        // Compresor con +12 dB de compensación y el limitador detrás: nada pasa del techo.
+        let ci = add(&reg, &mut p, &mut c, "comp");
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": ci, "makeup_db": 12.0})).unwrap();
+        let li = add(&reg, &mut p, &mut c, "limiter");
         let (l, r, rep) = dsp::mixdown_fx(&p);
         let ceil = dsp::db_to_lin(LimiterParams::default().ceiling_db as f64) as f32;
         assert!(peak(&l) <= ceil && peak(&r) <= ceil);
         assert!(rep.meter(li).is_some_and(|m| m.max_db > 0.0));
+        // Con el limitador arriba del compresor, la compensación de después pasa del techo.
+        call(&reg, &mut p, &mut c, "core.mt.fx_move", json!({"slot": li, "to": ci})).unwrap();
+        let (l, _, _) = dsp::mixdown_fx(&p);
+        assert!(peak(&l) > ceil, "pico {}", peak(&l));
         // Operadores: ajustar y acotar.
-        let (reg, _h, _l) = setup();
-        let mut c = AppContext::default();
+        let li = slot_of(&p, is_lim);
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": li, "ceiling_db": 3.0, "lookahead_ms": 0.0})).unwrap();
         let FxParams::Limiter(lp) = p.fx_slots[li].params else { panic!("es el limitador") };
         assert_eq!((lp.ceiling_db, lp.lookahead_ms), (fx::LIM_CEILING_RANGE.1, fx::LIM_LOOKAHEAD_RANGE.0));
@@ -2172,11 +2283,10 @@ mod fx_rack {
     fn puerta_en_la_mezcla_y_operador() {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
-        let gi = slot_of(&p, is_gate);
-        assert_eq!(gi, 0, "la puerta va primera en la cadena");
-        assert!(!p.fx_slots[gi].enabled, "y viene apagada");
         let mut c = AppContext::default();
-        call(&reg, &mut p, &mut c, "core.mt.fx_toggle", json!({"slot": gi})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "gate", "at": 0})).unwrap();
+        let gi = slot_of(&p, is_gate);
+        assert_eq!(gi, 0);
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": gi, "threshold_db": -20.0, "range_db": 200.0, "hold_ms": -5.0})).unwrap();
         let FxParams::Gate(g) = p.fx_slots[gi].params else { panic!("es la puerta") };
         assert_eq!((g.range_db, g.hold_ms), (fx::GATE_RANGE_RANGE.1, fx::GATE_HOLD_RANGE.0));
@@ -2289,10 +2399,8 @@ mod fx_rack {
     fn deesser_en_la_cadena_y_operador() {
         let (reg, _h, _l) = setup();
         let mut p = Project::demo();
-        let di = p.fx_slots.iter().position(|s| matches!(s.params, FxParams::Deesser(_))).unwrap();
-        assert_eq!(di, slot_of(&p, is_comp) + 1, "va justo después del compresor");
-        assert!(!p.fx_slots[di].enabled);
         let mut c = AppContext::default();
+        let di = add(&reg, &mut p, &mut c, "deesser");
         call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": di, "mode": "wide", "freq": 50_000.0, "range_db": -3.0})).unwrap();
         let FxParams::Deesser(d) = p.fx_slots[di].params else { panic!("es el de-esser") };
         assert_eq!((d.mode, d.freq, d.range_db), (DeessMode::Wide, fx::DEESS_FREQ_RANGE.1, fx::DEESS_RANGE_RANGE.0));

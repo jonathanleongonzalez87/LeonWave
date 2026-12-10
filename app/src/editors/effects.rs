@@ -13,7 +13,12 @@ use crate::theme;
 pub struct EffectsEditor;
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
+    card_rect(ui, add).0
+}
+
+/// Tarjeta del bastidor; devuelve también su rectángulo (para arrastrar y soltar).
+fn card_rect<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, egui::Rect) {
+    let r = egui::Frame::new()
         .fill(theme::SURFACE)
         .stroke(Stroke::new(1.0, theme::cream_a(0.1)))
         .corner_radius(CornerRadius::same(10))
@@ -21,8 +26,23 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
-        })
-        .inner
+        });
+    (r.inner, r.response.rect)
+}
+
+/// Lugar de inserción (0..=n) para el puntero en `y`: antes de la primera tarjeta cuyo centro queda debajo.
+fn drop_slot(rects: &[egui::Rect], y: f32) -> usize {
+    rects.iter().take_while(|r| r.center().y < y).count()
+}
+
+/// Posición final (la de `fx_move`) de la tarjeta `from` soltada con el puntero en `y`.
+pub(crate) fn drop_target(rects: &[egui::Rect], from: usize, y: f32) -> usize {
+    let k = drop_slot(rects, y);
+    if k > from {
+        k - 1
+    } else {
+        k
+    }
 }
 
 fn quick(ui: &mut egui::Ui, title: &str, sub: &str, w: f32) -> egui::Response {
@@ -54,40 +74,136 @@ impl Editor for EffectsEditor {
         egui::ScrollArea::vertical().id_salt(("fx-scroll", cx.area_id)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+                // Pila de efectos (como los modificadores de Blender): «Agregar Efecto» y una tarjeta por efecto.
+                ui.menu_button(RichText::new("+  Agregar Efecto").size(11.5).strong().color(theme::CREAM), |ui| {
+                    ui.set_min_width(180.0);
+                    for (key, label) in fx::CATALOG {
+                        if ui.button(label).clicked() {
+                            cx.invoke("core.mt.fx_add", json!({"kind": key}));
+                            ui.close_menu();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Agrega un efecto al final de la pila; se procesan de arriba hacia abajo");
+                if project.fx_slots.is_empty() {
+                    ui.label(RichText::new("El bastidor está vacío. Agrega un efecto: se procesan en orden, de arriba hacia abajo.").size(10.0).color(theme::GRAY300));
+                }
+                let n = project.fx_slots.len();
+                // Arrastrar y soltar: clic sostenido sobre el nombre de una tarjeta y moverla.
+                let mut rects = Vec::with_capacity(n);
+                let (mut dragging, mut dropped) = (None, None);
                 for (i, s) in project.fx_slots.iter().enumerate() {
-                    card(ui, |ui| {
+                    let (_, rect) = card_rect(ui, |ui| {
                         ui.horizontal(|ui| {
                             let mut on = s.enabled;
-                            if ui.checkbox(&mut on, "").on_hover_text("Activar o poner en bypass").changed() {
+                            if ui.checkbox(&mut on, "").on_hover_text("Activar o poner en bypass (preescucha)").changed() {
                                 cx.invoke("core.mt.fx_toggle", json!({"slot": i}));
                             }
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&s.name).size(11.5).color(theme::CREAM));
-                                ui.label(RichText::new(s.detail()).size(10.0).color(theme::GRAY300));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(if s.enabled { "ON" } else { "OFF" }).color(if s.enabled { theme::BRONZE } else { theme::GRAY500 }));
+                            let head = ui
+                                .vertical(|ui| {
+                                    // No seleccionables: si no, el clic sostenido selecciona el texto en vez de arrastrar.
+                                    ui.add(egui::Label::new(RichText::new(&s.name).size(11.5).color(if s.enabled { theme::CREAM } else { theme::GRAY300 })).selectable(false));
+                                    ui.add(egui::Label::new(RichText::new(s.detail()).size(10.0).color(theme::GRAY300)).selectable(false));
+                                })
+                                .response;
+                            let grip = ui.interact(head.rect, egui::Id::new(("fx-drag", cx.area_id, i)), egui::Sense::drag());
+                            if grip.dragged() {
+                                dragging = Some(i);
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            } else if grip.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            if grip.drag_stopped() {
+                                dropped = Some(i);
+                            }
+                            grip.on_hover_text("Arrastra para cambiar el orden de la pila");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                if theme::icon_button(ui, theme::Icon::Close, "Quitar del bastidor", false, theme::GRAY300).clicked() {
+                                    cx.invoke("core.mt.fx_remove", json!({"slot": i}));
+                                }
+                                ui.menu_button(RichText::new("···").strong().color(theme::GRAY300), |ui| {
+                                    ui.set_min_width(170.0);
+                                    let apply = ui.add_enabled(destructive, egui::Button::new("Aplicar"));
+                                    let apply = if destructive {
+                                        apply.on_hover_text("Escribe el efecto en el archivo (selección o todo) y lo quita de la pila")
+                                    } else {
+                                        apply.on_disabled_hover_text("Solo en Edición de Onda: escribe en el archivo")
+                                    };
+                                    if apply.clicked() {
+                                        cx.invoke("core.wave.fx_apply", json!({"slot": i}));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Duplicar").clicked() {
+                                        cx.invoke("core.mt.fx_duplicate", json!({"slot": i}));
+                                        ui.close_menu();
+                                    }
+                                    if ui.add_enabled(i > 0, egui::Button::new("Subir")).clicked() {
+                                        cx.invoke("core.mt.fx_move", json!({"slot": i, "delta": -1}));
+                                        ui.close_menu();
+                                    }
+                                    if ui.add_enabled(i + 1 < n, egui::Button::new("Bajar")).clicked() {
+                                        cx.invoke("core.mt.fx_move", json!({"slot": i, "delta": 1}));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Restablecer valores").clicked() {
+                                        cx.invoke("core.mt.fx_reset", json!({"slot": i}));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Quitar").clicked() {
+                                        cx.invoke("core.mt.fx_remove", json!({"slot": i}));
+                                        ui.close_menu();
+                                    }
+                                });
                             });
                         });
-                        if matches!(s.params, FxParams::Denoise) {
-                            return;
-                        }
                         // Menos sangría: el bastidor suele ser una columna angosta.
                         ui.spacing_mut().indent = 6.0;
-                        egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, i)).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, i, eq, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, i, c, s.enabled),
                                 FxParams::Limiter(lp) => limiter_ui(ui, cx, i, lp, s.enabled),
                                 FxParams::Gate(g) => gate_ui(ui, cx, i, g, s.enabled),
                                 FxParams::Deesser(d) => deesser_ui(ui, cx, i, d, s.enabled),
-                                FxParams::Denoise => {}
-                            }
-                            if ui.small_button("Restablecer").clicked() {
-                                cx.invoke("core.mt.fx_reset", json!({"slot": i}));
                             }
                         });
+                        if destructive {
+                            let w = ui.available_width();
+                            if quick(ui, "Aplicar", "Escribir en el archivo y quitar de la pila", w).clicked() {
+                                cx.invoke("core.wave.fx_apply", json!({"slot": i}));
+                            }
+                        }
                     });
+                    rects.push(rect);
+                }
+                let pointer = ui.ctx().pointer_interact_pos();
+                if let (Some(from), Some(pos)) = (dragging, pointer) {
+                    // La tarjeta arrastrada se atenúa y una línea marca dónde caerá.
+                    let p = ui.painter();
+                    p.rect_filled(rects[from], CornerRadius::same(10), theme::cream_a(0.06));
+                    let k = drop_slot(&rects, pos.y);
+                    if k != from && k != from + 1 {
+                        let y = if k == 0 { rects[0].top() - 3.0 } else if k == n { rects[n - 1].bottom() + 3.0 } else { (rects[k - 1].bottom() + rects[k].top()) / 2.0 };
+                        let x = rects[from].x_range();
+                        p.hline(x, y, Stroke::new(2.0, theme::ORANGE));
+                    }
+                    // Cerca de los bordes, la lista se desplaza sola.
+                    let clip = ui.clip_rect();
+                    let edge = 28.0;
+                    let dy = if pos.y < clip.top() + edge { 8.0 } else if pos.y > clip.bottom() - edge { -8.0 } else { 0.0 };
+                    if dy != 0.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, dy));
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if let (Some(from), Some(pos)) = (dropped, pointer) {
+                    let to = drop_target(&rects, from, pos.y);
+                    if to != from {
+                        cx.invoke("core.mt.fx_move", json!({"slot": from, "to": to}));
+                    }
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -370,7 +486,7 @@ fn comp_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, c: &CompParams, en
 }
 
 fn limiter_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: usize, lp: &LimiterParams, enabled: bool) {
-    ui.label(RichText::new("Siempre al final del master, después de la ganancia de salida: nada pasa del techo.").size(10.0).color(theme::GRAY300));
+    ui.label(RichText::new("Actúa en su lugar de la pila: nada de lo que sale de él pasa del techo (el fader master va después).").size(10.0).color(theme::GRAY300));
     gr_meter(ui, cx, slot, enabled, 12.0);
     param_rows(
         ui,

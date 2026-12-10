@@ -12,10 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_VIDEO_LANES};
-
-/// Efectos máximos que se leen de una sesión.
-const MAX_FX_SLOTS: usize = 16;
+use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_FX_SLOTS, MAX_VIDEO_LANES};
 
 const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
@@ -73,9 +70,10 @@ struct FxDto {
     #[serde(default)]
     detail: String,
     enabled: bool,
-    /// Opcional: las sesiones anteriores al Issue #4 no lo tienen (se deduce del nombre).
+    /// Opcional: las sesiones anteriores al Issue #4 no lo tienen (se deduce del nombre). Se lee como
+    /// JSON suelto para que un efecto desconocido se omita en vez de rechazar la sesión.
     #[serde(default)]
-    params: Option<super::fx::FxParams>,
+    params: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,7 +167,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         next_id: p.next_id,
         frame_rate: p.frame_rate,
         tc_start: p.tc_start,
-        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail(), enabled: f.enabled, params: Some(f.params.clone()) }).collect(),
+        fx_slots: p.fx_slots.iter().map(|f| FxDto { name: f.name.clone(), detail: f.detail(), enabled: f.enabled, params: serde_json::to_value(&f.params).ok() }).collect(),
         files: p
             .files
             .iter()
@@ -408,18 +406,20 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         master_vol: h.master_vol.clamp(0.0, 1.0),
         out_gain_db: h.out_gain_db.clamp(-24.0, 12.0),
         fx_slots: {
-            let mut v = h
-                .fx_slots
-                .iter()
-                .take(MAX_FX_SLOTS)
-                .map(|f| {
-                    let name = text(&f.name, "efecto")?;
-                    let mut params = f.params.clone().unwrap_or_else(|| super::fx::FxParams::from_name(&name));
+            let mut v = vec![];
+            for f in h.fx_slots.iter() {
+                let name = text(&f.name, "efecto")?;
+                // Parámetros guardados; si faltan (sesiones anteriores al Issue #4) o son de un efecto
+                // que ya no existe (la reducción de ruido sin procesar), se deduce del nombre o se omite.
+                let params = f.params.clone().and_then(|p| serde_json::from_value::<super::fx::FxParams>(p).ok()).or_else(|| super::fx::FxParams::from_name(&name));
+                if let Some(mut params) = params {
                     params.sanitize();
-                    Ok(FxSlot { name, enabled: f.enabled, params })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            super::project::ensure_fx_defaults(&mut v);
+                    v.push(FxSlot { name, enabled: f.enabled, params });
+                }
+                if v.len() >= MAX_FX_SLOTS {
+                    break;
+                }
+            }
             v
         },
         tempo: h.tempo,

@@ -6,7 +6,7 @@ use super::{b, f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
 use crate::core::audio_io;
-use crate::core::project::{AudioFile, Clip, Track, PALETTE};
+use crate::core::project::{fx_unique_name, AudioFile, Clip, FxSlot, Track, MAX_FX_SLOTS, PALETTE};
 
 pub struct MultitrackModule;
 
@@ -511,25 +511,78 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
-                FxParams::Denoise => return Err("La reducción de ruido todavía no tiene parámetros".into()),
             }
             slot.params.sanitize();
             Ok(format!("{}: {}", slot.name, slot.detail()))
         }).category("Efectos"))?;
 
         r.operator(op("fx_reset", "Restablecer efecto del bastidor", |cx, a| {
-            use crate::core::fx::{CompParams, DeesserParams, EqParams, FxParams, GateParams, LimiterParams};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
             let slot = cx.project.fx_slots.get_mut(i).ok_or("slot inexistente")?;
-            slot.params = match slot.params {
-                FxParams::Eq(_) => FxParams::Eq(EqParams::default()),
-                FxParams::Comp(_) => FxParams::Comp(CompParams::default()),
-                FxParams::Limiter(_) => FxParams::Limiter(LimiterParams::default()),
-                FxParams::Gate(_) => FxParams::Gate(GateParams::default()),
-                FxParams::Deesser(_) => FxParams::Deesser(DeesserParams::default()),
-                FxParams::Denoise => FxParams::Denoise,
-            };
+            slot.params = slot.params.defaults();
             Ok(format!("{}: valores por defecto", slot.name))
+        }).category("Efectos"))?;
+
+        // Pila del bastidor (como los modificadores de Blender): agregar, quitar, mover y duplicar.
+        r.operator(op("fx_add", "Agregar efecto al bastidor", |cx, a| {
+            use crate::core::fx::{FxParams, CATALOG};
+            let key = s(a, "kind").ok_or("falta el tipo de efecto")?;
+            let params = FxParams::from_key(key).ok_or_else(|| {
+                let keys: Vec<&str> = CATALOG.iter().map(|(k, _)| *k).collect();
+                format!("efecto desconocido: {key} (hay: {})", keys.join(", "))
+            })?;
+            let slots = &mut cx.project.fx_slots;
+            if slots.len() >= MAX_FX_SLOTS {
+                return Err(format!("El bastidor admite hasta {MAX_FX_SLOTS} efectos"));
+            }
+            let name = fx_unique_name(slots, params.label());
+            let at = u(a, "at").map_or(slots.len(), |v| (v as usize).min(slots.len()));
+            slots.insert(at, FxSlot { name: name.clone(), enabled: true, params });
+            Ok(format!("{name} agregado al bastidor"))
+        }).category("Efectos"))?;
+
+        r.operator(op("fx_remove", "Quitar efecto del bastidor", |cx, a| {
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            if i >= cx.project.fx_slots.len() {
+                return Err("slot inexistente".into());
+            }
+            let s = cx.project.fx_slots.remove(i);
+            Ok(format!("{} quitado del bastidor", s.name))
+        }).category("Efectos"))?;
+
+        r.operator(op("fx_move", "Mover efecto en el bastidor", |cx, a| {
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slots = &mut cx.project.fx_slots;
+            if i >= slots.len() {
+                return Err("slot inexistente".into());
+            }
+            // "to": posición final; o "delta": -1 sube, +1 baja.
+            let to = match (u(a, "to"), f(a, "delta")) {
+                (Some(t), _) => t as usize,
+                (None, Some(d)) => (i as i64 + d as i64).max(0) as usize,
+                _ => return Err("falta \"to\" o \"delta\"".into()),
+            }
+            .min(slots.len() - 1);
+            if to == i {
+                return Ok(String::new());
+            }
+            let s = slots.remove(i);
+            let name = s.name.clone();
+            slots.insert(to, s);
+            Ok(format!("{name}: posición {} de {}", to + 1, slots.len()))
+        }).category("Efectos"))?;
+
+        r.operator(op("fx_duplicate", "Duplicar efecto del bastidor", |cx, a| {
+            let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let slots = &mut cx.project.fx_slots;
+            let mut s = slots.get(i).cloned().ok_or("slot inexistente")?;
+            if slots.len() >= MAX_FX_SLOTS {
+                return Err(format!("El bastidor admite hasta {MAX_FX_SLOTS} efectos"));
+            }
+            s.name = fx_unique_name(slots, s.params.label());
+            let name = s.name.clone();
+            slots.insert(i + 1, s);
+            Ok(format!("{name} (copia) agregado debajo"))
         }).category("Efectos"))?;
         Ok(())
     }

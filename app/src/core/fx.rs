@@ -1,7 +1,8 @@
 //! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser y
 //! limitador.
 //!
-//! La cadena se procesa sobre la mezcla ya hecha (después de las pistas y antes del fader master),
+//! El bastidor es una pila (como los modificadores de Blender): empieza vacía, se le agregan efectos
+//! y se procesan en orden sobre la mezcla ya hecha (después de las pistas y antes del fader master),
 //! con la misma función en la reproducción y en la exportación: ambos dan el mismo resultado.
 //!
 //! - EQ: filtros biquad de segundo orden (fórmulas del «Audio EQ Cookbook» de R. Bristow-Johnson),
@@ -14,9 +15,9 @@
 //! - De-esser: detecta la sibilancia con un pasa altos en `freq` y la comprime. En banda dividida
 //!   es un estante agudo dinámico (mitad de la reducción en `freq`, toda por encima; con 0 dB es
 //!   exactamente transparente); en banda ancha baja toda la señal.
-//! - Limitador: va siempre al final del bus master (después del fader y de la ganancia de salida),
-//!   así el techo es de verdad el pico máximo de lo que sale. Mira hacia adelante (lookahead):
-//!   la ganancia baja en rampa antes de que llegue el pico y el techo se cumple muestra a muestra.
+//! - Limitador: actúa en su lugar de la pila, como los demás. Mira hacia adelante (lookahead): la
+//!   ganancia baja en rampa antes de que llegue el pico y el techo se cumple muestra a muestra a su
+//!   salida (el fader master y la ganancia de salida van después).
 
 use serde::{Deserialize, Serialize};
 
@@ -278,11 +279,18 @@ pub enum FxParams {
     Comp(CompParams),
     /// De-esser: comprime la sibilancia.
     Deesser(DeesserParams),
-    /// Limitador con lookahead: se procesa siempre al final del bus master.
+    /// Limitador con lookahead.
     Limiter(LimiterParams),
-    /// Reducción de ruido: todavía sin procesamiento (siguiente paso del Issue #4).
-    Denoise,
 }
+
+/// Efectos que ofrece «Agregar Efecto», en el orden de la lista: (clave, nombre).
+pub const CATALOG: [(&str, &str); 5] = [
+    ("gate", "Puerta de Ruido"),
+    ("eq", "EQ Paramétrico"),
+    ("comp", "Compresor"),
+    ("deesser", "De-esser"),
+    ("limiter", "Limitador"),
+];
 
 fn clampf(v: f32, (lo, hi): (f32, f32), def: f32) -> f32 {
     if v.is_finite() {
@@ -293,21 +301,52 @@ fn clampf(v: f32, (lo, hi): (f32, f32), def: f32) -> f32 {
 }
 
 impl FxParams {
+    /// Efecto nuevo, con valores por defecto, a partir de su clave de `CATALOG`.
+    pub fn from_key(key: &str) -> Option<FxParams> {
+        Some(match key {
+            "gate" => FxParams::Gate(GateParams::default()),
+            "eq" => FxParams::Eq(EqParams::default()),
+            "comp" => FxParams::Comp(CompParams::default()),
+            "deesser" => FxParams::Deesser(DeesserParams::default()),
+            "limiter" => FxParams::Limiter(LimiterParams::default()),
+            _ => return None,
+        })
+    }
+    /// Clave de `CATALOG` del efecto.
+    pub fn key(&self) -> &'static str {
+        match self {
+            FxParams::Gate(_) => "gate",
+            FxParams::Eq(_) => "eq",
+            FxParams::Comp(_) => "comp",
+            FxParams::Deesser(_) => "deesser",
+            FxParams::Limiter(_) => "limiter",
+        }
+    }
+    /// Nombre del efecto en la lista.
+    pub fn label(&self) -> &'static str {
+        let k = self.key();
+        CATALOG.iter().find(|(c, _)| *c == k).map_or("Efecto", |(_, n)| n)
+    }
+    /// Los mismos parámetros que un efecto recién agregado.
+    pub fn defaults(&self) -> FxParams {
+        FxParams::from_key(self.key()).unwrap_or_else(|| self.clone())
+    }
     /// Parámetros por defecto según el nombre de un efecto (sesiones guardadas antes del Issue #4).
-    pub fn from_name(name: &str) -> FxParams {
+    /// `None` si el nombre no es de un efecto que procese audio (la reducción de ruido de entonces).
+    pub fn from_name(name: &str) -> Option<FxParams> {
         let n = name.to_lowercase();
         if n.contains("puerta") || n.contains("gate") || n.contains("expans") {
-            FxParams::Gate(GateParams::default())
+            Self::from_key("gate")
         } else if n.contains("eq") {
-            FxParams::Eq(EqParams::default())
+            Self::from_key("eq")
         } else if n.contains("de-ess") || n.contains("deess") || n.contains("sibil") {
-            FxParams::Deesser(DeesserParams::default())
+            Self::from_key("deesser")
         } else if n.contains("compres") {
-            FxParams::Comp(CompParams::default())
+            Self::from_key("comp")
         } else if n.contains("limit") {
-            FxParams::Limiter(LimiterParams::default())
+            Self::from_key("limiter")
         } else {
-            FxParams::Denoise
+            None
         }
     }
     /// Datos de afuera (sesión, consola): todo dentro de rango y el EQ con sus 7 bandas.
@@ -357,7 +396,6 @@ impl FxParams {
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
-            FxParams::Denoise => {}
         }
     }
     /// Resumen de una línea para el bastidor.
@@ -396,7 +434,6 @@ impl FxParams {
                 d.range_db
             ),
             FxParams::Limiter(lp) => format!("Techo {:.1} dBFS · {:.1}/{:.0} ms", lp.ceiling_db, lp.lookahead_ms, lp.release_ms),
-            FxParams::Denoise => "Pendiente: aún no procesa el audio".into(),
         }
     }
 }
@@ -565,7 +602,6 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Comp(_) | FxParams::Limiter(_) => true,
                 FxParams::Gate(g) => g.range_db > 0.0,
                 FxParams::Deesser(d) => d.range_db > 0.0,
-                FxParams::Denoise => false,
             }
     })
 }
@@ -773,48 +809,37 @@ pub fn limiter_process(p: &LimiterParams, sr: f64, l: &mut [f32], r: &mut [f32])
     log.finish()
 }
 
-/// Inserciones del bastidor sobre (L, R), en orden, antes del fader master. Los efectos apagados
-/// se saltan y el limitador no va aquí (ver `process_final`).
+/// Procesa un efecto sobre (L, R). Devuelve su medidor de reducción si tiene uno.
+pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> Option<(Vec<f32>, f32)> {
+    match params {
+        FxParams::Gate(gp) => Some(gate_process(gp, sr, l, r)),
+        FxParams::Eq(eq) => {
+            eq_process(eq, sr, l, r);
+            None
+        }
+        FxParams::Comp(c) => Some(comp_process(c, sr, l, r)),
+        FxParams::Deesser(d) => Some(deesser_process(d, sr, l, r)),
+        FxParams::Limiter(lp) => Some(limiter_process(lp, sr, l, r)),
+    }
+}
+
+/// La pila del bastidor sobre (L, R), en orden. Los efectos apagados (bypass) se saltan.
 pub fn process_chain(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32]) -> FxReport {
     let mut rep = FxReport::default();
     for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
-        match &s.params {
-            FxParams::Gate(gp) => {
-                let (gr_db, max_db) = gate_process(gp, sr, l, r);
-                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
-            }
-            FxParams::Eq(eq) => eq_process(eq, sr, l, r),
-            FxParams::Comp(c) => {
-                let (gr_db, max_db) = comp_process(c, sr, l, r);
-                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
-            }
-            FxParams::Deesser(d) => {
-                let (gr_db, max_db) = deesser_process(d, sr, l, r);
-                rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
-            }
-            FxParams::Limiter(_) | FxParams::Denoise => {}
+        if let Some((gr_db, max_db)) = process_one(&s.params, sr, l, r) {
+            rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
         }
     }
     rep
 }
 
-/// Limitadores activos: la última etapa del bus master, después del fader y la ganancia de salida.
-pub fn process_final(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32], rep: &mut FxReport) {
-    for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.enabled) {
-        if let FxParams::Limiter(lp) = &s.params {
-            let (gr_db, max_db) = limiter_process(lp, sr, l, r);
-            rep.meters.push(SlotMeter { slot: i, gr_db, max_db });
-        }
-    }
-}
-
-/// Bus master completo: inserciones, ganancia (fader × salida) y limitador. Es lo único que
-/// usan la reproducción y la exportación, así suenan igual.
+/// Bus master completo: la pila del bastidor y después la ganancia (fader × salida). Es lo único
+/// que usan la reproducción y la exportación, así suenan igual.
 pub fn render_master(slots: &[FxSlot], sr: f64, l: &mut [f32], r: &mut [f32], gain: f32) -> FxReport {
-    let mut rep = process_chain(slots, sr, l, r);
+    let rep = process_chain(slots, sr, l, r);
     if gain != 1.0 {
         l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= gain);
     }
-    process_final(slots, sr, l, r, &mut rep);
     rep
 }
