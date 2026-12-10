@@ -111,6 +111,9 @@ struct Splash {
 /// Segundos que suena la sesión antes del punto de entrada del punch.
 const PUNCH_PREROLL: f64 = 2.0;
 
+/// Clave de `Project::ext` donde la sesión guarda su disposición de paneles.
+const LAYOUT_KEY: &str = "ui.layout";
+
 impl LeonWaveApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, start_ws: Option<usize>, show_splash: bool, hold_splash: bool, empty: bool, video: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
@@ -622,6 +625,10 @@ impl LeonWaveApp {
             }
         };
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sesion.lwx").to_string();
+        // La sesión lleva su disposición de paneles (salas y sala activa) para abrirse como se dejó.
+        if let Ok(v) = serde_json::to_value(workspaces::SavedWorkspaces { active: self.active_ws, list: self.workspaces.clone() }) {
+            self.project.ext.insert(LAYOUT_KEY.into(), v);
+        }
         let old = std::mem::replace(&mut self.project.session_name, file_name.clone());
         match crate::core::session::save(&path, &self.project) {
             Ok(()) => {
@@ -1062,6 +1069,23 @@ impl LeonWaveApp {
         self.overwrite_ask = None;
     }
 
+    /// Aplica la disposición guardada en la sesión; si está dañada o vacía, se deja la actual.
+    fn restore_layout(&mut self, v: serde_json::Value) {
+        let Ok(s) = serde_json::from_value::<workspaces::SavedWorkspaces>(v) else { return };
+        if s.list.is_empty() || s.list.len() > 64 {
+            return;
+        }
+        let mut list = s.list;
+        for p in workspaces::presets() {
+            if !list.iter().any(|w| w.builtin && w.name == p.name) {
+                list.push(p);
+            }
+        }
+        self.active_ws = s.active.min(list.len() - 1);
+        self.workspaces = list;
+        self.ctx.mode = self.workspaces[self.active_ws].mode;
+    }
+
     fn new_session(&mut self, now: f64) {
         self.replace_session(Project::empty(), None);
         self.log.push(LogKind::Info, "Sesión nueva");
@@ -1074,7 +1098,11 @@ impl LeonWaveApp {
                 project.session_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&project.session_name).to_string();
                 self.log.push(LogKind::Info, format!("Sesión abierta: {}", path.display()));
                 self.toast(format!("Sesión abierta: {}", project.session_name), now);
+                let layout = project.ext.get(LAYOUT_KEY).cloned();
                 self.replace_session(project, Some(path));
+                if let Some(v) = layout {
+                    self.restore_layout(v);
+                }
             }
             Err(e) => {
                 self.log.push(LogKind::Error, format!("No se pudo abrir la sesión: {e}"));

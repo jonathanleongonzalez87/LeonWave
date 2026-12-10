@@ -1289,3 +1289,27 @@ fn ares_recorta_borra_y_rehace_la_mezcla_en_vivo() {
     k.set_ares_pos(None);
     assert!(k.ares_playing().is_none());
 }
+
+#[test]
+fn la_sesion_guarda_y_recupera_la_disposicion_de_paneles() {
+    use crate::workspaces::{self, Node, SavedWorkspaces};
+    let mut list = workspaces::presets();
+    // Cambia la proporción de la primera sala y márcala como activa la segunda.
+    if let Node::Split { ratio, .. } = &mut list[0].root {
+        *ratio = 0.31;
+    }
+    let saved = SavedWorkspaces { active: 1, list };
+    let mut p = small_project();
+    p.ext.insert("ui.layout".into(), serde_json::to_value(&saved).unwrap());
+    let path = std::env::temp_dir().join(format!("lw-layout-{}.lwx", std::process::id()));
+    crate::core::session::save(&path, &p).unwrap();
+    let back = crate::core::session::load(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let got: SavedWorkspaces = serde_json::from_value(back.ext.get("ui.layout").cloned().expect("la disposición viaja en la sesión")).unwrap();
+    assert_eq!(got.active, 1);
+    assert_eq!(got.list.len(), saved.list.len());
+    match &got.list[0].root {
+        Node::Split { ratio, .. } => assert!((ratio - 0.31).abs() < 1e-6),
+        _ => panic!("la sala debía ser dividida"),
+    }
+}
