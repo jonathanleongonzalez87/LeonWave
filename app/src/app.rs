@@ -740,7 +740,7 @@ impl LeonWaveApp {
     }
 
     /// Kratos: trae los resultados de los hilos y maneja la preescucha por el motor de audio.
-    fn kratos_tick(&mut self, ctx: &egui::Context) {
+    fn kratos_tick(&mut self, ctx: &egui::Context, now: f64) {
         self.ctx.kratos.poll();
         if self.ctx.kratos.take_stop_req() && !self.ctx.playing {
             self.audio.stop();
@@ -792,7 +792,14 @@ impl LeonWaveApp {
                 let d = self.audio.voice_capture(false);
                 let (mut l, mut r): (Vec<f32>, Vec<f32>) = d.into_iter().unzip();
                 crate::core::kratos::trim_silence(&mut l, &mut r, self.audio.device_rate);
-                self.ctx.kratos.set_captured(if l.len() > self.audio.device_rate as usize / 20 { Some((self.audio.device_rate, l, r)) } else { None });
+                if l.len() > self.audio.device_rate as usize / 20 {
+                    let secs = l.len() as f64 / self.audio.device_rate as f64;
+                    self.ctx.kratos.set_captured(Some((self.audio.device_rate, l, r)));
+                    self.toast(format!("Captura lista ({secs:.1} s): pulsa «+ SESIÓN» para añadirla a la Multipista"), now);
+                } else {
+                    self.ctx.kratos.set_captured(None);
+                    self.toast("La captura quedó vacía: enciende el motor o toca un pad mientras captura", now);
+                }
             }
         }
         if pad.gate || self.ctx.kratos.capturing() {
@@ -2098,7 +2105,7 @@ impl eframe::App for LeonWaveApp {
         }
 
         self.video_import_tick(ctx, now);
-        self.kratos_tick(ctx);
+        self.kratos_tick(ctx, now);
         self.rename_window(ctx);
         self.audio_window(ctx);
 

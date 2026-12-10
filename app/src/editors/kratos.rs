@@ -598,6 +598,19 @@ fn hephaestus_ui(ui: &mut egui::Ui, cx: &mut EditorCx, kr: &crate::core::kratos:
     if rresp.on_hover_text("Elige un sonido al azar para cada canal del motor").clicked() {
         kr.randomize_engine();
     }
+    // La captura lista se manda a la Multipista desde aquí, siempre a la vista.
+    if let Some(secs) = kr.captured_secs() {
+        if !kr.capturing() {
+            let g = p.layout_no_wrap(format!("+ SESIÓN ({secs:.1} s)"), FontId::proportional(10.5), ink);
+            let cr = Rect::from_min_size(pos2(rr.max.x + 6.0, area.min.y), vec2(g.size().x + 18.0, 22.0));
+            let cresp = ui.interact(cr, ui.id().with("eng-send"), Sense::click());
+            p.rect_filled(cr, CornerRadius::same(5), if cresp.hovered() { Color32::from_rgb(0xFF, 0x7E, 0x45) } else { FIRE });
+            p.galley(pos2(cr.min.x + 9.0, cr.center().y - g.size().y / 2.0), g, ink);
+            if cresp.on_hover_text("Añade lo capturado a la Multipista como un clip en el cabezal").clicked() {
+                cx.invoke("core.kratos.add_capture", json!({}));
+            }
+        }
+    }
     p.text(pos2(area.max.x, area.min.y + 11.0), Align2::RIGHT_CENTER, "HEPHAESTUS FORGE: MOTOR + TURBINA", mono.clone(), MUTED);
 
     let top = area.min.y + 30.0;
