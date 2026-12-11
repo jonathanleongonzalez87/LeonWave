@@ -36,6 +36,14 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 |---|---|
 | ![Mezcla](docs/img/sala3.png) | ![Pruebas y Scripting](docs/img/sala5.png) |
 
+### Odeón (espacialización)
+
+| 4 vistas (superior, frontal, lateral y 3D) | Vista 3D |
+|---|---|
+| ![Odeón en 4 vistas](docs/img/odeon.png) | ![Odeón en 3D](docs/img/odeon-3d.png) |
+
+Cada pista puede ser una fuente en la sala; el oyente se dibuja como una cámara y su posición y orientación se animan con el cabezal.
+
 ### Kratos
 
 | Olympus | Ares |
@@ -61,7 +69,11 @@ cd app
 cargo run --release
 ```
 
-Opciones: `--workspace <1..5>` abre directo en una sala, `--screenshot ruta.png` guarda una captura y sale, y `--splash` (junto con `--screenshot`) captura la pantalla de inicio.
+Opciones:
+- `--workspace <n>` abre directo en una sala (6 = Odeón).
+- `--screenshot ruta.png` guarda una captura y sale; `--splash` (junto con `--screenshot`) captura la pantalla de inicio.
+- `--op <operador> '<json>'` (repetible) ejecuta un operador al arrancar, p. ej. `--op core.odeon.make_source '{"track":101,"value":true}'`.
+- `--vista-odeon <0..4>` elige la vista de los paneles Odeón: 0 superior, 1 frontal, 2 lateral, 3 3D, 4 las cuatro.
 
 Las pruebas del núcleo se corren con `cargo test`.
 
