@@ -250,6 +250,30 @@ impl LeonWaveApp {
         app
     }
 
+    /// Opciones de arranque `--op` y `--vista-odeon` (para preparar pantallazos y demos).
+    pub fn startup(&mut self, ops: Vec<(String, serde_json::Value)>, odeon_view: Option<u8>) {
+        for (op, args) in ops {
+            self.run(Invocation { op, args, coalesce: None }, 0.0);
+        }
+        // El aviso del último operador no es parte del arranque.
+        self.toast = None;
+        if let Some(tab) = odeon_view {
+            fn walk(n: &mut crate::workspaces::Node, tab: u8) {
+                match n {
+                    crate::workspaces::Node::Leaf(a) if a.editor == crate::workspaces::ED_ODEON => a.view.tab = tab,
+                    crate::workspaces::Node::Leaf(_) => {}
+                    crate::workspaces::Node::Split { a, b, .. } => {
+                        walk(a, tab);
+                        walk(b, tab);
+                    }
+                }
+            }
+            for w in &mut self.workspaces {
+                walk(&mut w.root, tab);
+            }
+        }
+    }
+
     fn ws(&self) -> &Workspace {
         &self.workspaces[self.active_ws]
     }
@@ -2250,6 +2274,15 @@ impl Project {
 }
 
 impl eframe::App for LeonWaveApp {
+    /// Con --screenshot el puntero real no cuenta: sin globos de ayuda ni lecturas de hover en
+    /// la captura, aunque el ratón quede encima de la ventana.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.screenshot.is_some() {
+            raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. }));
+            raw.events.push(egui::Event::PointerGone);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
         let now = ctx.input(|i| i.time);
@@ -2503,10 +2536,13 @@ impl LeonWaveApp {
                     }
                     None => eprintln!("captura con tamaño inválido"),
                 }
+                // Lo que hicieron las opciones --op no se guarda: salir sin preguntar.
+                self.force_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if self.frame > SCREENSHOT_FRAMES + 600 {
                 eprintln!("la captura no llegó a tiempo");
+                self.force_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
