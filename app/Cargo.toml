@@ -1,6 +1,6 @@
 [package]
 name = "leonwave"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "LeonWave: estación de trabajo de audio con áreas divisibles, salas de trabajo, operadores con deshacer y addons promovibles a núcleo"
 
