@@ -3236,6 +3236,49 @@ mod oyente_animado {
     }
 
     #[test]
+    fn los_keyframes_se_mueven_y_se_quitan_desde_la_linea_de_tiempo() {
+        let (reg, _h, _l, mut p, mut c) = escena();
+        let tid = p.tracks[0].id;
+        // Una fuente con dos keyframes (0 s y 4 s) y el oyente con uno (2 s).
+        c.playhead = 0.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"track": tid})).unwrap();
+        c.playhead = 4.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"track": tid})).unwrap();
+        c.playhead = 2.0;
+        call(&reg, &mut p, &mut c, "core.odeon.key_pos", json!({"listener": true})).unwrap();
+        fn src(p: &Project) -> crate::core::spatial::Source {
+            p.tracks[0].spatial.clone().unwrap()
+        }
+        assert_eq!(src(&p).key_times(), vec![0.0, 4.0]);
+        assert_eq!(p.spatial.listener.key_times(), vec![2.0]);
+        // Mover el keyframe de 4 s a 7,5 s cambia el tiempo y conserva el valor.
+        c.playhead = 4.0;
+        call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [3.0, 5.0]})).unwrap();
+        let v = src(&p).pos_at(4.0);
+        call(&reg, &mut p, &mut c, "core.odeon.move_key", json!({"track": tid, "from": 4.0, "to": 7.5})).unwrap();
+        assert_eq!(src(&p).key_times(), vec![0.0, 7.5]);
+        assert_eq!(src(&p).pos_at(7.5)[..2], v[..2], "el valor viaja con el keyframe");
+        // Puede cruzar a otro keyframe: se reordenan sin perder ninguno.
+        call(&reg, &mut p, &mut c, "core.odeon.move_key", json!({"track": tid, "from": 0.0, "to": 9.0})).unwrap();
+        assert_eq!(src(&p).key_times(), vec![7.5, 9.0]);
+        // El oyente también (posición y orientación juntas).
+        call(&reg, &mut p, &mut c, "core.odeon.move_key", json!({"listener": true, "from": 2.0, "to": 1.0})).unwrap();
+        assert_eq!(p.spatial.listener.key_times(), vec![1.0]);
+        assert_eq!(p.spatial.listener.yaw_env.nodes[0].0, 1.0);
+        // Un instante sin keyframe es un error claro.
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.move_key", json!({"track": tid, "from": 3.0, "to": 5.0})).is_err());
+        // Quitar: de a uno; al quitar el último, la fuente queda donde ese keyframe la ponía.
+        call(&reg, &mut p, &mut c, "core.odeon.remove_key", json!({"track": tid, "time": 9.0})).unwrap();
+        let last = src(&p).pos_at(7.5);
+        call(&reg, &mut p, &mut c, "core.odeon.remove_key", json!({"track": tid, "time": 7.5})).unwrap();
+        assert!(!src(&p).automated());
+        assert_eq!(src(&p).pos[..2], last[..2]);
+        call(&reg, &mut p, &mut c, "core.odeon.remove_key", json!({"listener": true, "time": 1.0})).unwrap();
+        assert!(!p.spatial.listener.automated());
+        assert!(call(&reg, &mut p, &mut c, "core.odeon.remove_key", json!({"track": tid, "time": 1.0})).is_err());
+    }
+
+    #[test]
     fn el_oyente_se_anima_se_guarda_y_se_deshace() {
         let (reg, _h, _l, mut p, mut c) = escena();
         let mut hist = History::default();

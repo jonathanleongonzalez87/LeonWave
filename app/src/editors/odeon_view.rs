@@ -591,7 +591,8 @@ fn persp(ui: &mut egui::Ui, cx: &mut EditorCx, rect: Rect, sel_src: Option<u32>,
     }
     if bg.dragged_by(egui::PointerButton::Secondary) {
         let d = bg.drag_delta();
-        orb.yaw = (orb.yaw + d.x * 0.4 + 540.0).rem_euclid(360.0) - 180.0;
+        // Como Blender: arrastrar a la derecha gira la escena a la derecha (la cámara va a la izquierda).
+        orb.yaw = (orb.yaw - d.x * 0.4 + 540.0).rem_euclid(360.0) - 180.0;
         orb.pitch = (orb.pitch + d.y * 0.4).clamp(-5.0, 89.0);
     }
     if bg.dragged_by(egui::PointerButton::Middle) {
