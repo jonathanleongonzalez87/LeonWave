@@ -71,6 +71,17 @@ impl Default for Listener {
     }
 }
 
+/// Instantes de los keyframes de un objeto: los nodos de todas sus envolventes, juntando los que caen a menos de 0,03 s.
+pub fn key_times(envs: &[&Env]) -> Vec<f64> {
+    let mut v: Vec<f64> = envs.iter().flat_map(|e| e.nodes.iter().map(|n| n.0)).collect();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v.dedup_by(|a, b| (*a - *b).abs() < KEY_TOL);
+    v
+}
+
+/// Tolerancia (s) para decir que dos nodos son el mismo keyframe.
+pub const KEY_TOL: f64 = 0.03;
+
 /// Ángulo equivalente en (−180, 180].
 pub fn wrap180(deg: f32) -> f32 {
     let w = (deg + 180.0).rem_euclid(360.0) - 180.0;
@@ -103,6 +114,10 @@ impl Listener {
     }
     pub fn automated(&self) -> bool {
         !self.x_env.is_empty() || !self.y_env.is_empty() || !self.yaw_env.is_empty()
+    }
+    /// Instantes de sus keyframes (posición y orientación).
+    pub fn key_times(&self) -> Vec<f64> {
+        key_times(&[&self.x_env, &self.y_env, &self.yaw_env])
     }
     /// El oyente en el instante `t`, sin automatización (para `relation` y para dibujar).
     pub fn at(&self, t: f64) -> Listener {
@@ -138,6 +153,10 @@ impl Source {
     }
     pub fn automated(&self) -> bool {
         !self.x_env.is_empty() || !self.y_env.is_empty()
+    }
+    /// Instantes de sus keyframes de posición.
+    pub fn key_times(&self) -> Vec<f64> {
+        key_times(&[&self.x_env, &self.y_env])
     }
 }
 

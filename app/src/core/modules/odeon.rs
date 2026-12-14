@@ -38,6 +38,21 @@ fn source_mut<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(String, &'a mut Source
     Ok((name, src))
 }
 
+/// Envolventes de un objeto (el oyente o la fuente de la pista `track`) para editar sus keyframes.
+fn key_envs<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(String, Vec<&'a mut crate::core::project::Env>), String> {
+    if b(a, "listener") == Some(true) {
+        let l = &mut cx.project.spatial.listener;
+        return Ok(("Oyente".into(), vec![&mut l.x_env, &mut l.y_env, &mut l.yaw_env]));
+    }
+    let (name, s) = source_mut(cx, a)?;
+    Ok((name, vec![&mut s.x_env, &mut s.y_env]))
+}
+
+/// Índice del nodo más cercano a `t` (a menos de la tolerancia de keyframe).
+fn near_node(env: &crate::core::project::Env, t: f64) -> Option<usize> {
+    env.nodes.iter().enumerate().filter(|(_, n)| (n.0 - t).abs() <= crate::core::spatial::KEY_TOL).min_by(|a, b| (a.1 .0 - t).abs().total_cmp(&(b.1 .0 - t).abs())).map(|(i, _)| i)
+}
+
 impl Addon for OdeonModule {
     fn manifest(&self) -> AddonManifest {
         AddonManifest { id: "odeon".into(), name: "Odeón".into(), version: "1.0.0".into(), api_version: API_VERSION, author: "LeonWave".into(), description: "Espacialización: fuentes, oyente y entorno acústico de la sesión.".into(), permissions: vec![], stage: Stage::Core }
@@ -157,6 +172,80 @@ impl Addon for OdeonModule {
             src.x_env.nodes.clear();
             src.y_env.nodes.clear();
             Ok(format!("{name}: sin automatización de posición"))
+        }))?;
+
+        // Keyframes en la línea de tiempo: cambian el tiempo de un keyframe (sin tocar su valor) o lo quitan.
+        // Objeto: {"listener": true} o {"track": id}; el keyframe se busca por su tiempo (`from` / `time`).
+        r.operator(op("move_key", "Mover keyframe", |cx, a| {
+            let (from, to) = (f(a, "from").ok_or("falta \"from\"")?, f(a, "to").ok_or("falta \"to\"")?);
+            if !from.is_finite() || !to.is_finite() {
+                return Err("tiempo inválido".into());
+            }
+            let (name, envs) = key_envs(cx, a)?;
+            let mut moved = false;
+            for env in envs {
+                if let Some(i) = near_node(env, from) {
+                    let (_, v) = env.nodes.remove(i);
+                    env.set_node(to, v, 1e-4);
+                    moved = true;
+                }
+            }
+            if !moved {
+                return Err(format!("{name}: no hay un keyframe en {from:.2} s"));
+            }
+            Ok(format!("{name}: keyframe movido a {:.2} s", to.max(0.0)))
+        }))?;
+        r.operator(op("remove_key", "Quitar keyframe", |cx, a| {
+            let t = f(a, "time").filter(|t| t.is_finite()).ok_or("falta \"time\"")?;
+            let mut hit = false;
+            if b(a, "listener") == Some(true) {
+                let l = &mut cx.project.spatial.listener;
+                // Al quitar el último nodo de un eje, el objeto se queda donde ese nodo lo ponía.
+                if let Some(i) = near_node(&l.x_env, t) {
+                    if l.x_env.nodes.len() == 1 {
+                        l.pos[0] = l.x_env.nodes[0].1;
+                    }
+                    l.x_env.nodes.remove(i);
+                    hit = true;
+                }
+                if let Some(i) = near_node(&l.y_env, t) {
+                    if l.y_env.nodes.len() == 1 {
+                        l.pos[1] = l.y_env.nodes[0].1;
+                    }
+                    l.y_env.nodes.remove(i);
+                    hit = true;
+                }
+                if let Some(i) = near_node(&l.yaw_env, t) {
+                    if l.yaw_env.nodes.len() == 1 {
+                        l.yaw_deg = crate::core::spatial::wrap180(l.yaw_env.nodes[0].1);
+                    }
+                    l.yaw_env.nodes.remove(i);
+                    hit = true;
+                }
+                if !hit {
+                    return Err(format!("Oyente: no hay un keyframe en {t:.2} s"));
+                }
+                return Ok(format!("Oyente: keyframe de {t:.2} s quitado"));
+            }
+            let (name, src) = source_mut(cx, a)?;
+            if let Some(i) = near_node(&src.x_env, t) {
+                if src.x_env.nodes.len() == 1 {
+                    src.pos[0] = src.x_env.nodes[0].1;
+                }
+                src.x_env.nodes.remove(i);
+                hit = true;
+            }
+            if let Some(i) = near_node(&src.y_env, t) {
+                if src.y_env.nodes.len() == 1 {
+                    src.pos[1] = src.y_env.nodes[0].1;
+                }
+                src.y_env.nodes.remove(i);
+                hit = true;
+            }
+            if !hit {
+                return Err(format!("{name}: no hay un keyframe en {t:.2} s"));
+            }
+            Ok(format!("{name}: keyframe de {t:.2} s quitado"))
         }))?;
 
         // Con automatización de posición, mover X/Y edita el nodo bajo el cabezal (como las fuentes).

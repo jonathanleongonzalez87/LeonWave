@@ -171,6 +171,86 @@ fn env_layer(ui: &mut egui::Ui, cx: &mut EditorCx, pl: &egui::Painter, area: Rec
 }
 
 /// Ctrl+clic: añade o quita un clip de la selección múltiple (la selección principal pasa a ella).
+/// Arrastre de un keyframe de Odeón: instante actual (cambia con el puntero) y llave para agrupar el deshacer.
+#[derive(Clone)]
+struct KeyDrag {
+    time: f64,
+    key: String,
+}
+
+/// Altura de la franja del oyente (keyframes de su recorrido) sobre las pistas.
+const LISTENER_LANE_H: f32 = 26.0;
+
+/// Keyframes de un objeto de Odeón sobre la línea de tiempo (Issue #143): un rombo por instante.
+/// Arrastrar cambia su tiempo, clic lleva el cabezal ahí, doble clic o clic derecho lo quita.
+/// `target` es {"listener": true} o {"track": id}.
+fn key_strip(ui: &mut egui::Ui, cx: &mut EditorCx, pl: &egui::Painter, lanes: Rect, cy: f32, keys: &[f64], target: serde_json::Value, col: Color32, tm: &TimeMap, session: f64) {
+    if keys.is_empty() {
+        return;
+    }
+    let tkey = target.to_string();
+    // Tramo animado: de la primera a la última.
+    let (xa, xb) = (tm.x(keys[0]), tm.x(keys[keys.len() - 1]));
+    if xb - xa > 1.0 {
+        pl.line_segment([pos2(xa, cy), pos2(xb, cy)], Stroke::new(1.5, theme::with_a(col, 0.55)));
+    }
+    let drag_id = ui.id().with(("odeon-key-drag", &tkey));
+    let mut drag: Option<KeyDrag> = ui.ctx().data(|d| d.get_temp(drag_id));
+    for (i, &t) in keys.iter().enumerate() {
+        let x = tm.x(t);
+        if x < lanes.min.x - 8.0 || x > lanes.max.x + 8.0 {
+            continue;
+        }
+        let hit = Rect::from_center_size(pos2(x, cy), vec2(14.0, 14.0)).intersect(lanes);
+        if hit.width() <= 0.0 {
+            continue;
+        }
+        let r = ui.interact(hit, ui.id().with(("odeon-key", &tkey, i)), Sense::click_and_drag());
+        let here = (cx.ctx.playhead - t).abs() < crate::core::spatial::KEY_TOL;
+        let active = r.hovered() || r.dragged();
+        let rad = if active { 6.5 } else { 5.0 };
+        let pts = vec![pos2(x, cy - rad), pos2(x + rad, cy), pos2(x, cy + rad), pos2(x - rad, cy)];
+        pl.add(Shape::convex_polygon(pts, if here || active { col } else { theme::with_a(col, 0.85) }, Stroke::new(1.2, if here { theme::CREAM } else { theme::GRAPHITE900 })));
+        r.clone().on_hover_text(format!("Keyframe · {t:.2} s\nArrastra: cambiar su tiempo · Clic: ir al cabezal · Doble clic o clic derecho: quitar"));
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if r.drag_started() {
+            drag = Some(KeyDrag { time: t, key: format!("odeon-key-{tkey}-{:.3}", ui.input(|i| i.time)) });
+        }
+        if r.dragged() {
+            if let (Some(d), Some(pp)) = (drag.as_mut(), r.interact_pointer_pos()) {
+                let to = tm.t(pp.x).clamp(0.0, session);
+                if (to - d.time).abs() > 1e-6 {
+                    let mut args = target.clone();
+                    args["from"] = json!(d.time);
+                    args["to"] = json!(to);
+                    cx.invoke_coalesced("core.odeon.move_key", args, d.key.clone());
+                    d.time = to;
+                }
+            }
+        }
+        if r.drag_stopped() {
+            drag = None;
+        }
+        if r.clicked() && !r.dragged() {
+            cx.ctx.playhead = t.clamp(0.0, session);
+            if let Some(id) = target.get("track").and_then(|v| v.as_u64()) {
+                cx.ctx.selected_track = Some(id as u32);
+            }
+        }
+        if r.double_clicked() || r.secondary_clicked() {
+            let mut args = target.clone();
+            args["time"] = json!(t);
+            cx.invoke("core.odeon.remove_key", args);
+        }
+    }
+    ui.ctx().data_mut(|d| match &drag {
+        Some(k) => d.insert_temp(drag_id, k.clone()),
+        None => d.remove::<KeyDrag>(drag_id),
+    });
+}
+
 fn toggle_multi(cx: &mut EditorCx, project: &crate::core::project::Project, id: u32) {
     let mut set = project.expand_groups(&cx.ctx.selected_ids());
     let members = project.expand_groups(&std::iter::once(id).collect());
@@ -426,7 +506,9 @@ impl Editor for MultitrackEditor {
         // ---- Desplazamiento vertical ----
         let yid = ui.id().with("mt-yscroll");
         let vh = project.lane_count() as f32 * vlh;
-        let content_h = vh + project.tracks.len() as f32 * th;
+        // Franja del oyente: solo si su recorrido tiene keyframes (Odeón).
+        let lh = if project.spatial.listener.automated() { LISTENER_LANE_H } else { 0.0 };
+        let content_h = vh + lh + project.tracks.len() as f32 * th;
         let max_y = (content_h - left.height()).max(0.0);
         let mut yscroll: f32 = ui.ctx().data(|d| d.get_temp(yid)).unwrap_or(0.0f32).clamp(0.0, max_y);
 
@@ -554,8 +636,25 @@ impl Editor for MultitrackEditor {
             None => dd.remove::<VideoDrag>(vdrag_id),
         });
 
+        // ---- Franja del oyente (keyframes de su posición y orientación) ----
+        if lh > 0.0 {
+            let ly = body_top + vh - yscroll;
+            let lr = Rect::from_min_max(pos2(lanes.min.x, ly), pos2(lanes.max.x, ly + lh));
+            let hr = Rect::from_min_max(pos2(left.min.x, ly), pos2(left.max.x - 1.0, ly + lh));
+            ph.rect_filled(hr, CornerRadius::ZERO, theme::CARBON);
+            ph.line_segment([pos2(hr.min.x, hr.max.y - 0.5), pos2(hr.max.x, hr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            ph.circle_filled(pos2(hr.min.x + 14.0, hr.center().y), 4.0, theme::SKY);
+            ph.text(pos2(hr.min.x + 26.0, hr.center().y), Align2::LEFT_CENTER, "Oyente · keyframes", FontId::proportional(11.0), theme::CREAM);
+            pl.rect_filled(lr, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.4));
+            pl.line_segment([pos2(lr.min.x, lr.max.y - 0.5), pos2(lr.max.x, lr.max.y - 0.5)], Stroke::new(1.0, theme::cream_a(0.1)));
+            if lr.max.y > lanes.min.y && lr.min.y < lanes.max.y {
+                let keys = project.spatial.listener.key_times();
+                key_strip(ui, cx, &pl, lanes, lr.center().y, &keys, json!({"listener": true}), theme::SKY, &tm, session);
+            }
+        }
+
         for (ti, t) in project.tracks.iter().enumerate() {
-            let y = body_top + vh + ti as f32 * th - yscroll;
+            let y = body_top + vh + lh + ti as f32 * th - yscroll;
             let hr = Rect::from_min_size(pos2(left.min.x, y), vec2(left.width() - 1.0, th));
             let lr = Rect::from_min_max(pos2(lanes.min.x, y), pos2(lanes.max.x, y + th));
             row_rects.push((t.id, lr));
@@ -767,6 +866,12 @@ impl Editor for MultitrackEditor {
                     let start = c.start;
                     env_layer(ui, cx, &pl, body.intersect(lanes), env, "clip", c.id, kind, c.len, &|tt| tm.x(start + tt), &|x| tm.t(x) - start, rest);
                 }
+            }
+            // Keyframes de Odeón de esta pista, sobre el borde inferior del carril.
+            if let Some(src) = t.spatial.as_ref().filter(|s| s.automated()) {
+                let keys = src.key_times();
+                let lanes_y = lanes.intersect(Rect::from_min_max(pos2(lanes.min.x, lr.min.y), pos2(lanes.max.x, lr.max.y)));
+                key_strip(ui, cx, &pl, lanes_y, lr.max.y - 11.0, &keys, json!({"track": t.id}), t.color32(), &tm, session);
             }
         }
 
