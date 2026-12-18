@@ -7,7 +7,7 @@ use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
 use crate::core::dsp;
 use crate::core::audio_io;
 use crate::core::fx::FxTarget;
-use crate::core::project::{fx_unique_name, AudioFile, Clip, FxSlot, Track, MAX_FX_SLOTS, PALETTE};
+use crate::core::project::{fx_unique_name, AudioFile, Clip, FxSlot, Route, Send, Track, MAX_FX_SLOTS, MAX_SENDS, PALETTE};
 
 pub struct MultitrackModule;
 
@@ -156,7 +156,7 @@ impl Addon for MultitrackModule {
             let n = cx.project.tracks.len() + 1;
             let id = cx.project.alloc_id();
             let color = PALETTE[(n - 1) % PALETTE.len()];
-            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![] });
+            cx.project.tracks.push(Track { id, name: format!("Audio {n}"), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![] });
             cx.ctx.selected_track = Some(id);
             Ok(format!("Nueva pista creada: P{n} (sincronizada con el mezclador)"))
         }).category("Multipista").shortcut("Ctrl+Q"))?;
@@ -221,7 +221,7 @@ impl Addon for MultitrackModule {
                     Some(t) => t,
                     None => {
                         let tid = cx.project.alloc_id();
-                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![] });
+                        cx.project.tracks.push(Track { id: tid, name: stem.clone(), color, mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![] });
                         tid
                     }
                 };
@@ -257,6 +257,9 @@ impl Addon for MultitrackModule {
             let len = dur.min(session - start).max(0.1);
             let id = cx.project.alloc_id();
             let t = cx.project.track_mut(track).ok_or("La pista no existe")?;
+            if t.route.bus {
+                return Err(format!("{} es un bus: no admite clips", t.name));
+            }
             t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
@@ -275,7 +278,8 @@ impl Addon for MultitrackModule {
             let idx = src.clips.iter().position(|c| c.id == cid).ok_or("clip inexistente")?;
             let mut clip = src.clips.remove(idx);
             clip.start = start.clamp(0.0, (session - clip.len).max(0.0));
-            let dest = if cx.project.track(to_track).is_some() { to_track } else { tid };
+            // Un bus no admite clips: si el destino es un bus, el clip se queda en su pista.
+            let dest = if cx.project.track(to_track).is_some_and(|t| !t.route.bus) { to_track } else { tid };
             let dst = cx.project.track_mut(dest).ok_or("pista inexistente")?;
             let dst_id = dst.id;
             dst.clips.push(clip);
@@ -332,6 +336,102 @@ impl Addon for MultitrackModule {
             Ok("Clip quitado de la sesión (el archivo sigue intacto)".into())
         }).category("Clip"))?;
 
+        // ---- Buses, salidas y envíos (Issue #5) ----
+        // Un bus es una pista sin clips: suma lo que se le rutea o envía, lo procesa con su cadena
+        // de efectos y su fader/paneo, y sale al master o a otro bus.
+        r.operator(op("add_bus", "Añadir bus", |cx, _| {
+            let k = cx.project.tracks.iter().filter(|t| t.route.bus).count() + 1;
+            if cx.project.tracks.len() >= 256 {
+                return Err("demasiadas pistas".into());
+            }
+            let n = cx.project.tracks.len() + 1;
+            let id = cx.project.alloc_id();
+            let color = PALETTE[(n - 1) % PALETTE.len()];
+            cx.project.tracks.push(Track { id, name: format!("Bus {k}"), color, mute: false, solo: false, arm: false, fx: true, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Route { bus: true, ..Default::default() }, clips: vec![] });
+            cx.ctx.selected_track = Some(id);
+            Ok(format!("Bus «Bus {k}» creado: rutea pistas a él o envíales señal"))
+        }).category("Mezcla"))?;
+        r.operator(op("remove_bus", "Quitar bus", |cx, a| {
+            let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona un bus")?;
+            let t = cx.project.track(id).ok_or("pista inexistente")?;
+            if !t.route.bus {
+                return Err(format!("{} no es un bus", t.name));
+            }
+            let name = t.name.clone();
+            cx.project.tracks.retain(|x| x.id != id);
+            // Lo que iba a ese bus vuelve al master / deja de enviarle.
+            for x in &mut cx.project.tracks {
+                if x.route.output == Some(id) {
+                    x.route.output = None;
+                }
+                x.route.sends.retain(|s| s.bus != id);
+            }
+            if cx.ctx.selected_track == Some(id) {
+                cx.ctx.selected_track = None;
+            }
+            Ok(format!("Bus «{name}» quitado"))
+        }).category("Mezcla"))?;
+        // Salida de una pista o bus: {"track", "output": id del bus | null (master)}.
+        r.operator(op("set_output", "Ruta de salida de la pista", |cx, a| {
+            let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let to = match a.get("output") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().filter(|n| *n <= u32::MAX as u64).ok_or("bus inválido")? as u32),
+            };
+            if let Some(b) = to {
+                if !cx.project.track(b).is_some_and(|t| t.route.bus) {
+                    return Err("el destino no es un bus".into());
+                }
+                if cx.project.route_would_cycle(id, b) {
+                    return Err("esa ruta crearía un ciclo (el bus acabaría mandándose señal a sí mismo)".into());
+                }
+            }
+            let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
+            t.route.output = to;
+            let name = t.name.clone();
+            let dest = to.and_then(|b| cx.project.track(b)).map(|b| b.name.clone()).unwrap_or_else(|| "Master".into());
+            Ok(format!("{name}: sale a {dest}"))
+        }).category("Mezcla"))?;
+        // Envío de una pista a un bus: {"track", "bus", "level"?: 0..1, "pre"?: bool, "remove"?: true}.
+        r.operator(op("set_send", "Ajustar envío a un bus", |cx, a| {
+            let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
+            let bus = u(a, "bus").ok_or("falta el bus")?;
+            if !cx.project.track(bus).is_some_and(|t| t.route.bus) {
+                return Err("el destino no es un bus".into());
+            }
+            let remove = b(a, "remove") == Some(true);
+            if !remove && cx.project.route_would_cycle(id, bus) {
+                return Err("ese envío crearía un ciclo (el bus acabaría mandándose señal a sí mismo)".into());
+            }
+            let bus_name = cx.project.track(bus).map(|t| t.name.clone()).unwrap_or_default();
+            let t = cx.project.track_mut(id).ok_or("pista inexistente")?;
+            if remove {
+                t.route.sends.retain(|s| s.bus != bus);
+                return Ok(format!("{}: sin envío a {bus_name}", t.name));
+            }
+            let i = match t.route.sends.iter().position(|s| s.bus == bus) {
+                Some(i) => i,
+                None => {
+                    if t.route.sends.len() >= MAX_SENDS {
+                        return Err(format!("máximo {MAX_SENDS} envíos por pista"));
+                    }
+                    t.route.sends.push(Send { bus, level: 0.6, pre: false });
+                    t.route.sends.len() - 1
+                }
+            };
+            let s = &mut t.route.sends[i];
+            if let Some(l) = f(a, "level") {
+                if !l.is_finite() {
+                    return Err("nivel inválido".into());
+                }
+                s.level = l.clamp(0.0, 1.0) as f32;
+            }
+            if let Some(p) = b(a, "pre") {
+                s.pre = p;
+            }
+            Ok(format!("{}: envío a {bus_name} {} · {}", t.name, dsp::fmt_db(dsp::fader_db(s.level)), if s.pre { "pre-fader" } else { "post-fader" }))
+        }).category("Mezcla"))?;
+
         r.operator(op("set_track", "Ajustar pista", |cx, a| {
             let id = u(a, "track").or(cx.ctx.selected_track).ok_or("Selecciona una pista")?;
             let playhead = cx.ctx.playhead;
@@ -341,6 +441,9 @@ impl Addon for MultitrackModule {
                 *x = b(a, "value").unwrap_or(!*x);
                 *x
             };
+            if t.route.bus && matches!(field, "solo" | "arm") {
+                return Err(format!("{} es un bus: no tiene solo ni grabación", t.name));
+            }
             let msg = match field {
                 "mute" => format!("{}: mute {}", t.name, if toggle(&mut t.mute) { "ON" } else { "OFF" }),
                 "solo" => format!("{}: solo {}", t.name, if toggle(&mut t.solo) { "ON" } else { "OFF" }),

@@ -17,6 +17,7 @@ Estación de trabajo de audio digital (DAW) de escritorio, escrita en **Rust + e
 - **Efectos y procesos por categorías** (Amplitud y compresión, Filtro y ecualizador, Tiempo y tono, Generar y las demás): los **efectos** van en la pila del bastidor y suenan en tiempo real; los **procesos** (Normalizar, Fundidos, Invertir, Generar tono…) solo están en Edición de Onda, en el menú **Efectos**, y escriben en el archivo. Las categorías que aún no tienen herramientas se ven apagadas con su Issue.
 - **Medición de loudness** (LUFS, LRA y true peak) en el Bastidor de Efectos y **timecode SMPTE** en la regla y el contador, con ajuste magnético al cuadro.
 - **Mezclador de consola**: faders con el color de la pista, marca de 0 dB, perillas de paneo con anillo luminoso, mute, solo, fase y FX.
+- **Buses y envíos**: buses de submezcla y retornos de efectos (cada uno con su cadena, fader y paneo), salida de cada pista al master o a un bus, y envíos pre/post fader con su nivel, desde el Mezclador.
 - **Kratos (diseño sonoro)**: suite de cinco módulos que trabaja con **tus propios sonidos** (una carpeta que eliges; nada se sintetiza):
   - **Olympus**: pads de rendimiento con nivel, pitch y mezcla de texturas, y AUTO PERFORM.
   - **Ares**: cuatro capas con desfases, recorte, loop, cabezal y mezcla enviada a la sesión.

@@ -449,6 +449,9 @@ impl Editor for MultitrackEditor {
         if theme::button(&mut hui, "+ Añadir Pista", false).clicked() {
             cx.invoke("core.mt.add_track", json!({}));
         }
+        if theme::button(&mut hui, "+ Bus", false).on_hover_text("Añade un bus: una pista sin clips que suma lo que le rutees o envíes (submezclas y retornos de efectos). Se ruta desde el Mezclador").clicked() {
+            cx.invoke("core.mt.add_bus", json!({}));
+        }
         hui.label(egui::RichText::new(format!("Tempo: {:.0} BPM · {} compases", project.tempo, project.bars)).size(11.0).color(theme::GRAY300));
 
         // ---- Geometría ----
@@ -720,10 +723,15 @@ impl Editor for MultitrackEditor {
                 }
             }
             let pt = ph.with_clip_rect(Rect::from_min_max(hr.min, pos2(hr.max.x - 80.0, hr.max.y)).intersect(left));
-            pt.text(pos2(hr.min.x + 26.0, hr.min.y + 16.0), Align2::LEFT_CENTER, format!("P{} · {}", ti + 1, t.name), FontId::proportional(12.0), theme::CREAM);
+            let title = if t.route.bus { format!("BUS · {}", t.name) } else { format!("P{} · {}", ti + 1, t.name) };
+            pt.text(pos2(hr.min.x + 26.0, hr.min.y + 16.0), Align2::LEFT_CENTER, title, FontId::proportional(12.0), theme::CREAM);
             let bx = hr.max.x - 8.0 - 3.0 * 22.0;
             let flags = [("M", "mute", t.mute, theme::ORANGE, theme::CARBON, "Silenciar pista"), ("S", "solo", t.solo, theme::BRONZE, theme::CARBON, "Solo"), ("R", "arm", t.arm, theme::RED, egui::Color32::WHITE, "Armar grabación")];
             for (k, (lab, field, on, bg, fg, tip)) in flags.iter().enumerate() {
+                // Un bus solo tiene mute: ni solo ni grabación.
+                if t.route.bus && *field != "mute" {
+                    continue;
+                }
                 let r = Rect::from_min_size(pos2(bx + k as f32 * 22.0, hr.min.y + 6.0), vec2(20.0, 20.0));
                 if flag_button(&ph, ui, r, ui.id().with(("flag", t.id, *field)), lab, *on, *bg, *fg, tip) {
                     cx.invoke("core.mt.set_track", json!({"track": t.id, "field": field}));

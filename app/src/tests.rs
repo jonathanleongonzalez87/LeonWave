@@ -2677,7 +2677,7 @@ mod spatial {
             p.files.push(AudioFile::new(id, &format!("s{id}.wav"), [200, 100, 50], SESSION_RATE, sig.clone(), Some(sig.clone())));
             let len = sig.len() as f64 / SR;
             let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] };
-            p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![clip] });
+            p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![clip] });
         }
         p
     }
@@ -3392,5 +3392,195 @@ mod oyente_animado {
         // Mirando justo hacia arriba: no hay NaN.
         let v = camera_shape([0.0, 0.0, 1.0], [0.0, 0.0, 5.0], 0.5);
         assert!(v.base.iter().chain(v.up.iter()).flatten().all(|x| x.is_finite()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Buses, envíos y salidas (Issue #5)
+// ---------------------------------------------------------------------------
+
+mod buses {
+    use super::*;
+    use crate::core::dsp::{fader_gain, mixdown};
+    use crate::core::project::{AudioFile, Clip, Track, SESSION_RATE};
+
+    const SR: f64 = SESSION_RATE as f64;
+
+    /// Una pista por señal (centro, 0 dB), todas empezando en 0.
+    fn sesion(signals: &[Vec<f32>]) -> Project {
+        let mut p = Project::empty();
+        p.bars = 4;
+        for (k, sig) in signals.iter().enumerate() {
+            let id = k as u32 + 1;
+            p.files.push(AudioFile::new(id, &format!("s{id}.wav"), [200, 100, 50], SESSION_RATE, sig.clone(), Some(sig.clone())));
+            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len: sig.len() as f64 / SR, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] };
+            p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![clip] });
+        }
+        p.next_id = 1000;
+        p
+    }
+
+    fn seno(n: usize, f: f64, amp: f32) -> Vec<f32> {
+        (0..n).map(|i| amp * (2.0 * std::f64::consts::PI * f * i as f64 / SR).sin() as f32).collect()
+    }
+
+    fn pico(v: &[f32]) -> f32 {
+        v.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    fn con_bus(signals: &[Vec<f32>]) -> (Registry, Project, AppContext, u32) {
+        let (reg, _h, _l) = setup();
+        let mut p = sesion(signals);
+        let mut c = AppContext::default();
+        call(&reg, &mut p, &mut c, "core.mt.add_bus", json!({})).unwrap();
+        let bus = p.tracks.last().unwrap().id;
+        (reg, p, c, bus)
+    }
+
+    #[test]
+    fn rutear_por_un_bus_es_transparente() {
+        let sigs = [seno(24_000, 440.0, 0.3), seno(24_000, 660.0, 0.2)];
+        let directo = mixdown(&sesion(&sigs));
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        for id in [1, 2] {
+            call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": id, "output": bus})).unwrap();
+        }
+        let (l, r) = mixdown(&p);
+        assert_eq!(l.len(), directo.0.len());
+        let dif = l.iter().zip(&directo.0).chain(r.iter().zip(&directo.1)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dif < 1e-5, "por el bus debe sonar igual que directo: diferencia {dif}");
+        // El fader del bus gobierna la submezcla: a 0 se silencia todo.
+        call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": bus, "field": "vol", "value": 0.0})).unwrap();
+        assert_eq!(pico(&mixdown(&p).0), 0.0);
+    }
+
+    #[test]
+    fn el_mute_del_bus_silencia_lo_que_le_llega() {
+        let sigs = [seno(12_000, 440.0, 0.3)];
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": bus})).unwrap();
+        assert!(pico(&mixdown(&p).0) > 0.05);
+        call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": bus, "field": "mute", "value": true})).unwrap();
+        assert_eq!(pico(&mixdown(&p).0), 0.0);
+        // Un bus no tiene solo ni grabación.
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": bus, "field": "solo"})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": bus, "field": "arm"})).is_err());
+    }
+
+    #[test]
+    fn un_retorno_compartido_recibe_los_envios_de_cuatro_pistas() {
+        let sigs: Vec<Vec<f32>> = (0..4).map(|k| seno(24_000, 300.0 + 100.0 * k as f64, 0.1)).collect();
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        // Solo suena el retorno: cada pista sale a un bus en mute y manda un envío al retorno.
+        let mudo = {
+            call(&reg, &mut p, &mut c, "core.mt.add_bus", json!({})).unwrap();
+            p.tracks.last().unwrap().id
+        };
+        call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": mudo, "field": "mute", "value": true})).unwrap();
+        for id in 1..=4 {
+            call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": id, "output": mudo})).unwrap();
+            call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": id, "bus": bus, "level": 0.8, "pre": false})).unwrap();
+        }
+        // El retorno recibe la suma de las cuatro (envío a 0 dB, post-fader a 0 dB).
+        let esperado: Vec<f32> = (0..24_000).map(|i| sigs.iter().map(|s| s[i]).sum::<f32>()).collect();
+        let (l, _) = mixdown(&p);
+        let dif = l.iter().zip(&esperado).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dif < 1e-4, "el retorno suma los 4 envíos: diferencia {dif}");
+        // Se puede procesar con una cadena propia (compresor común): baja el nivel de la suma.
+        call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"track": bus, "kind": "comp"})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"track": bus, "slot": 0, "threshold_db": -30.0, "ratio": 8.0, "makeup_db": 0.0})).unwrap();
+        // (Se mide pasado el ataque del compresor.)
+        let comprimido = pico(&mixdown(&p).0[12_000..24_000]);
+        assert!(comprimido < pico(&esperado[12_000..]) * 0.7, "el compresor del bus actúa sobre la submezcla: {comprimido}");
+    }
+
+    #[test]
+    fn envio_pre_y_post_fader() {
+        let sigs = [seno(12_000, 440.0, 0.4)];
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        let mudo = {
+            call(&reg, &mut p, &mut c, "core.mt.add_bus", json!({})).unwrap();
+            p.tracks.last().unwrap().id
+        };
+        call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": mudo, "field": "mute", "value": true})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": mudo})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": 1, "bus": bus, "level": 0.8, "pre": true})).unwrap();
+        // El fader de la pista a la mitad: pre-fader no lo nota, post-fader sí.
+        call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": 1, "field": "vol", "value": 0.4})).unwrap();
+        let pre = pico(&mixdown(&p).0);
+        call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": 1, "bus": bus, "pre": false})).unwrap();
+        let post = pico(&mixdown(&p).0);
+        assert!((pre - 0.4).abs() < 0.01, "pre-fader conserva el nivel original: {pre}");
+        assert!((post / pre - fader_gain(0.4)).abs() < 0.01, "post-fader sigue al fader: {post} vs {pre}");
+    }
+
+    #[test]
+    fn los_buses_se_encadenan_y_no_admiten_ciclos() {
+        let sigs = [seno(12_000, 440.0, 0.3)];
+        let (reg, mut p, mut c, b1) = con_bus(&sigs);
+        call(&reg, &mut p, &mut c, "core.mt.add_bus", json!({})).unwrap();
+        let b2 = p.tracks.last().unwrap().id;
+        // Bus 1 → Bus 2 → master: suena igual que directo.
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": b1})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": b1, "output": b2})).unwrap();
+        let directo = mixdown(&sesion(&sigs)).0;
+        let dif = mixdown(&p).0.iter().zip(&directo).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dif < 1e-5, "{dif}");
+        // Ciclos, a sí mismo y destinos que no son buses se rechazan.
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": b2, "output": b1})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": b1, "output": b1})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": b2, "bus": b1})).is_err());
+        assert!(call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": 1})).is_err());
+        // Un bus no admite clips.
+        assert!(call(&reg, &mut p, &mut c, "core.mt.add_clip", json!({"track": b1})).is_err());
+    }
+
+    #[test]
+    fn quitar_un_bus_devuelve_sus_pistas_al_master() {
+        let sigs = [seno(12_000, 440.0, 0.3)];
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": bus})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": 1, "bus": bus})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.remove_bus", json!({"track": bus})).unwrap();
+        assert_eq!(p.tracks[0].route, Default::default());
+        assert!(pico(&mixdown(&p).0) > 0.05, "vuelve a sonar por el master");
+        assert!(call(&reg, &mut p, &mut c, "core.mt.remove_bus", json!({"track": 1})).is_err());
+    }
+
+    #[test]
+    fn el_ruteo_se_guarda_en_la_sesion_y_se_sanea_al_cargar() {
+        use crate::core::session;
+        let sigs = [seno(4_800, 440.0, 0.3)];
+        let (reg, mut p, mut c, bus) = con_bus(&sigs);
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 1, "output": bus})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.set_send", json!({"track": 1, "bus": bus, "level": 0.5, "pre": true})).unwrap();
+        let f = std::env::temp_dir().join("lw_buses_test.lwx");
+        session::save(&f, &p).unwrap();
+        let q = session::load(&f).unwrap();
+        assert_eq!(q.tracks[0].route, p.tracks[0].route);
+        assert!(q.tracks[1].route.bus);
+        // Rutas inválidas de una sesión ajena (destino que no es bus, ciclo) se descartan.
+        let mut malo = p.clone();
+        malo.tracks[0].route.output = Some(999);
+        malo.tracks[1].route.output = Some(bus);
+        malo.tracks[1].route.sends.push(crate::core::project::Send { bus, level: f32::NAN, pre: false });
+        crate::core::project::sanitize_routes(&mut malo.tracks);
+        assert_eq!(malo.tracks[0].route.output, None);
+        assert_eq!(malo.tracks[1].route.output, None);
+        assert!(malo.tracks[1].route.sends.is_empty());
+        let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn un_bus_con_limitador_no_desfasa_las_pistas() {
+        // Una pista directa y otra por un bus con limitador: el impulso cae en la misma muestra (sin latencia).
+        let mut imp = vec![0.0f32; 24_000];
+        imp[4_000] = 0.5;
+        let (reg, mut p, mut c, bus) = con_bus(&[imp.clone(), imp]);
+        call(&reg, &mut p, &mut c, "core.mt.set_output", json!({"track": 2, "output": bus})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"track": bus, "kind": "limiter"})).unwrap();
+        let (l, _) = mixdown(&p);
+        let en = l.iter().enumerate().filter(|(_, v)| v.abs() > 1e-4).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(en, vec![4_000], "ambas pistas deben caer en la misma muestra: {en:?}");
     }
 }
