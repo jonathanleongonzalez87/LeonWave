@@ -184,6 +184,76 @@ pub struct Track {
     pub fx_slots: Vec<FxSlot>,
     /// Fuente de la escena acústica (Issue #125). `None` = la pista no es fuente y suena como siempre.
     pub spatial: Option<super::spatial::Source>,
+    /// Ruteo: bus, salida y envíos (Issue #5).
+    pub route: Route,
+}
+
+/// Envíos máximos por pista.
+pub const MAX_SENDS: usize = 8;
+
+/// Envío de una pista a un bus: `level` es la posición de un fader (0..1, 0,8 = 0 dB).
+/// Pre-fader toma la señal después de la cadena de efectos y antes de volumen y fase; post-fader,
+/// después de ellos (con su envolvente de volumen).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Send {
+    pub bus: u32,
+    pub level: f32,
+    pub pre: bool,
+}
+
+/// Ruteo de una pista: si es un bus (sin clips: suma lo que le llega y lo procesa con su propia
+/// cadena, volumen y paneo), a dónde sale (`None` = master) y sus envíos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Route {
+    pub bus: bool,
+    pub output: Option<u32>,
+    pub sends: Vec<Send>,
+}
+
+impl Route {
+    /// Ids a los que esta pista manda señal (salida y envíos).
+    pub fn targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.output.into_iter().chain(self.sends.iter().map(|s| s.bus))
+    }
+}
+
+/// ¿Llega señal de `from` hasta `to` siguiendo salidas y envíos? (Para no crear ciclos.)
+pub fn route_reaches(tracks: &[Track], from: u32, to: u32) -> bool {
+    let mut stack = vec![from];
+    let mut seen: Vec<u32> = vec![];
+    while let Some(id) = stack.pop() {
+        if id == to {
+            return true;
+        }
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        if let Some(t) = tracks.iter().find(|t| t.id == id) {
+            stack.extend(t.route.targets());
+        }
+    }
+    false
+}
+
+/// Deja los ruteos de las pistas válidos: solo hacia buses que existen, sin ir a sí mismas, sin
+/// ciclos, sin envíos repetidos al mismo bus y con niveles finitos. Lo usa la carga de sesiones.
+pub fn sanitize_routes(tracks: &mut [Track]) {
+    let bus_ids: Vec<u32> = tracks.iter().filter(|t| t.route.bus).map(|t| t.id).collect();
+    let wanted: Vec<(Option<u32>, Vec<Send>)> = tracks.iter_mut().map(|t| (t.route.output.take(), std::mem::take(&mut t.route.sends))).collect();
+    for (i, (out, sends)) in wanted.into_iter().enumerate() {
+        let id = tracks[i].id;
+        let ok = |tracks: &[Track], to: u32| to != id && bus_ids.contains(&to) && !route_reaches(tracks, to, id);
+        if let Some(o) = out.filter(|o| ok(tracks, *o)) {
+            tracks[i].route.output = Some(o);
+        }
+        for s in sends {
+            if tracks[i].route.sends.len() >= MAX_SENDS || tracks[i].route.sends.iter().any(|x| x.bus == s.bus) || !ok(tracks, s.bus) || !s.level.is_finite() {
+                continue;
+            }
+            tracks[i].route.sends.push(Send { bus: s.bus, level: s.level.clamp(0.0, 1.0), pre: s.pre });
+        }
+    }
 }
 
 /// Nodos máximos por envolvente.
@@ -455,6 +525,10 @@ impl Project {
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.solo)
     }
+    /// ¿Mandar señal de `from` a `to` crearía un ciclo (o es la misma pista)?
+    pub fn route_would_cycle(&self, from: u32, to: u32) -> bool {
+        from == to || route_reaches(&self.tracks, to, from)
+    }
 
     /// Sesión en blanco: sin archivos ni pistas, a 120 BPM.
     pub fn empty() -> Project {
@@ -524,7 +598,7 @@ impl Project {
         ];
         for (name, color, pan, vol, fx, arm, clips) in layout {
             let id = p.alloc_id();
-            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, clips: vec![] };
+            let mut t = Track { id, name: name.into(), color, mute: false, solo: false, arm, fx, phase: false, input: 0, pan, vol, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![] };
             for (title, file, st, w, off, gain) in clips {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);

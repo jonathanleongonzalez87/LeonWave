@@ -122,6 +122,20 @@ struct TrackDto {
     /// Fuente de la escena acústica (Issue #125).
     #[serde(default)]
     spatial: Option<super::spatial::persist::SourceDto>,
+    /// Ruteo (Issue #5): bus, salida y envíos. Las sesiones anteriores no lo tienen.
+    #[serde(default)]
+    bus: bool,
+    #[serde(default)]
+    output: Option<u32>,
+    #[serde(default)]
+    sends: Vec<SendDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SendDto {
+    bus: u32,
+    level: f32,
+    pre: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,6 +251,9 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 pan_env: t.pan_env.nodes.clone(),
                 fx_slots: fx_to_dto(&t.fx_slots),
                 spatial: t.spatial.as_ref().map(super::spatial::persist::source_to_dto),
+                bus: t.route.bus,
+                output: t.route.output,
+                sends: t.route.sends.iter().map(|s| SendDto { bus: s.bus, level: s.level, pre: s.pre }).collect(),
                 clips: t
                     .clips
                     .iter()
@@ -406,8 +423,10 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)?, spatial: t.spatial.as_ref().map(super::spatial::persist::source_from_dto) });
+        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)?, spatial: t.spatial.as_ref().map(super::spatial::persist::source_from_dto), route: super::project::Route { bus: t.bus, output: t.output, sends: t.sends.iter().map(|s| super::project::Send { bus: s.bus, level: s.level, pre: s.pre }).collect() } });
     }
+    // Ruteos de una sesión ajena: solo hacia buses reales y sin ciclos.
+    super::project::sanitize_routes(&mut tracks);
 
     // Clips de video: datos externos, se validan igual que los de audio.
     let mut video_clips = vec![];

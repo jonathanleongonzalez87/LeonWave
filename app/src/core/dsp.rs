@@ -361,7 +361,44 @@ pub fn clip_gains_at(t: &super::project::Track, c: &super::project::Clip, abs: f
 }
 
 pub fn track_audible(p: &Project, t: &super::project::Track) -> bool {
-    !t.mute && (!p.any_solo() || t.solo)
+    // Un bus no entra en el solo: suena si lo que le llega suena (y no está en mute).
+    !t.mute && (t.route.bus || !p.any_solo() || t.solo)
+}
+
+/// Orden de la mezcla (Issue #5): primero las pistas de audio, en su orden, y después los buses,
+/// cada uno tras los buses que le mandan señal (salida o envío).
+fn mix_order(p: &Project) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..p.tracks.len()).filter(|&i| !p.tracks[i].route.bus).collect();
+    let mut pending: Vec<usize> = (0..p.tracks.len()).filter(|&i| p.tracks[i].route.bus).collect();
+    while !pending.is_empty() {
+        let ready: Vec<usize> = pending.iter().copied().filter(|&b| !pending.iter().any(|&o| o != b && p.tracks[o].route.targets().any(|x| x == p.tracks[b].id))).collect();
+        if ready.is_empty() {
+            // Imposible tras validar los ruteos; por si acaso, se mezclan igual para no perder audio.
+            order.append(&mut pending);
+            break;
+        }
+        order.extend(&ready);
+        pending.retain(|i| !ready.contains(i));
+    }
+    order
+}
+
+/// A dónde va la señal de una pista o de un envío.
+#[derive(Clone, Copy)]
+enum Dest {
+    Master,
+    Bus(usize),
+    /// Hacia un bus en mute: no suena.
+    Drop,
+}
+
+/// Resuelve el bus `id` desde la pista `from`: un bus ya procesado (o ella misma) no puede recibir.
+fn resolve_bus(p: &Project, done: &[bool], from: usize, id: u32) -> Option<Dest> {
+    let i = p.tracks.iter().position(|b| b.id == id && b.route.bus)?;
+    if i == from || done[i] {
+        return None;
+    }
+    Some(if track_audible(p, &p.tracks[i]) { Dest::Bus(i) } else { Dest::Drop })
 }
 
 /// Mezcla toda la sesión a 48 kHz con la cadena del bastidor. Devuelve (L, R).
@@ -399,21 +436,53 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
     let mut rep = fx::FxReport::default();
     // Escena acústica (Issue #125): un solo bus de reverberación para todas las fuentes.
     let mut scene_bus: Option<super::spatial::render::SceneBus> = None;
-    for t in &p.tracks {
+    // Buses (Issue #5): lo que cada uno recibe de salidas y envíos, por índice de pista.
+    let mut bus_in: Vec<Option<(Vec<f32>, Vec<f32>)>> = (0..p.tracks.len()).map(|_| None).collect();
+    let mut done = vec![false; p.tracks.len()];
+    for ti in mix_order(p) {
+        let t = &p.tracks[ti];
+        done[ti] = true;
         if !track_audible(p, t) {
             continue;
         }
+        // Salida y envíos de la pista: un destino inválido o ya procesado cae al master / se ignora.
+        let dest = match t.route.output {
+            None => Dest::Master,
+            Some(o) => resolve_bus(p, &done, ti, o).unwrap_or(Dest::Master),
+        };
+        let sends: Vec<(usize, &super::project::Send)> = t.route.sends.iter().filter_map(|s| match resolve_bus(p, &done, ti, s.bus) {
+            Some(Dest::Bus(d)) => Some((d, s)),
+            _ => None,
+        }).collect();
+        if matches!(dest, Dest::Drop) && sends.is_empty() {
+            continue;
+        }
+        // Un bus sin nada en la entrada no tiene qué procesar.
+        let bus_input = if t.route.bus {
+            match bus_in[ti].take() {
+                Some(x) => Some(x),
+                None => continue,
+            }
+        } else {
+            None
+        };
         // Con cadena activa (y el botón FX encendido), los clips se suman en el bus de la pista,
         // la cadena lo procesa y recién después van el volumen, la fase y el paneo de la pista.
         // Sin cadena, la ruta de siempre (idéntica muestra a muestra).
         // Una fuente espacial también pasa por el bus: la escena reemplaza al paneo de la pista.
         let source = if super::spatial::is_source(p, t) { t.spatial.as_ref() } else { None };
-        let bus = (t.fx && fx::chain_active(&t.fx_slots)) || source.is_some();
-        let (mut bl, mut br) = if bus { (vec![0.0f32; n], vec![0.0f32; n]) } else { (vec![], vec![]) };
+        let bus = (t.fx && fx::chain_active(&t.fx_slots)) || source.is_some() || t.route.bus || !matches!(dest, Dest::Master) || !sends.is_empty();
+        let (mut bl, mut br) = match bus_input {
+            Some(x) => x,
+            None if bus => (vec![0.0f32; n], vec![0.0f32; n]),
+            None => (vec![], vec![]),
+        };
         let (pl, pr) = pan_gains(t.pan);
         let tg = fader_gain(t.vol) * if t.phase { -1.0 } else { 1.0 };
         let t_env = !t.vol_env.is_empty() || !t.pan_env.is_empty();
-        for c in &t.clips {
+        // Un bus no tiene clips propios: solo suma lo que le llega.
+        let clips: &[super::project::Clip] = if t.route.bus { &[] } else { &t.clips };
+        for c in clips {
             let Some(f) = p.file(c.file) else { continue };
             let with_env = t_env || !c.vol_env.is_empty() || !c.pan_env.is_empty();
             let s0 = (c.start * sr) as usize;
@@ -482,23 +551,52 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             let tr = fx::process_chain_of(FxTarget::Track(t.id), t0, &t.fx_slots, sr, &mut bl, &mut br);
             rep.meters.extend(tr.meters);
         }
+        let ph = if t.phase { -1.0 } else { 1.0 };
+        // Envíos a buses: pre-fader (después de los efectos de la pista) o post-fader (con su volumen y fase).
+        for (d, s) in &sends {
+            let g = fader_gain(s.level);
+            let e = bus_in[*d].get_or_insert_with(|| (vec![0.0f32; n], vec![0.0f32; n]));
+            for o in 0..n {
+                let pg = if s.pre {
+                    1.0
+                } else if t_env {
+                    fader_gain(t.vol_at(t0 + o as f64 / sr)) * ph
+                } else {
+                    tg
+                };
+                e.0[o] += bl[o] * g * pg;
+                e.1[o] += br[o] * g * pg;
+            }
+        }
+        // Salida: al master o a la entrada de otro bus.
+        let mut dst = match dest {
+            Dest::Master => None,
+            Dest::Bus(d) => Some(bus_in[d].get_or_insert_with(|| (vec![0.0f32; n], vec![0.0f32; n]))),
+            Dest::Drop => continue,
+        };
+        let (ol, or_): (&mut Vec<f32>, &mut Vec<f32>) = match dst.as_mut() {
+            Some(e) => (&mut e.0, &mut e.1),
+            None => (&mut l, &mut r),
+        };
         if let Some(src) = source {
             let sb = scene_bus.get_or_insert_with(|| super::spatial::render::SceneBus::new(n));
-            super::spatial::render::render_source(&p.spatial, src, t, &bl, &br, sr, t0, &mut l, &mut r, sb);
+            super::spatial::render::render_source(&p.spatial, src, t, &bl, &br, sr, t0, ol, or_, sb);
         } else if bus {
-            let ph = if t.phase { -1.0 } else { 1.0 };
+            // El paneo de un bus es un balance (centro = sin cambio): rutear por un bus no baja 3 dB.
+            let bal = if t.route.bus { std::f32::consts::SQRT_2 } else { 1.0 };
             for o in 0..n {
                 if bl[o] == 0.0 && br[o] == 0.0 {
                     continue;
                 }
                 let (g, (ql, qr)) = if t_env {
                     let abs = t0 + o as f64 / sr;
-                    (fader_gain(t.vol_at(abs)) * ph, pan_gains(t.pan_at(abs)))
+                    let (a, b) = pan_gains(t.pan_at(abs));
+                    (fader_gain(t.vol_at(abs)) * ph, (a * bal, b * bal))
                 } else {
-                    (tg, (pl, pr))
+                    (tg, (pl * bal, pr * bal))
                 };
-                l[o] += bl[o] * g * ql;
-                r[o] += br[o] * g * qr;
+                ol[o] += bl[o] * g * ql;
+                or_[o] += br[o] * g * qr;
             }
         }
     }
@@ -516,6 +614,9 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
 pub fn track_level(p: &Project, t: &super::project::Track, time: f64) -> (f32, f32) {
     if !track_audible(p, t) {
         return (0.0, 0.0);
+    }
+    if t.route.bus {
+        return bus_level(p, t, time, 0);
     }
     let mut ml = 0.0f32;
     let mut mr = 0.0f32;
@@ -535,4 +636,35 @@ pub fn track_level(p: &Project, t: &super::project::Track, time: f64) -> (f32, f
         }
     }
     (ml, mr)
+}
+
+/// Nivel aproximado de un bus: lo que le llega (salidas y envíos) por su fader. Es un indicador
+/// para el vúmetro, no la medición de la mezcla.
+fn bus_level(p: &Project, bus: &super::project::Track, time: f64, depth: u32) -> (f32, f32) {
+    if depth > 8 {
+        return (0.0, 0.0);
+    }
+    let (mut l, mut r) = (0.0f32, 0.0f32);
+    for s in &p.tracks {
+        let direct = s.route.output == Some(bus.id);
+        let send = s.route.sends.iter().find(|x| x.bus == bus.id);
+        if !direct && send.is_none() {
+            continue;
+        }
+        if !track_audible(p, s) {
+            continue;
+        }
+        let (sl, sr) = if s.route.bus { bus_level(p, s, time, depth + 1) } else { track_level(p, s, time) };
+        if direct {
+            l += sl;
+            r += sr;
+        }
+        if let Some(x) = send {
+            let k = fader_gain(x.level);
+            l += sl * k;
+            r += sr * k;
+        }
+    }
+    let g = fader_gain(bus.vol_at(time));
+    (l * g, r * g)
 }

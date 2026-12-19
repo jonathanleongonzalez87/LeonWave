@@ -165,6 +165,89 @@ fn db_scale(p: &egui::Painter, r: Rect) {
     }
 }
 
+/// Nombre corto del destino de una pista.
+fn dest_name(project: &crate::core::project::Project, out: Option<u32>) -> String {
+    out.and_then(|id| project.track(id)).map(|b| b.name.clone()).unwrap_or_else(|| "Master".into())
+}
+
+/// Salida y envíos de una tira (Issue #5): dos botones que abren un menú con el ruteo.
+/// «Salida»: a dónde va la pista (master o un bus). «Envíos»: cuánto manda a cada bus, pre o post fader.
+fn route_ui(ui: &mut egui::Ui, cx: &mut EditorCx, p: &egui::Painter, area: Rect, t: &crate::core::project::Track) {
+    let project = cx.project;
+    // Buses a los que esta pista puede mandar: no ella misma ni uno que acabe mandándole a ella.
+    let buses: Vec<&crate::core::project::Track> = project.tracks.iter().filter(|b| b.route.bus && b.id != t.id && !project.route_would_cycle(t.id, b.id)).collect();
+    let out_r = Rect::from_min_size(area.min, vec2(area.width(), 17.0));
+    let snd_r = Rect::from_min_size(pos2(area.min.x, area.min.y + 21.0), vec2(area.width(), 17.0));
+    // Salida
+    let out_resp = ui.interact(out_r, ui.id().with(("out-btn", t.id)), Sense::click()).on_hover_text("A dónde sale esta pista: Master o un bus");
+    let routed = t.route.output.is_some();
+    p.rect_filled(out_r, CornerRadius::same(3), if routed { theme::with_a(theme::SKY, 0.22) } else { theme::GRAPHITE900 });
+    p.rect_stroke(out_r, CornerRadius::same(3), Stroke::new(1.0, theme::cream_a(if out_resp.hovered() { 0.3 } else { 0.1 })), StrokeKind::Inside);
+    p.with_clip_rect(out_r.shrink2(vec2(3.0, 0.0))).text(out_r.center(), Align2::CENTER_CENTER, format!("→ {}", dest_name(project, t.route.output)), FontId::proportional(9.0), if routed { theme::SKY } else { theme::GRAY300 });
+    let out_pop = ui.id().with(("out-pop", t.id));
+    if out_resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(out_pop));
+    }
+    egui::popup_below_widget(ui, out_pop, &out_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(130.0);
+        ui.label(egui::RichText::new("SALIDA").size(9.5).color(theme::GRAY300));
+        if ui.selectable_label(t.route.output.is_none(), "Master").clicked() {
+            cx.invoke("core.mt.set_output", json!({"track": t.id, "output": null}));
+        }
+        for b in &buses {
+            if ui.selectable_label(t.route.output == Some(b.id), &b.name).clicked() {
+                cx.invoke("core.mt.set_output", json!({"track": t.id, "output": b.id}));
+            }
+        }
+        if buses.is_empty() {
+            ui.label(egui::RichText::new("Sin buses: «+ BUS» arriba").size(10.0).color(theme::GRAY500));
+        }
+    });
+    // Envíos
+    let n = t.route.sends.len();
+    let snd_resp = ui.interact(snd_r, ui.id().with(("snd-btn", t.id)), Sense::click()).on_hover_text("Envíos a buses (retornos de efectos, submezclas): nivel y pre/post fader");
+    p.rect_filled(snd_r, CornerRadius::same(3), if n > 0 { theme::with_a(theme::AMBER, 0.2) } else { theme::GRAPHITE900 });
+    p.rect_stroke(snd_r, CornerRadius::same(3), Stroke::new(1.0, theme::cream_a(if snd_resp.hovered() { 0.3 } else { 0.1 })), StrokeKind::Inside);
+    p.text(snd_r.center(), Align2::CENTER_CENTER, if n > 0 { format!("ENVÍOS · {n}") } else { "ENVÍOS".to_string() }, FontId::proportional(9.0), if n > 0 { theme::AMBER } else { theme::GRAY300 });
+    let snd_pop = ui.id().with(("snd-pop", t.id));
+    if snd_resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(snd_pop));
+    }
+    egui::popup_below_widget(ui, snd_pop, &snd_resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        ui.set_min_width(210.0);
+        ui.label(egui::RichText::new(format!("ENVÍOS DE {}", t.name.to_uppercase())).size(9.5).color(theme::GRAY300));
+        if buses.is_empty() {
+            ui.label(egui::RichText::new("Sin buses: «+ BUS» arriba").size(10.0).color(theme::GRAY500));
+        }
+        for b in &buses {
+            let cur = t.route.sends.iter().find(|s| s.bus == b.id);
+            ui.horizontal(|ui| {
+                let mut on = cur.is_some();
+                if ui.checkbox(&mut on, &b.name).changed() {
+                    if on {
+                        cx.invoke("core.mt.set_send", json!({"track": t.id, "bus": b.id}));
+                    } else {
+                        cx.invoke("core.mt.set_send", json!({"track": t.id, "bus": b.id, "remove": true}));
+                    }
+                }
+                if let Some(s) = cur {
+                    let mut lvl = s.level;
+                    let r = ui.add(egui::Slider::new(&mut lvl, 0.0..=1.0).show_value(false));
+                    if r.changed() {
+                        let key = gesture_key(ui, &r, &format!("send-{}-{}", t.id, b.id));
+                        cx.invoke_coalesced("core.mt.set_send", json!({"track": t.id, "bus": b.id, "level": lvl}), key);
+                    }
+                    ui.label(egui::RichText::new(fmt_db(fader_db(s.level))).size(9.5).color(theme::CREAM));
+                    let mut pre = s.pre;
+                    if ui.checkbox(&mut pre, "Pre").on_hover_text("Pre-fader: el envío no sigue al volumen de la pista").changed() {
+                        cx.invoke("core.mt.set_send", json!({"track": t.id, "bus": b.id, "pre": pre}));
+                    }
+                }
+            });
+        }
+    });
+}
+
 impl Editor for MixerEditor {
     fn ui(&self, ui: &mut egui::Ui, cx: &mut EditorCx) {
         let project = cx.project;
@@ -176,8 +259,12 @@ impl Editor for MixerEditor {
         p.rect_filled(title, CornerRadius::ZERO, theme::with_a(theme::GRAPHITE900, 0.95));
         p.circle_filled(pos2(title.min.x + 12.0, title.center().y), 4.0, theme::ORANGE);
         p.text(pos2(title.min.x + 22.0, title.center().y), Align2::LEFT_CENTER, "MEZCLADOR DE PISTAS (CONSOLA DE CANALES)", FontId::proportional(10.0), theme::CREAM);
-        if full.width() > 520.0 {
-            p.text(pos2(title.max.x - 10.0, title.center().y), Align2::RIGHT_CENTER, "Faders VCA · Paneo L/R · Fase · FX", FontId::proportional(10.0), theme::BRONZE);
+        let addbus = Rect::from_min_size(pos2(title.max.x - 70.0, title.min.y + 3.0), vec2(62.0, 16.0));
+        if small_btn(ui, &p, addbus, ui.id().with("mixer-add-bus"), "+ BUS", false, theme::ORANGE, theme::CARBON, "Añade un bus: submezcla o retorno de efectos. Rutea pistas a él con «Salida» o con «Envíos»") {
+            cx.invoke("core.mt.add_bus", json!({}));
+        }
+        if full.width() > 640.0 {
+            p.text(pos2(addbus.min.x - 10.0, title.center().y), Align2::RIGHT_CENTER, "Faders VCA · Paneo L/R · Fase · FX · Salida y envíos", FontId::proportional(10.0), theme::BRONZE);
         }
         let body = Rect::from_min_max(pos2(full.min.x, title.max.y), full.max);
         let master_r = Rect::from_min_max(pos2(body.max.x - STRIP_W, body.min.y), body.max);
@@ -223,7 +310,12 @@ impl Editor for MixerEditor {
             ps.text(pos2(inner.max.x, inner.min.y + 13.0), Align2::RIGHT_CENTER, pan_lab, FontId::proportional(9.0), theme::BRONZE);
             ps.text(pos2(inner.max.x, inner.min.y + 26.0), Align2::RIGHT_CENTER, fmt_db(fader_db(t.vol_at(cx.ctx.playhead))), FontId::proportional(9.0), theme::CREAM);
             // Centro: vúmetro | fader | botones
-            let mid = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 44.0), pos2(inner.max.x, inner.max.y - 26.0));
+            // Ruteo (Issue #5): salida y envíos, sobre la etiqueta del nombre.
+            let rt = Rect::from_min_max(pos2(inner.min.x, inner.max.y - 26.0 - 38.0), pos2(inner.max.x, inner.max.y - 26.0));
+            if rt.height() > 30.0 && inner.height() > 150.0 {
+                route_ui(ui, cx, &ps, rt, t);
+            }
+            let mid = Rect::from_min_max(pos2(inner.min.x, inner.min.y + 44.0), pos2(inner.max.x, inner.max.y - 26.0 - 40.0));
             if mid.height() > 30.0 {
                 let lv = cx.meters.track(t.id);
                 let audible = !t.mute && (!project.any_solo() || t.solo);
@@ -237,15 +329,18 @@ impl Editor for MixerEditor {
                     cx.ctx.selected_track = Some(t.id);
                 }
                 let bx = mid.max.x - 22.0;
-                let btns = [
+                let all = [
                     ("M", "mute", t.mute, theme::ORANGE, theme::CARBON, "Silenciar pista (Mute)"),
                     ("S", "solo", t.solo, theme::BRONZE, theme::CARBON, "Solo pista"),
                     ("FX", "fx", t.fx, theme::with_a(theme::EMERALD, 0.3), theme::EMERALD, "Inserciones de efectos"),
                     ("Ø", "phase", t.phase, theme::with_a(theme::AMBER, 0.3), theme::AMBER, "Invertir fase"),
                     ("R", "arm", t.arm, theme::RED, egui::Color32::WHITE, "Armar grabación"),
                 ];
-                let bh = ((mid.height() - 4.0 * 4.0) / 5.0).clamp(12.0, 18.0);
-                let total = 5.0 * bh + 4.0 * 4.0;
+                // Un bus no tiene solo ni grabación.
+                let btns: Vec<_> = all.into_iter().filter(|b| !(t.route.bus && matches!(b.1, "solo" | "arm"))).collect();
+                let nb = btns.len() as f32;
+                let bh = ((mid.height() - (nb - 1.0) * 4.0) / nb).clamp(12.0, 18.0);
+                let total = nb * bh + (nb - 1.0) * 4.0;
                 let by = mid.center().y - total / 2.0;
                 for (k, (lab, field, on, bg, fg, tip)) in btns.iter().enumerate() {
                     let br = Rect::from_min_size(pos2(bx, by + k as f32 * (bh + 4.0)), vec2(22.0, bh));
@@ -258,7 +353,8 @@ impl Editor for MixerEditor {
             let lab = Rect::from_min_max(pos2(inner.min.x, inner.max.y - 20.0), inner.max);
             ps.rect_filled(lab, CornerRadius::same(3), theme::GRAPHITE900);
             ps.rect_filled(Rect::from_min_max(pos2(lab.min.x, lab.max.y - 5.0), lab.max), CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, t.color32());
-            ps.with_clip_rect(lab).text(pos2(lab.center().x, lab.min.y + 7.5), Align2::CENTER_CENTER, &t.name, FontId::proportional(10.0), theme::CREAM);
+            let shown = if t.route.bus { format!("◆ {}", t.name) } else { t.name.clone() };
+            ps.with_clip_rect(lab).text(pos2(lab.center().x, lab.min.y + 7.5), Align2::CENTER_CENTER, shown, FontId::proportional(10.0), theme::CREAM);
             let lresp = ui.interact(lab, ui.id().with(("strip-lab", t.id)), Sense::click());
             if lresp.clicked() {
                 cx.ctx.selected_track = Some(t.id);
