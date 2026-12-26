@@ -16,7 +16,7 @@ pub const MAX_QUEUE: usize = 32;
 /// Lo que el hilo entrega: el video ya analizado y su audio ya extraído.
 pub struct Done {
     pub info: VideoInfo,
-    pub audio: Option<(Vec<f32>, Vec<f32>)>,
+    pub audio: Option<(super::samples::Samples, super::samples::Samples)>,
     /// Por qué no hay audio (sin pista, error de ffmpeg…); vacío si todo salió bien.
     pub audio_note: String,
     /// Inicio pedido por quien importó; `None` = según el cabezal.

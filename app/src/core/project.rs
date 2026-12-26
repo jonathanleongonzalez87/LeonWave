@@ -43,17 +43,20 @@ pub struct AudioFile {
 }
 
 impl AudioFile {
-    pub fn new(id: u32, name: &str, color: [u8; 3], sample_rate: u32, l: Vec<f32>, r: Option<Vec<f32>>) -> Self {
+    pub fn new<S: Into<Samples>>(id: u32, name: &str, color: [u8; 3], sample_rate: u32, l: S, r: Option<S>) -> Self {
         let stereo = r.is_some();
-        let l = Samples::from_vec(l);
+        let l: Samples = l.into();
         let r = match r {
-            Some(r) => Samples::from_vec(r),
+            Some(r) => r.into(),
             None => l.clone(),
         };
         Self { id, name: name.to_string(), color, sample_rate, stereo, l, r, version: next_version(), dirty: false, markers: vec![], grow: None }
     }
     pub fn len(&self) -> usize {
         self.l.len()
+    }
+    pub fn is_long(&self) -> bool {
+        self.len() > super::audio_io::LONG_FRAMES
     }
     pub fn duration(&self) -> f64 {
         self.len() as f64 / self.sample_rate as f64
@@ -441,6 +444,10 @@ impl Project {
     /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
     pub fn loaded_frames(&self) -> usize {
         self.files.iter().map(|f| f.len()).sum()
+    }
+    /// Muestras por canal que ocupan memoria (sin contar las copias de trabajo en disco).
+    pub fn memory_frames(&self) -> usize {
+        self.files.iter().filter(|f| !f.l.on_disk()).map(|f| f.len()).sum()
     }
     /// Clip de video que se ve en el instante `t` de la sesión (el de arriba si se solapan).
     pub fn video_clip_at(&self, t: f64) -> Option<&VideoClip> {

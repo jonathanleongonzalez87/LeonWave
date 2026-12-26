@@ -1971,6 +1971,7 @@ dependencies = [
  "eframe",
  "flacenc",
  "image",
+ "memmap2",
  "mp3lame-encoder",
  "rfd",
  "serde",

@@ -91,7 +91,7 @@ impl Addon for KratosModule {
 
 /// Crea el medio y un clip en el cabezal (pista seleccionada o pista nueva).
 fn insert_clip(cx: &mut crate::api::OpCx, title: &str, rate: u32, l: Vec<f32>, r: Vec<f32>) -> Result<String, String> {
-    if l.len() > crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(cx.project.loaded_frames()) {
+    if l.len() > crate::core::audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
         return Err("No hay memoria suficiente en la sesión".into());
     }
     if cx.project.files.len() >= 4096 || cx.project.tracks.len() >= 1024 {

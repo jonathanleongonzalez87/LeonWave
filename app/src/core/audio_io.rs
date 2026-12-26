@@ -18,14 +18,23 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use super::samples::{SampleWriter, Samples};
 use super::wav;
 
-/// Tope de tamaño del archivo a abrir.
-pub const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
-/// Tope de duración al decodificar (≈ 40 min a 48 kHz estéreo, ~1 GB en memoria).
-pub const MAX_FRAMES: usize = 120_000_000;
-/// Tope de audio cargado en total en la sesión (≈ 2,4 GB en memoria).
-pub const PROJECT_FRAMES_BUDGET: usize = 300_000_000;
+/// Tope de tamaño del archivo a abrir (el máximo de un WAV).
+pub const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Tope de duración al decodificar (4 h a 48 kHz). Lo largo va a una copia de trabajo en disco.
+pub const MAX_FRAMES: usize = 691_200_000;
+/// Tope de audio en total en la sesión (8 h a 48 kHz).
+pub const PROJECT_FRAMES_BUDGET: usize = 2 * MAX_FRAMES;
+/// Más largo que esto (≈ 41 min a 48 kHz) un archivo se puede reproducir y montar, pero todavía no
+/// editar, procesar ni exportar: esas operaciones lo copiarían entero a memoria.
+pub const LONG_FRAMES: usize = 120_000_000;
+pub const LONG_MSG: &str = "Este audio pasa de 41 minutos: por ahora solo se puede reproducir y montar en la Multipista";
+/// Tope del audio que se produce o queda en memoria (grabaciones, Kratos, ediciones): ≈ 2,4 GB.
+pub const MEMORY_FRAMES_BUDGET: usize = 300_000_000;
+/// Hasta este tamaño un WAV se lee entero con el lector propio; más grande, por partes.
+const WAV_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Bitrate del MP3 que guarda el programa (kbps, constante).
 pub const MP3_KBPS: u32 = 256;
 /// Frecuencias de muestreo que admite el MP3.
@@ -64,8 +73,8 @@ pub struct Decoded {
     /// Canales del archivo original y, si guardarlo de nuevo pierde algo, el aviso.
     pub channels: usize,
     pub note: Option<String>,
-    pub l: Vec<f32>,
-    pub r: Option<Vec<f32>>,
+    pub l: Samples,
+    pub r: Option<Samples>,
 }
 
 pub fn is_openable(p: &Path) -> bool {
@@ -84,7 +93,7 @@ pub fn read(path: &Path) -> Result<Decoded, String> {
     if !is_openable(path) {
         return Err("formato no soportado (abre WAV, MP3, FLAC, OGG, M4A/AAC y AIFF)".into());
     }
-    if path.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+    if meta.len() <= WAV_IN_MEMORY_BYTES && path.extension().map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
         // WAV con el lector propio (PCM 8/16/24/32 y float); si no lo entiende, prueba el general.
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(w) = wav::read(&bytes) {
@@ -95,7 +104,7 @@ pub fn read(path: &Path) -> Result<Decoded, String> {
                 } else {
                     None
                 };
-                return finish(w.sample_rate, w.channels, note, w.l, w.r);
+                return finish(w.sample_rate, w.channels, note, w.l.into(), w.r.map(Samples::from));
             }
         }
     }
@@ -117,7 +126,7 @@ pub fn read_prefix(path: &Path, max_secs: f64) -> Result<(Decoded, bool), String
     Ok((d, cut))
 }
 
-fn finish(sample_rate: u32, channels: usize, mut note: Option<String>, l: Vec<f32>, r: Option<Vec<f32>>) -> Result<Decoded, String> {
+fn finish(sample_rate: u32, channels: usize, mut note: Option<String>, l: Samples, r: Option<Samples>) -> Result<Decoded, String> {
     if channels > 2 {
         note = Some(format!("Tiene {channels} canales y solo se usan los dos primeros: no se puede reemplazar el original."));
     }
@@ -144,16 +153,19 @@ fn decode(path: &Path, max_secs: Option<f64>) -> Result<Decoded, String> {
     let mut rate = track.codec_params.sample_rate;
     let is_flac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
     let total_frames = track.codec_params.n_frames;
+    // Un WAV grande llega acá: se avisa igual que con el lector propio si al guardar cambia el formato.
+    let lossy_wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) && track.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_PCM_S24LE;
+    let note = lossy_wav.then(|| "El original no es WAV de 24 bits: al guardar pasa a PCM de 24 bits y los picos sobre 0 dBFS se recortan.".to_string());
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|_| "este códec no está soportado".to_string())?;
 
-    let mut l: Vec<f32> = vec![];
-    let mut r: Vec<f32> = vec![];
+    let mut l = SampleWriter::default();
+    let mut r = SampleWriter::default();
     // Si la cabecera dice el largo, se rechaza antes de decodificar y se reserva de una vez.
     if let Some(nf) = total_frames {
         if nf as usize > MAX_FRAMES {
             return Err("el audio es demasiado largo para abrirlo".into());
         }
-        l.reserve_exact(nf as usize);
+        l.expect(nf as usize);
     }
     let mut channels = 0usize;
     let mut buf: Option<SampleBuffer<f32>> = None;
@@ -163,12 +175,15 @@ fn decode(path: &Path, max_secs: Option<f64>) -> Result<Decoded, String> {
             Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(SymError::ResetRequired) => break,
             Err(e) => {
-                if l.is_empty() {
+                if l.len() == 0 {
                     return Err(format!("no se pudo leer el audio: {e}"));
                 }
                 break;
             }
         };
+        // Disco lleno: se corta ya, sin seguir decodificando.
+        l.check()?;
+        r.check()?;
         if packet.track_id() != track_id {
             continue;
         }
@@ -210,21 +225,17 @@ fn decode(path: &Path, max_secs: Option<f64>) -> Result<Decoded, String> {
             }
         }
     }
-    if is_flac {
-        // El último bloque de un FLAC puede venir rellenado: el largo real está en la cabecera.
-        if let Some(nf) = total_frames {
-            let nf = nf as usize;
-            if nf > 0 && l.len() > nf {
-                l.truncate(nf);
-                r.truncate(nf);
-            }
-        }
-    }
+    // El último bloque de un FLAC puede venir rellenado: el largo real está en la cabecera.
+    let keep = match total_frames {
+        Some(nf) if is_flac && nf > 0 => nf as usize,
+        _ => usize::MAX,
+    };
     let sr = rate.ok_or("no se pudo saber la frecuencia de muestreo")?;
     if !(8_000..=384_000).contains(&sr) {
         return Err("frecuencia de muestreo fuera de rango".into());
     }
-    finish(sr, channels, None, l, if channels >= 2 { Some(r) } else { None })
+    let r = if channels >= 2 { Some(r.finish(keep)?) } else { None };
+    finish(sr, channels, note, l.finish(keep)?, r)
 }
 
 /// Guarda audio según la extensión de `path` (.wav, .flac o .mp3). Devuelve el formato usado.
