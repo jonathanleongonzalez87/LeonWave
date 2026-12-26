@@ -101,10 +101,6 @@ pub struct PlayBuf {
 }
 
 impl PlayBuf {
-    pub fn new(l: Samples, r: Samples, sr: u32, gain: f32) -> Self {
-        Self { l, r, sr, gain, kernel: None }
-    }
-
     /// La muestra del instante `pos` (segundos).
     #[inline]
     fn at(&self, pos: f64) -> (f32, f32) {

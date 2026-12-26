@@ -876,6 +876,30 @@ fn snr_de_mezcla(fs: u32, f: f64) -> f64 {
     10.0 * (((s * s + c * c) / 2.0) / err).log10()
 }
 
+/// Un clip más largo que un tramo de remuestreo, con desfase y que pasa el fin del archivo.
+#[test]
+fn remuestreo_por_tramos_no_deja_saltos() {
+    let fs = 44_100u32;
+    let x: Vec<f32> = (0..fs as usize * 25).map(|i| (0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / fs as f64).sin()) as f32).collect();
+    let mut p = Project::empty();
+    p.files.push(crate::core::project::AudioFile::new(1, "tono", [1, 2, 3], fs, x, None));
+    let mut t = Project::demo().tracks[0].clone();
+    (t.vol, t.pan, t.fx) = (0.75, 0.0, false);
+    t.clips.truncate(1);
+    let c = &mut t.clips[0];
+    (c.file, c.start, c.offset, c.len, c.gain, c.fade_in, c.fade_out) = (1, 0.0, 2.5, 28.0, 1.0, 0.0, 0.0);
+    p.tracks.push(t);
+    let (l, _) = dsp::mixdown(&p);
+    // Un tono de 440 Hz no cambia más que esto entre dos muestras a 48 kHz (salvo el borde final).
+    let end = (22.5 * 48_000.0) as usize;
+    let max = l[100..end - 100].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max > 0.0 && max < 0.04, "{max}");
+    assert!(l[end + 100..(28 * 48_000)].iter().all(|v| *v == 0.0));
+    let (w, _, _) = dsp::mixdown_window(&p, 9.0, 3.0);
+    let at = 9 * 48_000;
+    assert!(w.iter().zip(&l[at..]).all(|(a, b)| (a - b).abs() < 1e-6), "la ventana difiere de la mezcla completa");
+}
+
 #[test]
 fn remuestreo_de_la_mezcla_es_limpio() {
     for (fs, f) in [(44_100, 1_000.0), (44_100, 10_000.0), (44_100, 18_000.0), (96_000, 10_000.0)] {
