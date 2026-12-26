@@ -6,7 +6,7 @@
 //! Al abrir, todo valor que venga del archivo se valida: es un dato externo, no confiable.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,8 @@ const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
 /// Límites al abrir (un archivo corrupto o malicioso no puede pedir memoria sin tope).
 const MAX_HEADER: usize = 8 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Cubre todo el audio que el programa deja cargar (estéreo, f32): lo que cabe en la sesión se puede abrir (Issue #148).
+pub const MAX_FILE_BYTES: u64 = 8 + MAX_HEADER as u64 + super::audio_io::PROJECT_FRAMES_BUDGET as u64 * 8;
 const MAX_FILES: usize = 4096;
 const MAX_TRACKS: usize = 1024;
 const MAX_CLIPS: usize = 100_000;
@@ -191,7 +192,7 @@ fn fx_to_dto(slots: &[FxSlot]) -> Vec<FxDto> {
 fn fx_from_dto(list: &[FxDto]) -> Result<Vec<FxSlot>, String> {
     let mut v = vec![];
     for f in list {
-        let name = text(&f.name, "efecto")?;
+        let name = text(&f.name);
         let params = f.params.clone().and_then(|p| serde_json::from_value::<super::fx::FxParams>(p).ok()).or_else(|| super::fx::FxParams::from_name(&name));
         if let Some(mut params) = params {
             params.sanitize();
@@ -267,6 +268,14 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         spatial: Some(super::spatial::persist::scene_to_dto(&p.spatial)),
     };
     let json = serde_json::to_vec(&header).map_err(|e| format!("no se pudo preparar la sesión: {e}"))?;
+    // Los mismos topes que al abrir: nunca se escribe una sesión que después no abra.
+    if json.len() > MAX_HEADER {
+        return Err("la sesión tiene demasiados datos (clips, envolventes o datos de addons)".into());
+    }
+    check_counts(&header)?;
+    if 8 + json.len() as u64 + audio_bytes(&header)? > MAX_FILE_BYTES {
+        return Err("la sesión tiene más audio del que se puede volver a abrir; quita archivos que no uses".into());
+    }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
@@ -304,11 +313,21 @@ fn write_samples(w: &mut impl Write, data: &[f32]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn text(s: &str, what: &str) -> Result<String, String> {
-    if s.chars().count() > MAX_NAME {
-        return Err(format!("{what} demasiado largo"));
+/// Un nombre muy largo se recorta: no es motivo para no abrir el trabajo del usuario.
+fn text(s: &str) -> String {
+    s.chars().take(MAX_NAME).collect()
+}
+
+fn check_counts(h: &Header) -> Result<(), String> {
+    if h.files.len() > MAX_FILES || h.tracks.len() > MAX_TRACKS || h.video_clips.len() > MAX_VIDEO_CLIPS || h.tracks.iter().map(|t| t.clips.len()).sum::<usize>() > MAX_CLIPS {
+        return Err("demasiados archivos, pistas o clips".into());
     }
-    Ok(s.to_string())
+    Ok(())
+}
+
+/// Bytes de audio que declara la cabecera.
+fn audio_bytes(h: &Header) -> Result<u64, String> {
+    h.files.iter().try_fold(0u64, |n, f| f.frames.checked_mul(if f.stereo { 8 } else { 4 })?.checked_add(n)).ok_or_else(|| "tamaño de audio inválido".into())
 }
 
 fn fin(v: f64, what: &str) -> Result<f64, String> {
@@ -328,25 +347,38 @@ pub fn load(path: &Path) -> Result<Project, String> {
     if meta.len() > MAX_FILE_BYTES {
         return Err("el archivo es demasiado grande para una sesión".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer: {e}"))?;
-    parse(&bytes)
+    let file = std::fs::File::open(path).map_err(|e| format!("no se pudo abrir: {e}"))?;
+    read_from(&mut std::io::BufReader::new(file), meta.len())
 }
 
+#[cfg(test)]
 pub fn parse(bytes: &[u8]) -> Result<Project, String> {
-    if bytes.len() < 8 || &bytes[..4] != MAGIC {
+    read_from(&mut &bytes[..], bytes.len() as u64)
+}
+
+/// Lee la sesión por partes: el audio va directo a su destino, sin tener además el archivo entero en
+/// memoria. `total` = tamaño del archivo; se compara con lo que declara la cabecera antes de reservar.
+fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
+    let io = |e: std::io::Error| format!("no se pudo leer: {e}");
+    let mut head = [0u8; 8];
+    if total < 8 {
         return Err("no es una sesión de LeonWave (.lwx)".into());
     }
-    let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if hlen > MAX_HEADER || hlen > bytes.len() - 8 {
+    src.read_exact(&mut head).map_err(io)?;
+    if &head[..4] != MAGIC {
+        return Err("no es una sesión de LeonWave (.lwx)".into());
+    }
+    let hlen = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if hlen > MAX_HEADER || hlen as u64 > total - 8 {
         return Err("sesión dañada: cabecera inválida".into());
     }
-    let h: Header = serde_json::from_slice(&bytes[8..8 + hlen]).map_err(|e| format!("sesión dañada: {e}"))?;
+    let mut json = vec![0u8; hlen];
+    src.read_exact(&mut json).map_err(io)?;
+    let h: Header = serde_json::from_slice(&json).map_err(|e| format!("sesión dañada: {e}"))?;
     if h.version != VERSION {
         return Err(format!("versión de sesión {} no compatible con esta versión de LeonWave", h.version));
     }
-    if h.files.len() > MAX_FILES || h.tracks.len() > MAX_TRACKS || h.tracks.iter().map(|t| t.clips.len()).sum::<usize>() > MAX_CLIPS {
-        return Err("sesión dañada: demasiados elementos".into());
-    }
+    check_counts(&h).map_err(|e| format!("sesión dañada: {e}"))?;
     if !(20.0..=400.0).contains(&h.tempo) || !(1..=1024).contains(&h.bars) {
         return Err("sesión dañada: tempo o compases fuera de rango".into());
     }
@@ -358,40 +390,28 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
     }
 
     // El audio debe ocupar exactamente lo que dice la cabecera: ni más ni menos.
-    let audio = &bytes[8 + hlen..];
-    let mut need: u64 = 0;
     for f in &h.files {
         if !(8_000..=384_000).contains(&f.sample_rate) {
             return Err("sesión dañada: frecuencia de muestreo inválida".into());
         }
-        let ch = if f.stereo { 2 } else { 1 };
-        need = f.frames.checked_mul(ch * 4).and_then(|n| need.checked_add(n)).ok_or("sesión dañada: tamaño de audio inválido")?;
     }
-    if need != audio.len() as u64 {
+    if audio_bytes(&h).map_err(|e| format!("sesión dañada: {e}"))? != total - 8 - hlen as u64 {
         return Err("sesión dañada: el audio está incompleto o sobra".into());
     }
 
     let mut files: Vec<AudioFile> = vec![];
     let mut ids = HashSet::new();
-    let mut pos = 0usize;
     for f in &h.files {
         if !ids.insert(f.id) {
             return Err("sesión dañada: archivos con el mismo id".into());
         }
         let n = f.frames as usize;
-        let l = read_samples(&audio[pos..pos + n * 4]);
-        pos += n * 4;
-        let r = if f.stereo {
-            let r = read_samples(&audio[pos..pos + n * 4]);
-            pos += n * 4;
-            Some(r)
-        } else {
-            None
-        };
-        let mut af = AudioFile::new(f.id, &text(&f.name, "nombre de archivo")?, f.color, f.sample_rate, l, r);
+        let l = read_samples(src, n).map_err(io)?;
+        let r = if f.stereo { Some(read_samples(src, n).map_err(io)?) } else { None };
+        let mut af = AudioFile::new(f.id, &text(&f.name), f.color, f.sample_rate, l, r);
         af.dirty = f.dirty;
         for m in &f.markers {
-            af.markers.push(Marker { name: text(&m.name, "nombre de marcador")?, time: fin(m.time, "tiempo de marcador")?.max(0.0) });
+            af.markers.push(Marker { name: text(&m.name), time: fin(m.time, "tiempo de marcador")?.max(0.0) });
         }
         files.push(af);
     }
@@ -418,21 +438,18 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title, "título de clip")?, file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&c.fx_slots)? });
+            clips.push(Clip { id: c.id, title: text(&c.title), file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&c.fx_slots)? });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());
         }
-        tracks.push(Track { id: t.id, name: text(&t.name, "nombre de pista")?, color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)?, spatial: t.spatial.as_ref().map(super::spatial::persist::source_from_dto), route: super::project::Route { bus: t.bus, output: t.output, sends: t.sends.iter().map(|s| super::project::Send { bus: s.bus, level: s.level, pre: s.pre }).collect() } });
+        tracks.push(Track { id: t.id, name: text(&t.name), color: t.color, mute: t.mute, solo: t.solo, arm: t.arm, fx: t.fx, phase: t.phase, input: t.input.min(32), pan: t.pan.clamp(-100.0, 100.0), vol: t.vol.clamp(0.0, 1.0), clips, vol_env: Env::sanitize(&t.vol_env, 0.0, 1.0), pan_env: Env::sanitize(&t.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&t.fx_slots)?, spatial: t.spatial.as_ref().map(super::spatial::persist::source_from_dto), route: super::project::Route { bus: t.bus, output: t.output, sends: t.sends.iter().map(|s| super::project::Send { bus: s.bus, level: s.level, pre: s.pre }).collect() } });
     }
     // Ruteos de una sesión ajena: solo hacia buses reales y sin ciclos.
     super::project::sanitize_routes(&mut tracks);
 
     // Clips de video: datos externos, se validan igual que los de audio.
     let mut video_clips = vec![];
-    if h.video_clips.len() > MAX_VIDEO_CLIPS {
-        return Err("sesión dañada: demasiados clips de video".into());
-    }
     let mut vids = HashSet::new();
     for v in &h.video_clips {
         if !vids.insert(v.id) {
@@ -443,7 +460,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
         if start < 0.0 || offset < 0.0 || len <= 0.0 || src_len <= 0.0 || start > 86_400.0 || offset > 86_400.0 || len > src_len || src_len > 86_400.0 || !(1.0..=240.0).contains(&fps) || v.width == 0 || v.height == 0 || v.width > 8192 || v.height > 8192 || v.path.len() > 1024 {
             return Err(format!("sesión dañada: el clip de video «{}» tiene valores inválidos", v.title));
         }
-        video_clips.push(VideoClip { id: v.id, title: text(&v.title, "título de video")?, path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec, "códec")?, audio_clip: v.audio_clip, lane: v.lane.min(MAX_VIDEO_LANES - 1), group: v.group });
+        video_clips.push(VideoClip { id: v.id, title: text(&v.title), path: v.path.clone(), start, offset, len, src_len, fps, width: v.width, height: v.height, codec: text(&v.codec), audio_clip: v.audio_clip, lane: v.lane.min(MAX_VIDEO_LANES - 1), group: v.group });
     }
 
     // Sesiones anteriores a los grupos: el video y su audio enlazado quedan agrupados.
@@ -458,7 +475,7 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
     }
 
     Ok(Project {
-        session_name: text(&h.session_name, "nombre de sesión")?,
+        session_name: text(&h.session_name),
         files,
         tracks,
         master_vol: h.master_vol.clamp(0.0, 1.0),
@@ -480,15 +497,20 @@ pub fn parse(bytes: &[u8]) -> Result<Project, String> {
 }
 
 /// Muestras f32 LE; un valor no finito (archivo corrupto) se vuelve silencio.
-fn read_samples(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| {
+fn read_samples(src: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(n);
+    let mut buf = vec![0u8; 64 * 1024];
+    while out.len() < n {
+        let part = &mut buf[..((n - out.len()) * 4).min(64 * 1024)];
+        src.read_exact(part)?;
+        out.extend(part.chunks_exact(4).map(|c| {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             if v.is_finite() {
                 v
             } else {
                 0.0
             }
-        })
-        .collect()
+        }));
+    }
+    Ok(out)
 }

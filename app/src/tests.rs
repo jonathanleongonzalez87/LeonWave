@@ -784,6 +784,72 @@ fn sesion_limita_ganancias_absurdas() {
     assert_eq!(q.tracks[0].clips[0].gain, 16.0);
 }
 
+/// Issue #148: un archivo de sesión de más de 1 GB, construido sin tener el audio en memoria
+/// (la cabecera declara las muestras y el archivo se estira con ceros).
+fn sesion_estirada(name: &str, frames: u64) -> std::path::PathBuf {
+    let mut p = Project::empty();
+    p.files.push(crate::core::project::AudioFile::new(1, "largo", [1, 2, 3], 48_000, vec![0.0; 4], Some(vec![0.0; 4])));
+    let path = tmp_path(name);
+    crate::core::session::save(&path, &p).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let hlen = u32::from_le_bytes([good[4], good[5], good[6], good[7]]) as usize;
+    let header = String::from_utf8(good[8..8 + hlen].to_vec()).unwrap().replace("\"frames\":4,", &format!("\"frames\":{frames},"));
+    let mut v = b"LWX1".to_vec();
+    v.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    v.extend_from_slice(header.as_bytes());
+    std::fs::write(&path, &v).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(v.len() as u64 + frames * 8).unwrap();
+    path
+}
+
+#[test]
+#[ignore = "usa ~1,2 GB de memoria y de disco: cargo test sesion_de_mas_de_1_gb -- --ignored"]
+fn sesion_de_mas_de_1_gb_se_abre() {
+    let frames = 150_000_000; // 52 min estéreo a 48 kHz
+    let path = sesion_estirada("mas_de_1gb.lwx", frames);
+    let res = crate::core::session::load(&path).map(|q| q.files[0].len());
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(res, Ok(frames as usize));
+}
+
+#[test]
+fn sesion_todo_lo_que_cabe_en_el_programa_se_puede_abrir() {
+    // El tope de apertura cubre el audio que el programa deja cargar, en estéreo f32.
+    assert!(crate::core::session::MAX_FILE_BYTES >= crate::core::audio_io::PROJECT_FRAMES_BUDGET as u64 * 8);
+}
+
+#[test]
+fn sesion_que_no_se_podria_abrir_no_se_guarda() {
+    let path = tmp_path("no_abre.lwx");
+    let ok = small_project();
+    crate::core::session::save(&path, &ok).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    // Demasiadas pistas, y una cabecera más grande que el tope.
+    let mut pistas = ok.clone();
+    while pistas.tracks.len() <= 1024 {
+        let mut t = pistas.tracks[0].clone();
+        t.id = pistas.alloc_id();
+        t.clips.clear();
+        pistas.tracks.push(t);
+    }
+    let mut cabecera = ok.clone();
+    cabecera.ext.insert("addon.demo".into(), json!("x".repeat(9 * 1024 * 1024)));
+    for p in [&pistas, &cabecera] {
+        assert!(crate::core::session::save(&path, p).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "se pisó la sesión anterior");
+    }
+}
+
+#[test]
+fn sesion_con_nombre_larguisimo_se_abre_recortado() {
+    let mut p = small_project();
+    p.tracks[0].name = "ñ".repeat(300);
+    let path = tmp_path("nombre_largo.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let q = crate::core::session::load(&path).unwrap();
+    assert_eq!(q.tracks[0].name, "ñ".repeat(256));
+}
+
 // ---------------------------------------------------------------------------
 // Formatos de audio
 // ---------------------------------------------------------------------------
