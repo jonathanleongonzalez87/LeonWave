@@ -19,6 +19,7 @@ use crate::core::events::{Event, EventLog, LogKind};
 use crate::core::history::History;
 use crate::core::meters::Meters;
 use crate::core::project::{Project, SESSION_RATE};
+use crate::core::autosave;
 use crate::core::registry::Registry;
 use crate::editors::timeline::{self, TimeMap};
 use crate::theme::{self, Icon};
@@ -56,6 +57,15 @@ pub struct LeonWaveApp {
     dyn_input: Option<crate::core::dyninput::DynInput>,
     /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
     rec_file: Option<u32>,
+    /// Autoguardado (Issue #152); `None` en capturas de pantalla o si no se pudo crear.
+    autosave: Option<autosave::Autosave>,
+    /// Muestras de la toma de Multipista ya copiadas al autoguardado.
+    take_saved: usize,
+    /// Trabajo sin guardar de ejecuciones anteriores, a la espera de respuesta.
+    orphans: Vec<autosave::Orphan>,
+    /// Momento de la última copia y estado del proyecto que se copió.
+    autosave_at: f64,
+    autosave_sig: u64,
     /// Cuenta previa: 0 = no, 1 = sonando, 2 = terminada; y cuándo toca el próximo clic.
     count_state: u8,
     /// Punch: 0 = libre, 1 = reproduciendo hasta el punto de entrada, 2 = grabando dentro del rango.
@@ -207,6 +217,11 @@ impl LeonWaveApp {
             recorder: None,
             dyn_input: None,
             rec_file: None,
+            autosave: None,
+            take_saved: 0,
+            orphans: vec![],
+            autosave_at: 0.0,
+            autosave_sig: 0,
             count_state: 0,
             punch_state: 0,
             count_next: 0.0,
@@ -241,6 +256,9 @@ impl LeonWaveApp {
             title: String::new(),
         };
         app.ctx.selected_track = app.project.tracks.first().map(|t| t.id);
+        if persist {
+            app.init_autosave();
+        }
         if empty {
             app.replace_session(Project::empty(), None);
         }
@@ -1019,6 +1037,10 @@ impl LeonWaveApp {
                         self.ctx.playing = false;
                     }
                     self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
+                    self.take_saved = 0;
+                    if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_start(r.rate)) {
+                        self.log.push(LogKind::Warn, format!("La grabación no tiene copia de seguridad: {e}"));
+                    }
                     self.ctx.rec_wave = Some(r.wave());
                     self.ctx.rec_rate = r.rate;
                     self.recorder = Some(r);
@@ -1039,6 +1061,9 @@ impl LeonWaveApp {
             if let (Some(id), true) = (self.rec_file, now - self.rec_flush > 0.015) {
                 self.rec_flush = now;
                 let (l, rr) = r.drain();
+                if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_push(&l, &rr)) {
+                    self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
+                }
                 let room = crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames());
                 if l.len() > room {
                     low_mem = true;
@@ -1049,6 +1074,16 @@ impl LeonWaveApp {
                         f.append(&l, &rr);
                     }
                     self.ctx.playhead = f.duration();
+                }
+            }
+            // Multipista: la toma sigue en memoria hasta el final; se va copiando lo nuevo.
+            if self.rec_file.is_none() {
+                if let Some(a) = self.autosave.as_mut() {
+                    let (l, rr) = r.copy_from(self.take_saved);
+                    self.take_saved += l.len();
+                    if let Err(e) = a.take_push(&l, &rr) {
+                        self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
+                    }
                 }
             }
             if self.punch_state == 2 && self.ctx.punch_end.map(|e| self.ctx.playhead >= e).unwrap_or(false) {
@@ -1070,6 +1105,11 @@ impl LeonWaveApp {
             if let (Some(r), Some(id)) = (self.recorder.take(), self.rec_file.take()) {
                 // Edición de Onda: lo que quedaba va al archivo y termina la grabación.
                 let take = r.finish();
+                if let Some(a) = self.autosave.as_mut() {
+                    let _ = a.take_push(&take.l, &take.r);
+                    a.take_end();
+                }
+                self.autosave_at = f64::NEG_INFINITY;
                 self.ctx.rec_info = None;
                 self.ctx.rec_wave = None;
                 if let Some(f) = self.project.file_mut(id) {
@@ -1082,6 +1122,11 @@ impl LeonWaveApp {
                 }
             } else if let Some(r) = self.recorder.take() {
                 self.ctx.take = Some(r.finish());
+                if let (Some(a), Some(t)) = (self.autosave.as_mut(), self.ctx.take.as_ref()) {
+                    let _ = a.take_push(t.l.get(self.take_saved..).unwrap_or_default(), t.r.get(self.take_saved..).unwrap_or_default());
+                    a.take_end();
+                }
+                self.autosave_at = f64::NEG_INFINITY;
                 self.ctx.rec_info = None;
                 self.ctx.rec_wave = None;
                 self.ctx.playing = false;
@@ -1170,7 +1215,149 @@ impl LeonWaveApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
+    fn init_autosave(&mut self) {
+        let dir = autosave::default_dir();
+        for line in autosave::purge(&dir, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), false) {
+            self.log.push(LogKind::Info, line);
+        }
+        self.orphans = autosave::orphans(&dir);
+        match autosave::Autosave::start(dir) {
+            Ok(a) => self.autosave = Some(a),
+            Err(e) => self.log.push(LogKind::Warn, e),
+        }
+    }
+
+    fn retire_autosave(&mut self) {
+        self.autosave_sig = 0;
+        if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.retire()) {
+            self.log.push(LogKind::Warn, e);
+        }
+    }
+
+    /// Cambia con cualquier edición de la sesión o de un archivo de audio.
+    fn work_signature(&self) -> u64 {
+        self.project.files.iter().fold(self.edits.wrapping_add(1), |h, f| h.wrapping_mul(1_000_003).wrapping_add(f.version))
+    }
+
+    /// Copia periódica en otro hilo. No mientras se graba: la toma se escribe aparte.
+    fn autosave_tick(&mut self, ctx: &egui::Context, now: f64) {
+        if self.autosave.is_none() {
+            return;
+        }
+        if let Some(Err(e)) = self.autosave.as_mut().and_then(|a| a.poll()) {
+            self.autosave_sig = 0;
+            self.log.push(LogKind::Warn, format!("No se pudo autoguardar: {e}"));
+            self.toast(format!("No se pudo autoguardar: {e}"), now);
+        }
+        if self.recorder.is_some() {
+            return;
+        }
+        if !self.unsaved() {
+            // Todo quedó guardado: la copia automática sobra y no debe ofrecerse como recuperación.
+            if self.autosave.as_ref().is_some_and(|a| a.has_copy()) {
+                self.retire_autosave();
+            }
+            return;
+        }
+        let wait = autosave::INTERVAL_SECS - (now - self.autosave_at);
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        let sig = self.work_signature();
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(autosave::INTERVAL_SECS));
+        if sig == self.autosave_sig {
+            return;
+        }
+        let mut copy = self.project.clone();
+        if let Ok(v) = serde_json::to_value(workspaces::SavedWorkspaces { active: self.active_ws, list: self.workspaces.clone() }) {
+            copy.ext.insert(LAYOUT_KEY.into(), v);
+        }
+        if self.autosave.as_mut().is_some_and(|a| a.request(copy)) {
+            self.autosave_at = now;
+            self.autosave_sig = sig;
+        }
+    }
+
+    fn recovery_dialog(&mut self, ctx: &egui::Context, now: f64) {
+        if self.splash.is_some() || self.pending.is_some() {
+            return;
+        }
+        let Some(o) = self.orphans.first().cloned() else { return };
+        let mins = o.modified.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
+        let (mut recover, mut discard, mut later) = (false, false, false);
+        egui::Window::new("Recuperar trabajo sin guardar").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("LeonWave se cerró sin guardar.");
+            ui.label(format!("Última copia automática: hace {mins} min."));
+            if !o.takes.is_empty() {
+                ui.label(format!("Incluye {} grabación(es) en curso.", o.takes.len()));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                recover = ui.button("Recuperar").clicked();
+                discard = ui.button("Descartar").clicked();
+                later = ui.button("Más tarde").clicked();
+            });
+        });
+        let dir = autosave::default_dir();
+        if later {
+            self.orphans.remove(0);
+        } else if discard {
+            self.orphans.remove(0);
+            if let Err(e) = autosave::discard(&dir, &o) {
+                self.toast(e, now);
+            }
+        } else if recover {
+            self.orphans.remove(0);
+            // Lo que ya haya sin guardar en esta ejecución (sesión, archivos o grabación) no se pisa.
+            if self.unsaved() || self.ctx.recording || self.recorder.is_some() {
+                self.orphans.insert(0, o);
+                self.toast("Guarda primero los cambios de la sesión actual", now);
+                return;
+            }
+            match autosave::load_orphan(&o) {
+                Ok(mut project) => {
+                    let name = project.session_name.trim_end_matches(".lwx").to_string();
+                    project.session_name = format!("{name} (recuperada).lwx");
+                    let layout = project.ext.get(LAYOUT_KEY).cloned();
+                    // Sin ruta: al guardar se pregunta dónde, nunca se pisa el original.
+                    self.replace_session(project, None);
+                    if let Some(v) = layout {
+                        self.restore_layout(v);
+                    }
+                    self.edits = 1;
+                    // La copia vieja se retira recién cuando hay una nueva.
+                    let copy = self.project.clone();
+                    let saved = self.autosave.as_mut().is_some_and(|a| {
+                        a.request(copy);
+                        while a.busy() {
+                            if let Some(r) = a.poll() {
+                                return r.is_ok();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        false
+                    });
+                    if saved {
+                        if let Err(e) = autosave::discard(&dir, &o) {
+                            self.log.push(LogKind::Warn, e);
+                        }
+                    }
+                    self.log.push(LogKind::Info, "Trabajo recuperado del autoguardado");
+                    self.toast("Trabajo recuperado. Guarda la sesión para conservarlo", now);
+                }
+                Err(e) => {
+                    // Se deja donde está: se volverá a ofrecer.
+                    self.log.push(LogKind::Error, format!("No se pudo recuperar: {e}"));
+                    self.toast(format!("No se pudo recuperar: {e}"), now);
+                }
+            }
+        }
+    }
+
     fn replace_session(&mut self, project: Project, path: Option<PathBuf>) {
+        // Se llega acá con los cambios ya guardados o descartados por el usuario.
+        self.retire_autosave();
         // Un video a medio importar pertenece a la sesión anterior.
         self.ctx.video_import.cancel_all();
         self.ctx.playing = false;
@@ -2274,6 +2461,16 @@ impl Project {
 }
 
 impl eframe::App for LeonWaveApp {
+    /// Cierre normal: lo pendiente ya se guardó o el usuario eligió no guardarlo.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(a) = self.autosave.take() {
+            // Cerrar en plena grabación deja la toma para recuperarla al volver a abrir.
+            if self.recorder.is_none() {
+                let _ = a.close();
+            }
+        }
+    }
+
     /// Con --screenshot el puntero real no cuenta: sin globos de ayuda ni lecturas de hover en
     /// la captura, aunque el ratón quede encima de la ventana.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -2449,6 +2646,8 @@ impl eframe::App for LeonWaveApp {
         }
         self.handle_leftover_drops(ctx, now);
         self.pending_dialog(ctx, now);
+        self.recovery_dialog(ctx, now);
+        self.autosave_tick(ctx, now);
         self.overwrite_dialog(ctx, now);
         self.drop_dialog(ctx, now);
         let (label, dirty) = if self.ctx.mode == EditMode::Destructive {

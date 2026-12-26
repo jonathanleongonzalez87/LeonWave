@@ -75,6 +75,10 @@ impl Recorder {
     pub fn drain(&self) -> (Vec<f32>, Vec<f32>) {
         self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default()
     }
+    /// Copia de lo capturado desde la muestra `from`, sin quitarlo.
+    pub fn copy_from(&self, from: usize) -> (Vec<f32>, Vec<f32>) {
+        self.shared.data.lock().map(|d| (d.0.get(from..).unwrap_or_default().to_vec(), d.1.get(from..).unwrap_or_default().to_vec())).unwrap_or_default()
+    }
     /// Resumen de onda compartido con la interfaz.
     pub fn wave(&self) -> Arc<Mutex<Vec<(f32, f32)>>> {
         self.shared.wave.clone()
