@@ -53,7 +53,6 @@ impl Samples {
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
     }
-    #[cfg(test)]
     pub fn on_disk(&self) -> bool {
         matches!(*self.0, Data::Disk(_))
     }
@@ -133,10 +132,28 @@ impl SampleWriter {
         Self { limit, mem: vec![], disk: None, len: 0, error: None }
     }
 
-    /// Reserva si `n` entra en memoria.
+    /// Se esperan `n` muestras: se reserva en memoria, o el espacio en disco de una vez para que la
+    /// falta de lugar se sepa al empezar.
     pub fn expect(&mut self, n: usize) {
         if n <= self.limit {
             self.mem.reserve_exact(n);
+        } else if self.len == 0 && self.disk.is_none() {
+            self.spill();
+            if let Some(Err(e)) = self.disk.as_ref().map(|w| w.get_ref().set_len(n as u64 * 4)) {
+                self.fail(e);
+            }
+        }
+    }
+
+    fn fail(&mut self, e: std::io::Error) {
+        self.error.get_or_insert(e);
+    }
+
+    /// Error de disco pendiente: quien escribe mucho lo consulta por bloques para cortar pronto.
+    pub fn check(&self) -> Result<(), String> {
+        match &self.error {
+            Some(e) => Err(format!("no se pudo guardar la copia de trabajo en disco: {e}")),
+            None => Ok(()),
         }
     }
 
@@ -147,6 +164,9 @@ impl SampleWriter {
     #[inline]
     pub fn push(&mut self, v: f32) {
         self.len += 1;
+        if self.error.is_some() {
+            return;
+        }
         match &mut self.disk {
             None => {
                 self.mem.push(v);
@@ -156,7 +176,7 @@ impl SampleWriter {
             }
             Some(w) => {
                 if let Err(e) = w.write_all(&v.to_ne_bytes()) {
-                    self.error.get_or_insert(e);
+                    self.fail(e);
                 }
             }
         }
@@ -177,19 +197,17 @@ impl SampleWriter {
                 self.mem = vec![];
             }
             Err(e) => {
-                // Sin disco se sigue en memoria; el error se informa al terminar.
-                self.error.get_or_insert(e);
-                self.limit = usize::MAX;
+                // Sin disco no se sigue en memoria: podría agotarla y cerrar el programa.
+                self.mem = vec![];
+                self.fail(e);
             }
         }
     }
 
     /// Entrega las primeras `keep` muestras (o todas si hay menos).
     pub fn finish(self, keep: usize) -> Result<Samples, String> {
+        self.check()?;
         let io = |e: std::io::Error| format!("no se pudo guardar la copia de trabajo en disco: {e}");
-        if let Some(e) = self.error {
-            return Err(io(e));
-        }
         let keep = keep.min(self.len);
         match self.disk {
             None => {
@@ -221,6 +239,15 @@ mod tests {
         let other = s.clone();
         s.make_mut()[0] = 7.0;
         assert!(!s.on_disk() && s[0] == 7.0 && other[0] == 0.0 && other.on_disk());
+    }
+
+    #[test]
+    fn el_espacio_reservado_se_recorta_al_largo_real() {
+        let mut w = SampleWriter::with_limit(10);
+        w.expect(10_000);
+        (0..50).for_each(|i| w.push(i as f32));
+        let s = w.finish(usize::MAX).unwrap();
+        assert!(s.on_disk() && s.len() == 50 && s[49] == 49.0);
     }
 
     #[test]

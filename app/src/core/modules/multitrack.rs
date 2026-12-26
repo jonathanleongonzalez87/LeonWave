@@ -102,7 +102,7 @@ impl Addon for MultitrackModule {
             if take.l.len() < (take.rate as usize / 20) {
                 return Err("La toma es demasiado corta; se descartó".into());
             }
-            if take.l.len() > audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(cx.project.loaded_frames()) {
+            if take.l.len() > audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
                 return Err("No hay memoria suficiente en la sesión para la toma".into());
             }
             if cx.project.files.len() >= 4096 {

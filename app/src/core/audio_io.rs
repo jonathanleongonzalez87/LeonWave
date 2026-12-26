@@ -27,6 +27,12 @@ pub const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_FRAMES: usize = 691_200_000;
 /// Tope de audio en total en la sesión (8 h a 48 kHz).
 pub const PROJECT_FRAMES_BUDGET: usize = 2 * MAX_FRAMES;
+/// Más largo que esto (≈ 41 min a 48 kHz) un archivo se puede reproducir y montar, pero todavía no
+/// editar, procesar ni exportar: esas operaciones lo copiarían entero a memoria.
+pub const LONG_FRAMES: usize = 120_000_000;
+pub const LONG_MSG: &str = "Este audio pasa de 41 minutos: por ahora solo se puede reproducir y montar en la Multipista";
+/// Tope del audio que se produce o queda en memoria (grabaciones, Kratos, ediciones): ≈ 2,4 GB.
+pub const MEMORY_FRAMES_BUDGET: usize = 300_000_000;
 /// Hasta este tamaño un WAV se lee entero con el lector propio; más grande, por partes.
 const WAV_IN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Bitrate del MP3 que guarda el programa (kbps, constante).
@@ -175,6 +181,9 @@ fn decode(path: &Path, max_secs: Option<f64>) -> Result<Decoded, String> {
                 break;
             }
         };
+        // Disco lleno: se corta ya, sin seguir decodificando.
+        l.check()?;
+        r.check()?;
         if packet.track_id() != track_id {
             continue;
         }

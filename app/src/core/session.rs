@@ -506,6 +506,7 @@ fn read_samples(src: &mut impl Read, n: usize) -> Result<Samples, String> {
     while out.len() < n {
         let part = &mut buf[..((n - out.len()) * 4).min(64 * 1024)];
         src.read_exact(part).map_err(io)?;
+        out.check()?;
         for c in part.chunks_exact(4) {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             out.push(if v.is_finite() { v } else { 0.0 });

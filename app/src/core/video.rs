@@ -4,6 +4,7 @@
 //! el proceso hijo, no la aplicación. Los cuadros llegan como RGBA crudo por una tubería y se
 //! muestran en una textura; el reloj maestro es el audio (el cabezal), no el video.
 
+use super::samples::{SampleWriter, Samples};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -210,12 +211,12 @@ pub struct Frame {
 
 /// Extrae el audio de un video como estéreo f32 a `rate` Hz, con ffmpeg externo.
 /// Límites: tamaño según la duración declarada (más un margen) y tiempo máximo proporcional.
-pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize) -> Result<(Vec<f32>, Vec<f32>), String> {
+pub fn extract_audio(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize) -> Result<(Samples, Samples), String> {
     extract_audio_ex(tools, path, duration, rate, budget_frames, &AtomicBool::new(false), &Arc::new(AtomicUsize::new(0)))
 }
 
 /// Como `extract_audio`, con cancelación (mata ffmpeg) y progreso (cuadros de audio leídos).
-pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize, cancel: &AtomicBool, progress: &Arc<AtomicUsize>) -> Result<(Vec<f32>, Vec<f32>), String> {
+pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, budget_frames: usize, cancel: &AtomicBool, progress: &Arc<AtomicUsize>) -> Result<(Samples, Samples), String> {
     let path = validate_path(path)?;
     // Tope por duración declarada y por la memoria que le queda al proyecto: se aplica mientras se lee.
     let max_frames = ((((duration + 2.0) * rate as f64) as u64) as usize).min(budget_frames);
@@ -230,7 +231,7 @@ pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, bu
     // Se lee en bloques y se deentrelaza directo a L/R: no hay búfer intermedio del tamaño total.
     let prog = progress.clone();
     let reader = std::thread::spawn(move || {
-        let (mut l, mut r): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        let (mut l, mut r) = (SampleWriter::default(), SampleWriter::default());
         let mut chunk = vec![0u8; 64 * 1024];
         let mut carry = 0usize;
         while l.len() < max_frames {
@@ -240,7 +241,7 @@ pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, bu
             };
             let total = carry + n;
             let whole = total / 8 * 8;
-            if l.try_reserve(whole / 8).is_err() || r.try_reserve(whole / 8).is_err() {
+            if l.check().is_err() || r.check().is_err() {
                 break;
             }
             for f in chunk[..whole].chunks_exact(8) {
@@ -256,7 +257,7 @@ pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, bu
             carry = total - whole;
             prog.store(l.len(), Ordering::Relaxed);
         }
-        (l, r)
+        Ok::<_, String>((l.finish(usize::MAX)?, r.finish(usize::MAX)?))
     });
     let limit = Duration::from_secs_f64((duration * 1.5 + 30.0).clamp(30.0, 600.0));
     let start = Instant::now();
@@ -269,7 +270,7 @@ pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, bu
         }
         match child.try_wait() {
             Ok(Some(st)) => {
-                let (l, r) = reader.join().unwrap_or_default();
+                let (l, r) = reader.join().map_err(|_| "falló la lectura del audio del video".to_string())??;
                 if !st.success() && l.is_empty() {
                     return Err("ffmpeg no pudo extraer el audio".into());
                 }

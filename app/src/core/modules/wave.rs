@@ -22,6 +22,9 @@ fn target<'a>(cx: &'a mut OpCx, a: &Value) -> Result<(&'a mut AudioFile, usize, 
     let st = f(a, "start").unwrap_or(cs);
     let en = f(a, "end").unwrap_or(ce);
     let file = cx.project.file_mut(id).ok_or("no hay un archivo activo")?;
+    if file.is_long() {
+        return Err(crate::core::audio_io::LONG_MSG.into());
+    }
     let (s0, e0, has) = dsp::range_or_all(file, st, en);
     Ok((file, s0, e0, has))
 }

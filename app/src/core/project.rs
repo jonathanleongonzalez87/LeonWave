@@ -55,6 +55,9 @@ impl AudioFile {
     pub fn len(&self) -> usize {
         self.l.len()
     }
+    pub fn is_long(&self) -> bool {
+        self.len() > super::audio_io::LONG_FRAMES
+    }
     pub fn duration(&self) -> f64 {
         self.len() as f64 / self.sample_rate as f64
     }
@@ -441,6 +444,10 @@ impl Project {
     /// Muestras por canal cargadas en memoria (para el tope de memoria al abrir audio).
     pub fn loaded_frames(&self) -> usize {
         self.files.iter().map(|f| f.len()).sum()
+    }
+    /// Muestras por canal que ocupan memoria (sin contar las copias de trabajo en disco).
+    pub fn memory_frames(&self) -> usize {
+        self.files.iter().filter(|f| !f.l.on_disk()).map(|f| f.len()).sum()
     }
     /// Clip de video que se ve en el instante `t` de la sesión (el de arriba si se solapan).
     pub fn video_clip_at(&self, t: f64) -> Option<&VideoClip> {

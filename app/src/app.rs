@@ -1064,7 +1064,7 @@ impl LeonWaveApp {
                 if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_push(&l, &rr)) {
                     self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
                 }
-                let room = crate::core::audio_io::PROJECT_FRAMES_BUDGET.saturating_sub(self.project.loaded_frames());
+                let room = crate::core::audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(self.project.memory_frames());
                 if l.len() > room {
                     low_mem = true;
                     self.ctx.recording = false;
@@ -1267,6 +1267,14 @@ impl LeonWaveApp {
         let sig = self.work_signature();
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(autosave::INTERVAL_SECS));
         if sig == self.autosave_sig {
+            return;
+        }
+        // La copia incrusta el audio: con archivos muy largos llenaría el disco cada minuto.
+        if self.project.files.iter().any(|f| f.is_long()) || self.project.loaded_frames() > crate::core::audio_io::MEMORY_FRAMES_BUDGET {
+            let msg = "Sin autoguardado: la sesión tiene demasiado audio. Guarda a mano con Ctrl+S";
+            self.log.push(LogKind::Warn, msg.to_string());
+            self.toast(msg, now);
+            self.autosave_sig = sig;
             return;
         }
         let mut copy = self.project.clone();
@@ -1480,6 +1488,10 @@ impl LeonWaveApp {
     fn export(&mut self, now: f64) {
         let (name, sr, l, r) = if self.ctx.mode == EditMode::Destructive {
             let Some(f) = self.project.file(self.ctx.active_file) else { return };
+            if f.is_long() {
+                self.toast(crate::core::audio_io::LONG_MSG, now);
+                return;
+            }
             let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
             // El mismo bus master que se oye al reproducir.
             let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
@@ -1565,6 +1577,10 @@ impl LeonWaveApp {
 
     fn write_file(&mut self, id: u32, path: PathBuf, now: f64) -> bool {
         let Some(f) = self.project.file(id) else { return false };
+        if f.is_long() {
+            self.toast(crate::core::audio_io::LONG_MSG, now);
+            return false;
+        }
         let (sr, stereo, version, l, r) = (f.sample_rate, f.stereo, f.version, f.l.clone(), f.r.clone());
         match crate::core::audio_io::write(&path, sr, &l, &r, stereo) {
             Ok(fmt) => {
@@ -1696,7 +1712,8 @@ impl LeonWaveApp {
                 self.last_play_file_version = f.version;
                 self.last_play_fx = self.project.fx_slots.clone();
                 let gain = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
-                if !crate::core::fx::chain_active(&self.project.fx_slots) {
+                // Un audio muy largo suena sin efectos: procesarlo lo copiaría entero a memoria.
+                if f.is_long() || !crate::core::fx::chain_active(&self.project.fx_slots) {
                     self.ctx.fx_report = None;
                     return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain, kernel: None });
                 }
