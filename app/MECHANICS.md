@@ -1,40 +1,39 @@
 # LeonWave — hoja de mecánicas
 
-Valores que usa el código, con su origen. El ejecutable principal del original
-(`Audition.exe`) está comprimido con UPX y Ghidra no pudo abrirlo, así que su lógica
-interna no es legible en estático. Los efectos del original, en cambio, son plugins
-separados (`*.xfm`) sin comprimir: de ahí salen las fórmulas de amplitud.
+Valores que usa el código, con su origen. El «software de referencia» es un editor de
+audio profesional comercial: su programa principal está comprimido y no se pudo analizar,
+pero sus efectos son plugins separados sin comprimir, y de ahí salen las fórmulas de amplitud.
 Todo lo marcado **estimado** se buscó en el código y no apareció.
 
-## Contrato de plugins del original (base de la API de addons)
+## Forma de los plugins del software de referencia (base de la API de addons)
 | Hecho | Origen |
 |---|---|
-| Cada efecto es una DLL con 5 entradas: `QueryXfm`, `XfmInit`, `XfmSetup`, `XfmDo`, `XfmDestroy` | exports de `Normal.xfm` |
-| `QueryXfm` llena categoría ("Amplitude"), nombre ("Normalize") y firma de parámetros ("iiddi") | `QueryXfm` 0x23012b0 |
-| `XfmInit` fija valores por defecto: objetivo 1.0 (100 %), "L/R por igual" activo | `XfmInit` 0x2301360 |
+| Cada efecto es una biblioteca con 5 entradas: consultar, iniciar, configurar, procesar y liberar | exportaciones de su plugin de amplitud |
+| La consulta llena categoría ("Amplitude"), nombre ("Normalize") y firma de parámetros ("iiddi") | entrada de consulta, 0x23012b0 |
+| El inicio fija valores por defecto: objetivo 1.0 (100 %), "L/R por igual" activo | entrada de inicio, 0x2301360 |
 
-LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` ≈ XfmDo,
-`unregister()` ≈ XfmDestroy (ver `src/api/mod.rs`).
+LeonWave: `manifest()` ≈ consultar, `register()` ≈ iniciar + configurar, `exec` ≈ procesar,
+`unregister()` ≈ liberar (ver `src/api/mod.rs`).
 
 ## Amplitud
 | Valor | Número | Origen |
 |---|---|---|
-| dB → lineal | `exp(dB · ln10/20)`, ln10/20 = 0.1151292546 | constante en 0x23030c0 de `Normal.xfm` |
-| Normalizar: pico mínimo | 1e-6 | 0x2303110 (`Normal.xfm`) |
-| Normalizar: no hace nada si \|ganancia−1\| < | 1e-5 | 0x2303108 (`Normal.xfm`) |
-| Normalizar: % → fracción | × 0.01 | 0x2303118 (`Normal.xfm`) |
-| Normalizar: bloque de proceso | 65 536 muestras (0x10000) | `XfmDo` 0x2301a70 |
-| Normalizar: ambos canales con la misma ganancia | sí | `XfmInit` 0x2301360 (+0x16 = 1) |
-| Normalizar: objetivo por defecto en LeonWave | −1.0 dBFS | diseño HTML del usuario (el original usa 100 % = 0 dBFS) |
-| Fundido de entrada | lineal 0 % → 100 % | preset "Fade In,3,0,0,100,100" en `Amplify.xfm` |
-| Fundido de salida | lineal 100 % → 0 % | preset "Fade Out,3,100,100,0,0" en `Amplify.xfm` |
-| Amplificar por defecto | +3 dB = 141.254 % | preset "3dB Boost" en `Amplify.xfm` |
-| Paneo | potencia constante, −3 dB al centro (70.79 %) | inferido del preset "Pan Left 3dB" = 70.7946 % en `Amplify.xfm` (**estimado** como ley del mezclador) |
+| dB → lineal | `exp(dB · ln10/20)`, ln10/20 = 0.1151292546 | constante en 0x23030c0 del plugin de normalizar |
+| Normalizar: pico mínimo | 1e-6 | 0x2303110 (plugin de normalizar) |
+| Normalizar: no hace nada si \|ganancia−1\| < | 1e-5 | 0x2303108 (plugin de normalizar) |
+| Normalizar: % → fracción | × 0.01 | 0x2303118 (plugin de normalizar) |
+| Normalizar: bloque de proceso | 65 536 muestras (0x10000) | entrada de proceso, 0x2301a70 |
+| Normalizar: ambos canales con la misma ganancia | sí | entrada de inicio, 0x2301360 (+0x16 = 1) |
+| Normalizar: objetivo por defecto en LeonWave | −1.0 dBFS | diseño HTML del usuario (el software de referencia usa 100 % = 0 dBFS) |
+| Fundido de entrada | lineal 0 % → 100 % | preset "Fade In,3,0,0,100,100" del plugin de amplificar |
+| Fundido de salida | lineal 100 % → 0 % | preset "Fade Out,3,100,100,0,0" del plugin de amplificar |
+| Amplificar por defecto | +3 dB = 141.254 % | preset "3dB Boost" del plugin de amplificar |
+| Paneo | potencia constante, −3 dB al centro (70.79 %) | inferido del preset "Pan Left 3dB" = 70.7946 % del plugin de amplificar (**estimado** como ley del mezclador) |
 
 ## Mezcla y multipista
 | Valor | Número | Origen |
 |---|---|---|
-| Ley del fader | ganancia = (pos/0.8)³; 0.8 = 0 dB; tope ≈ +5.8 dB | **estimado** (el ejecutable está comprimido) |
+| Ley del fader | ganancia = (pos/0.8)³; 0.8 = 0 dB; tope ≈ +5.8 dB | **estimado** (el programa principal de referencia está comprimido) |
 | Escala de vúmetros | −48 … +6 dB | diseño HTML (escala del master) |
 | Caída de vúmetros | 24 dB/s | **estimado** |
 | Tempo / compases de la sesión demo | 92 BPM, 16 compases (41.74 s) | diseño HTML |
@@ -54,7 +53,7 @@ LeonWave: `manifest()` ≈ QueryXfm, `register()` ≈ XfmInit+XfmSetup, `exec` �
 | Caché de picos | bloques de 256 muestras | **estimado** |
 | FFT del espectro | 1024 por defecto (512/1024/2048), ventana de Hann | **estimado** |
 | Colores del espectrograma | >0.45 naranja, >0.2 bronce, >0.05 bronce oscuro | HTML `drawSpectrumView` |
-| Generador de tonos | 440 Hz, −6 dB, 2 s | **estimado** (inspirado en `Tones.xfm`) |
+| Generador de tonos | 440 Hz, −6 dB, 2 s | **estimado** (inspirado en su generador de tonos) |
 | Atajos | Espacio reproducir, Ctrl+Z / Ctrl+Shift+Z, T/V/R herramientas, S ajuste, L bucle, Shift+R grabar, M marcador, Supr borrar, Ctrl+K dividir, Ctrl+1…6 salas, Ctrl+Espacio maximizar | HTML (Espacio, T, V, R, S, L, Shift+R); resto **estimado** |
 
 ## Bastidor de efectos (Issue #4)

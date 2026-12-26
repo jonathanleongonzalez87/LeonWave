@@ -165,7 +165,7 @@ pub fn playhead(p: &egui::Painter, r: Rect, x: f32) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Navegación estilo Vegas Pro (Issue #61): barras con flechas, zoom y botones
+// Navegación como en un editor de video profesional (Issue #61): barras con flechas, zoom y botones
 // ---------------------------------------------------------------------------------------------
 
 pub const VZOOM_MIN: f32 = 0.7;
@@ -225,7 +225,7 @@ pub fn hbar(ui: &mut egui::Ui, r: Rect, view: &mut AreaView, total: f64, id: egu
     let x0 = track.min.x + (view.scroll / total) as f32 * track.width();
     let w = ((vis / total) as f32 * track.width()).max(18.0);
     let thumb = Rect::from_min_max(pos2(x0, track.min.y + 2.0), pos2((x0 + w).min(track.max.x), track.max.y - 2.0));
-    // Extremos de la ventana: mantener el clic y arrastrar cambia el zoom (como en Vegas).
+    // Extremos de la ventana: mantener el clic y arrastrar cambia el zoom (como en los editores de video profesionales).
     let edge = 8.0_f32.min(thumb.width() / 3.0);
     let (lh, rh) = (Rect::from_min_max(thumb.min, pos2(thumb.min.x + edge, thumb.max.y)), Rect::from_min_max(pos2(thumb.max.x - edge, thumb.min.y), thumb.max));
     let mid = Rect::from_min_max(pos2(lh.max.x, thumb.min.y), pos2(rh.min.x, thumb.max.y));

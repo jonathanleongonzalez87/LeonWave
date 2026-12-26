@@ -99,7 +99,7 @@
     input[type="range"].daw-slider::-webkit-slider-thumb:hover {
       transform: scale(1.2);
     }
-    /* Fader Vertical Estilo Consola Mixer (Reaper / Audition con identidad LeonWave) */
+    /* Fader Vertical Estilo Consola Mixer (como en el software de la industria, con identidad LeonWave) */
     .mixer-fader-track {
       position: relative;
       width: 24px;
@@ -945,7 +945,7 @@
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // 3. Dibujar Selección Activa (Resaltado Crema/Naranja estilo Audition)
+      // 3. Dibujar Selección Activa (Resaltado Crema/Naranja estilo editor de audio profesional)
       const selMin = Math.min(state.selection.start, state.selection.end);
       const selMax = Math.max(state.selection.start, state.selection.end);
       if (selMax - selMin > 0.002) {

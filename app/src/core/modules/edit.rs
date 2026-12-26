@@ -1,4 +1,4 @@
-//! Edición de clips al estilo Vegas Pro (Fase 1, Issue #55): selección múltiple, borrar,
+//! Edición de clips como en un editor de video profesional (Fase 1, Issue #55): selección múltiple, borrar,
 //! copiar / cortar / pegar, renombrar y mute / solo rápidos de la pista seleccionada.
 
 use super::{f, s, u};
@@ -262,7 +262,7 @@ impl Addon for EditModule {
             Err("el clip ya no existe".into())
         }).category("Selección"))?;
 
-        // Mute / solo de la pista seleccionada (Z / X en Vegas).
+        // Mute / solo de la pista seleccionada (Z / X, como en un editor de video profesional).
         for (id, label, field, key) in [("track_mute", "Silenciar pista seleccionada", "mute", "Z"), ("track_solo", "Solo en pista seleccionada", "solo", "X")] {
             r.operator(op(id, label, move |cx, _| {
                 let t = cx.ctx.selected_track.ok_or("Selecciona una pista primero")?;
