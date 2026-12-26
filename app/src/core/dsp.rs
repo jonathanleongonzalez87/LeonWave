@@ -413,6 +413,9 @@ pub fn mixdown_fx(p: &Project) -> (Vec<f32>, Vec<f32>, super::fx::FxReport) {
     mixdown_window(p, 0.0, f64::INFINITY)
 }
 
+/// Tramo que se remuestrea de una vez al mezclar (10 s).
+const RESAMPLE_CHUNK: usize = 480_000;
+
 /// Muestras de la sesión completa a 48 kHz.
 pub fn session_samples(p: &Project) -> usize {
     (p.session_len() * SESSION_RATE as f64) as usize + 1
@@ -492,24 +495,57 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             }
             let ratio = f.sample_rate as f64 / sr;
             let src_of = |i: usize| ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
-            // Cadena del clip: sobre su audio (ya a 48 kHz), antes de su ganancia y fundidos.
-            let clip_fx = if fx::chain_active(&c.fx_slots) {
-                let m = (0..len).take_while(|&i| src_of(i) < f.len()).count();
-                let mut cl: Vec<f32> = (0..m).map(|i| f.l[src_of(i)]).collect();
-                let mut cr: Vec<f32> = (0..m).map(|i| f.r[src_of(i)]).collect();
+            // Audio del clip preparado aparte (desde la muestra `from` del clip): con cadena de efectos,
+            // o con otra frecuencia, que se remuestrea a 48 kHz (Issue #156).
+            let has_fx = fx::chain_active(&c.fx_slots);
+            let resampled = f.sample_rate != SESSION_RATE;
+            let origin = c.offset * f.sample_rate as f64;
+            // Muestras del clip que caben en el archivo (sin recorrerlas una a una).
+            let m = if has_fx || resampled {
+                let mut m = ((f.len() as f64 - origin) / ratio).ceil().clamp(0.0, len as f64) as usize;
+                while m > 0 && src_of(m - 1) >= f.len() {
+                    m -= 1;
+                }
+                while m < len && src_of(m) < f.len() {
+                    m += 1;
+                }
+                m
+            } else {
+                0
+            };
+            let k = resampled.then(|| super::resample::kernel(f.sample_rate, SESSION_RATE));
+            let read = |a: usize, b: usize| -> (Vec<f32>, Vec<f32>) {
+                match &k {
+                    Some(k) => k.block(&f.l, &f.r, origin, ratio, a..b),
+                    None => (a..b).map(|i| (f.l[src_of(i)], f.r[src_of(i)])).unzip(),
+                }
+            };
+            // `from` = muestra del clip donde empieza lo preparado.
+            let mut from = 0;
+            let mut prepared = if has_fx {
+                // La cadena necesita el clip entero.
+                let (mut cl, mut cr) = read(0, m);
                 let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start, &c.fx_slots, sr, &mut cl, &mut cr);
                 rep.meters.extend(cr_rep.meters);
                 Some((cl, cr))
             } else {
-                None
+                // Sin cadena se remuestrea por tramos mientras se mezcla: la memoria no crece con el clip.
+                resampled.then(|| (vec![], vec![]))
             };
+            let by_parts = resampled && !has_fx;
+            // Hasta dónde se va a leer (lo que entra en la ventana).
+            let last = (base + n).saturating_sub(s0).min(m);
             for i in base.saturating_sub(s0)..len {
                 let o = s0 + i - base;
                 if o >= n {
                     break;
                 }
-                let (xl, xr) = match &clip_fx {
-                    Some((cl, cr)) => match (cl.get(i), cr.get(i)) {
+                if by_parts && prepared.as_ref().is_some_and(|(cl, _)| i >= from + cl.len()) {
+                    from = i;
+                    prepared = Some(read(i, (i + RESAMPLE_CHUNK).min(last).max(i)));
+                }
+                let (xl, xr) = match &prepared {
+                    Some((cl, cr)) => match (cl.get(i - from), cr.get(i - from)) {
                         (Some(a), Some(b)) => (*a, *b),
                         _ => break,
                     },

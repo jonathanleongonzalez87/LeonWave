@@ -850,6 +850,64 @@ fn sesion_con_nombre_larguisimo_se_abre_recortado() {
     assert_eq!(q.tracks[0].name, "ñ".repeat(256));
 }
 
+
+/// Issue del remuestreo: relación tono/error (dB) de un tono de `f` Hz a `fs` tras mezclarlo a 48 kHz.
+fn snr_de_mezcla(fs: u32, f: f64) -> f64 {
+    let x: Vec<f32> = (0..fs as usize).map(|i| (0.5 * (std::f64::consts::TAU * f * i as f64 / fs as f64).sin()) as f32).collect();
+    let mut p = Project::empty();
+    p.files.push(crate::core::project::AudioFile::new(1, "tono", [1, 2, 3], fs, x, None));
+    let mut t = Project::demo().tracks[0].clone();
+    (t.vol, t.pan, t.fx) = (0.75, 0.0, false);
+    t.clips.truncate(1);
+    let c = &mut t.clips[0];
+    (c.file, c.start, c.offset, c.len, c.gain, c.fade_in, c.fade_out) = (1, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0);
+    p.tracks.push(t);
+    let (l, _) = dsp::mixdown(&p);
+    // Se ajusta amplitud y fase ideales en la parte central y se mide lo que sobra.
+    let (a, b) = (4_800usize, 43_200usize);
+    let w = |i: usize| std::f64::consts::TAU * f * i as f64 / 48_000.0;
+    let (mut s, mut c) = (0.0, 0.0);
+    for i in a..b {
+        s += l[i] as f64 * w(i).sin();
+        c += l[i] as f64 * w(i).cos();
+    }
+    let (s, c) = (2.0 * s / (b - a) as f64, 2.0 * c / (b - a) as f64);
+    let err: f64 = (a..b).map(|i| (l[i] as f64 - s * w(i).sin() - c * w(i).cos()).powi(2)).sum::<f64>() / (b - a) as f64;
+    10.0 * (((s * s + c * c) / 2.0) / err).log10()
+}
+
+/// Un clip más largo que un tramo de remuestreo, con desfase y que pasa el fin del archivo.
+#[test]
+fn remuestreo_por_tramos_no_deja_saltos() {
+    let fs = 44_100u32;
+    let x: Vec<f32> = (0..fs as usize * 25).map(|i| (0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / fs as f64).sin()) as f32).collect();
+    let mut p = Project::empty();
+    p.files.push(crate::core::project::AudioFile::new(1, "tono", [1, 2, 3], fs, x, None));
+    let mut t = Project::demo().tracks[0].clone();
+    (t.vol, t.pan, t.fx) = (0.75, 0.0, false);
+    t.clips.truncate(1);
+    let c = &mut t.clips[0];
+    (c.file, c.start, c.offset, c.len, c.gain, c.fade_in, c.fade_out) = (1, 0.0, 2.5, 28.0, 1.0, 0.0, 0.0);
+    p.tracks.push(t);
+    let (l, _) = dsp::mixdown(&p);
+    // Un tono de 440 Hz no cambia más que esto entre dos muestras a 48 kHz (salvo el borde final).
+    let end = (22.5 * 48_000.0) as usize;
+    let max = l[100..end - 100].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max > 0.0 && max < 0.04, "{max}");
+    assert!(l[end + 100..(28 * 48_000)].iter().all(|v| *v == 0.0));
+    let (w, _, _) = dsp::mixdown_window(&p, 9.0, 3.0);
+    let at = 9 * 48_000;
+    assert!(w.iter().zip(&l[at..]).all(|(a, b)| (a - b).abs() < 1e-6), "la ventana difiere de la mezcla completa");
+}
+
+#[test]
+fn remuestreo_de_la_mezcla_es_limpio() {
+    for (fs, f) in [(44_100, 1_000.0), (44_100, 10_000.0), (44_100, 18_000.0), (96_000, 10_000.0)] {
+        let db = snr_de_mezcla(fs, f);
+        eprintln!("{fs} Hz, {f} Hz: {db:.1} dB");
+        assert!(db > 70.0, "{fs} Hz, {f} Hz: {db:.1} dB");
+    }
+}
 // ---------------------------------------------------------------------------
 // Formatos de audio
 // ---------------------------------------------------------------------------

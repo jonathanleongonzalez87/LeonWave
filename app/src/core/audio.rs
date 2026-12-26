@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::resample::{kernel, Kernel};
 use super::samples::Samples;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -95,6 +96,24 @@ pub struct PlayBuf {
     pub r: Samples,
     pub sr: u32,
     pub gain: f32,
+    /// Remuestreo hacia la frecuencia del dispositivo; lo pone el motor al recibir el buffer.
+    pub kernel: Option<Arc<Kernel>>,
+}
+
+impl PlayBuf {
+    /// La muestra del instante `pos` (segundos).
+    #[inline]
+    fn at(&self, pos: f64) -> (f32, f32) {
+        let x = pos * self.sr as f64;
+        if x as usize >= self.l.len() {
+            return (0.0, 0.0);
+        }
+        let (l, r) = match &self.kernel {
+            Some(k) => k.stereo(&self.l, &self.r, x),
+            None => (self.l[x as usize], self.r[x as usize]),
+        };
+        (l * self.gain, r * self.gain)
+    }
 }
 
 #[derive(Default)]
@@ -213,7 +232,13 @@ impl AudioEngine {
         self._stream.is_some()
     }
 
+    fn adapt(&self, mut buf: PlayBuf) -> PlayBuf {
+        buf.kernel = (buf.sr != self.device_rate).then(|| kernel(buf.sr, self.device_rate));
+        buf
+    }
+
     pub fn start(&self, buf: PlayBuf, from: f64, loop_range: (f64, f64), looping: bool) {
+        let buf = self.adapt(buf);
         self.shared.xfade.store(0, Ordering::Relaxed);
         if let Ok(mut b) = self.shared.buf.lock() {
             *b = Some(buf);
@@ -228,6 +253,7 @@ impl AudioEngine {
     /// Cambia el audio en curso (por ejemplo, tras mover un fader) sin cortar la reproducción.
     /// El buffer anterior se funde con el nuevo en `XFADE_MS` (sin clics al mover parámetros).
     pub fn swap_buffer(&self, buf: PlayBuf) {
+        let buf = self.adapt(buf);
         let old = self.shared.buf.lock().ok().and_then(|mut b| b.replace(buf));
         if let Ok(mut p) = self.shared.prev.lock() {
             // El buffer que se suelta aquí se libera en este hilo, no en el de audio.
@@ -416,17 +442,12 @@ where
                             }
                         }
                         if !stopped {
-                            let i = (pos * buf.sr as f64) as usize;
-                            if i < buf.l.len() {
-                                l = buf.l[i] * buf.gain;
-                                r = buf.r[i] * buf.gain;
-                            }
+                            (l, r) = buf.at(pos);
                             if xf_left > 0 {
                                 if let Some(pb) = prev {
                                     // Del buffer viejo al nuevo, con ganancias complementarias.
                                     let w = xf_left.min(xf_len) as f32 / xf_len as f32;
-                                    let j = (pos * pb.sr as f64) as usize;
-                                    let (ol, or) = if j < pb.l.len() { (pb.l[j] * pb.gain, pb.r[j] * pb.gain) } else { (0.0, 0.0) };
+                                    let (ol, or) = pb.at(pos);
                                     l = l * (1.0 - w) + ol * w;
                                     r = r * (1.0 - w) + or * w;
                                 }

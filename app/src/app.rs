@@ -830,7 +830,7 @@ impl LeonWaveApp {
             self.ctx.playing = false;
             self.was_playing = false;
             let len = l.len() as f64 / sr as f64;
-            self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr, gain: 1.0 }, 0.0, (0.0, len), looping);
+            self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr, gain: 1.0, kernel: None }, 0.0, (0.0, len), looping);
         }
         // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
         self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
@@ -892,7 +892,7 @@ impl LeonWaveApp {
                 if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
                     let len = l.len() as f64 / rate as f64;
                     let pos = self.audio.position().min(len);
-                    self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: rate, gain: 1.0 }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                    self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: rate, gain: 1.0, kernel: None }, pos, (0.0, len), self.ctx.kratos.ares_loop());
                 }
                 ctx.request_repaint();
             }
@@ -1698,13 +1698,13 @@ impl LeonWaveApp {
                 let gain = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
                 if !crate::core::fx::chain_active(&self.project.fx_slots) {
                     self.ctx.fx_report = None;
-                    return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain });
+                    return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain, kernel: None });
                 }
                 let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
                 // La ganancia de salida va dentro del buffer: el limitador actúa después de ella.
                 let rep = crate::core::fx::render_master(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r, gain);
                 self.ctx.fx_report = Some((std::sync::Arc::new(rep), f.sample_rate as f64));
-                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain: 1.0 })
+                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain: 1.0, kernel: None })
             }
             EditMode::NonDestructive => {
                 let (l, r, rep) = dsp::mixdown_fx(&self.project);
@@ -1714,7 +1714,7 @@ impl LeonWaveApp {
                 self.mix_applied = self.mix_seq;
                 let (l, r) = (crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r));
                 self.mix_full = Some((l.clone(), r.clone()));
-                Some(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0 })
+                Some(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0, kernel: None })
             }
         }
     }
@@ -1743,14 +1743,14 @@ impl LeonWaveApp {
                 // Una ventana solo si es más nueva que lo que ya suena.
                 MixResult::Partial { seq, l, r } if seq > self.mix_applied => {
                     self.mix_applied = seq;
-                    self.audio.swap_buffer(PlayBuf { l: Samples::from_vec(l), r: Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0 });
+                    self.audio.swap_buffer(PlayBuf { l: Samples::from_vec(l), r: Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0, kernel: None });
                 }
                 MixResult::Full { seq, l, r, report } if seq >= self.mix_applied => {
                     self.mix_applied = seq;
                     self.ctx.fx_report = Some((std::sync::Arc::new(report), SESSION_RATE as f64));
                     let (l, r) = (Samples::from_vec(l), Samples::from_vec(r));
                     self.mix_full = Some((l.clone(), r.clone()));
-                    self.audio.swap_buffer(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0 });
+                    self.audio.swap_buffer(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0, kernel: None });
                 }
                 _ => {}
             }
