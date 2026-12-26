@@ -2,13 +2,13 @@
 
 use super::project::{AudioFile, Project, SESSION_RATE};
 
-/// ln(10)/20: conversión dB -> lineal (Normal.xfm, constante en 0x23030c0).
+/// ln(10)/20: conversión dB -> lineal (plugin de normalizar de referencia, constante en 0x23030c0).
 pub const LN10_OVER_20: f64 = 0.115_129_254_649_702_28;
-/// Pico mínimo para normalizar (Normal.xfm 0x2303110).
+/// Pico mínimo para normalizar (plugin de normalizar de referencia, 0x2303110).
 pub const NORMALIZE_MIN_PEAK: f64 = 1e-6;
-/// Si la ganancia difiere de 1 menos que esto, no se toca el audio (Normal.xfm 0x2303108).
+/// Si la ganancia difiere de 1 menos que esto, no se toca el audio (plugin de normalizar de referencia, 0x2303108).
 pub const NORMALIZE_EPSILON: f64 = 1e-5;
-/// Bloque de proceso de Normalizar (Normal.xfm XfmDo 0x2301a70: 0x10000 muestras).
+/// Bloque de proceso de Normalizar (proceso de normalizar de referencia, 0x2301a70: 0x10000 muestras).
 pub const PROCESS_BLOCK: usize = 65536;
 /// Objetivo de Normalizar por defecto en LeonWave (diseño del usuario: -1.0 dBFS).
 pub const NORMALIZE_DEFAULT_DB: f64 = -1.0;
@@ -49,7 +49,7 @@ pub fn fmt_db(db: f32) -> String {
     }
 }
 
-/// Paneo de potencia constante (-3 dB al centro; cf. preset "Pan Left 3dB" = 70.7946 % en Amplify.xfm).
+/// Paneo de potencia constante (-3 dB al centro; cf. preset "Pan Left 3dB" = 70.7946 % en el plugin de amplificar de referencia).
 pub fn pan_gains(pan: f32) -> (f32, f32) {
     let th = ((pan.clamp(-100.0, 100.0) + 100.0) / 200.0) * std::f32::consts::FRAC_PI_2;
     (th.cos(), th.sin())
@@ -75,7 +75,7 @@ pub fn range_or_all(f: &AudioFile, start: f64, end: f64) -> (usize, usize, bool)
     }
 }
 
-/// Pico absoluto de ambos canales (Normalize "L/R Equally", por defecto activo en XfmInit 0x2301360).
+/// Pico absoluto de ambos canales (Normalize "L/R Equally", por defecto activo al iniciar el plugin de referencia, 0x2301360).
 pub fn peak(f: &AudioFile, a: usize, b: usize) -> f64 {
     let mut p = 0.0f32;
     for i in a..b {
@@ -108,7 +108,7 @@ pub fn apply_gain(f: &mut AudioFile, a: usize, b: usize, g: f32) {
     f.relink_mono();
 }
 
-/// Fundido lineal (presets "Fade In" 0→100 % y "Fade Out" 100→0 % de Amplify.xfm).
+/// Fundido lineal (presets "Fade In" 0→100 % y "Fade Out" 100→0 % del plugin de amplificar de referencia).
 pub fn fade(f: &mut AudioFile, a: usize, b: usize, fade_in: bool) {
     let span = (b - a).max(1) as f32;
     let (l, r) = f.channels_mut();

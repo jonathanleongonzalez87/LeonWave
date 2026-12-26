@@ -1017,7 +1017,7 @@ impl LeonWaveApp {
                         self.ctx.punch_end = Some(self.ctx.sel_sorted().1);
                     }
                     if self.ctx.mode == EditMode::Destructive {
-                        // Como en Audition: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
+                        // Como en los editores de audio profesionales: se escribe sobre un archivo vacío. Si el activo no está vacío, se crea uno nuevo.
                         let empty = self.project.file(self.ctx.active_file).map(|f| f.len() == 0).unwrap_or(false);
                         if !empty {
                             self.run(Invocation { op: "core.wave.new_audio".into(), args: json!({"rate": r.rate}), coalesce: None }, now);

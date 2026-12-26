@@ -53,7 +53,7 @@ impl Editor for WaveformEditor {
         p.text(pos2(head.max.x - 10.0, head.center().y), Align2::RIGHT_CENTER, sel_txt, FontId::proportional(11.0), theme::GRAY300);
 
         // ---- Mapa de tiempo, regla y rueda ----
-        // Grabando: ventana fija de ~10 s que avanza con el final de la toma (como Audition); al detener vuelve el zoom libre.
+        // Grabando: ventana fija de ~10 s que avanza con el final de la toma (como en los editores de audio profesionales); al detener vuelve el zoom libre.
         if cx.ctx.rec_info.is_some() && dur > 10.0 {
             cx.view.zoom = ((dur / 10.0) as f32).clamp(1.0, timeline::ZOOM_MAX);
             cx.view.scroll = (dur - dur / cx.view.zoom as f64).max(0.0);

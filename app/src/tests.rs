@@ -531,7 +531,7 @@ fn timecode_cambiar_tasa_conserva_posiciones_y_se_guarda() {
 
 #[test]
 fn amplify_3db_matches_original_preset() {
-    // Amplify.xfm: "3dB Boost" = 141.254 %
+    // Plugin de amplificar de referencia: "3dB Boost" = 141.254 %
     assert!((dsp::db_to_lin(3.0) * 100.0 - 141.254).abs() < 0.01);
     assert!((dsp::db_to_lin(-10.0) * 100.0 - 31.6228).abs() < 0.001);
 }

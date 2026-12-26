@@ -1,12 +1,12 @@
 //! Contrato público para addons y módulos del núcleo (versión de API 1).
 //!
 //! Modelado sobre los plugins de efectos del programa original, que eran DLL separadas con
-//! cinco entradas: QueryXfm (datos del plugin), XfmInit (valores por defecto), XfmSetup
-//! (diálogo), XfmDo (proceso) y XfmDestroy. Aquí:
-//!   manifest()   ≈ QueryXfm   — id, nombre, versión, permisos, etapa
-//!   register()   ≈ XfmInit + XfmSetup — registra operadores, editores, paneles, atajos, ganchos
-//!   operador.exec≈ XfmDo      — siempre a través del despachador (validación, deshacer, registro)
-//!   unregister() ≈ XfmDestroy — limpieza propia; el registro quita lo demás por dueño
+//! cinco entradas: consultar (datos del plugin), iniciar (valores por defecto), configurar
+//! (diálogo), procesar y liberar. Aquí:
+//!   manifest()   ≈ consultar  — id, nombre, versión, permisos, etapa
+//!   register()   ≈ iniciar + configurar — registra operadores, editores, paneles, atajos, ganchos
+//!   operador.exec≈ procesar    — siempre a través del despachador (validación, deshacer, registro)
+//!   unregister() ≈ liberar — limpieza propia; el registro quita lo demás por dueño
 //!   migrate()    — nuevo: mueve los datos del addon cuando se promueve a núcleo
 //!
 //! El núcleo usa exactamente esta misma API: por eso un addon puede graduarse sin reescribirse.

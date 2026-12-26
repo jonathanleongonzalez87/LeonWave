@@ -1,5 +1,5 @@
 //! Addon «Generador de Tonos» (etapa: en pruebas). Inspirado en el plugin de tonos del
-//! programa original (Tones.xfm). Registra un operador con atajo y un panel en el bastidor.
+//! software de referencia (su generador de tonos). Registra un operador con atajo y un panel en el bastidor.
 
 use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
