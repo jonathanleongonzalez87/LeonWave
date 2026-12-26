@@ -24,7 +24,8 @@ pub const INTERVAL_SECS: f64 = 60.0;
 const TAKE_MAGIC: &[u8; 4] = b"LWT1";
 const TRASH: &str = "_papelera";
 const REGISTRY: &str = "registro.txt";
-/// La papelera conserva a lo sumo estas entradas, estos días y estos bytes (la última siempre queda).
+/// La papelera conserva a lo sumo estas entradas y estos bytes (la más nueva queda aunque los pase),
+/// y nada por más de estos días.
 const TRASH_KEEP: usize = 5;
 const TRASH_DAYS: u64 = 7;
 const TRASH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -61,8 +62,15 @@ fn is_plain_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).map(|m| m.file_type().is_file()).unwrap_or(false)
 }
 
-/// Mueve archivos propios a una entrada nueva de la papelera y la anota en el registro.
+/// Mueve a la papelera y aplica los topes enseguida: con el programa abierto no puede crecer sin fin.
 fn to_trash(dir: &Path, id: &str, files: &[PathBuf]) -> Result<(), String> {
+    move_to_trash(dir, id, files)?;
+    purge(dir, epoch(), false);
+    Ok(())
+}
+
+/// Mueve archivos propios a una entrada nueva de la papelera y la anota en el registro.
+fn move_to_trash(dir: &Path, id: &str, files: &[PathBuf]) -> Result<(), String> {
     let files: Vec<&PathBuf> = files.iter().filter(|f| f.parent() == Some(dir) && f.file_name().and_then(|n| n.to_str()).map(own_file).unwrap_or(false) && is_plain_file(f)).collect();
     if files.is_empty() {
         return Ok(());
@@ -143,6 +151,11 @@ pub fn purge(dir: &Path, now: u64, dry_run: bool) -> Vec<String> {
         }
     }
     if !dry_run && !doomed.is_empty() {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(trash.join("log.txt")) {
+            for line in &log {
+                let _ = writeln!(f, "{now} {line}");
+            }
+        }
         let text: String = kept.iter().map(|n| format!("{n}\n")).collect();
         let _ = std::fs::write(trash.join(REGISTRY), text);
     }
@@ -185,6 +198,11 @@ impl Autosave {
 
     fn session_path(&self) -> PathBuf {
         self.dir.join(format!("{}.lwx", self.id))
+    }
+
+    /// ¿Hay una copia de la sesión escrita o escribiéndose?
+    pub fn has_copy(&self) -> bool {
+        self.job.is_some() || self.session_path().is_file()
     }
 
     pub fn busy(&self) -> bool {
@@ -471,7 +489,7 @@ mod tests {
         for i in 0..8 {
             let id = format!("{i}-1-0");
             std::fs::write(d.join(format!("{id}.lwx")), b"x").unwrap();
-            to_trash(&d, &id, &[d.join(format!("{id}.lwx"))]).unwrap();
+            move_to_trash(&d, &id, &[d.join(format!("{id}.lwx"))]).unwrap();
         }
         // Una carpeta que no está en el registro no se toca.
         std::fs::create_dir(trash.join("1-9-9")).unwrap();
@@ -491,11 +509,23 @@ mod tests {
         for i in 0..PURGE_BRAKE + TRASH_KEEP + 1 {
             let id = format!("{i}-1-0");
             std::fs::write(d.join(format!("{id}.lwx")), b"x").unwrap();
-            to_trash(&d, &id, &[d.join(format!("{id}.lwx"))]).unwrap();
+            move_to_trash(&d, &id, &[d.join(format!("{id}.lwx"))]).unwrap();
         }
         let log = purge(&d, epoch(), false);
         assert!(log[0].contains("no se elimina nada"), "{log:?}");
         assert_eq!(std::fs::read_dir(d.join(TRASH)).unwrap().flatten().filter(|e| e.path().is_dir()).count(), PURGE_BRAKE + TRASH_KEEP + 1);
+    }
+
+    #[test]
+    fn la_papelera_no_crece_con_el_programa_abierto() {
+        let d = dir("crece");
+        let mut a = Autosave::start(d.clone()).unwrap();
+        for _ in 0..PURGE_BRAKE + 10 {
+            a.request(project());
+            wait(&mut a);
+            a.retire().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(d.join(TRASH)).unwrap().flatten().filter(|e| e.path().is_dir()).count(), TRASH_KEEP);
     }
 
     #[test]

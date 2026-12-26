@@ -1254,7 +1254,7 @@ impl LeonWaveApp {
         }
         if !self.unsaved() {
             // Todo quedó guardado: la copia automática sobra y no debe ofrecerse como recuperación.
-            if self.autosave_sig != 0 {
+            if self.autosave.as_ref().is_some_and(|a| a.has_copy()) {
                 self.retire_autosave();
             }
             return;
@@ -1309,8 +1309,8 @@ impl LeonWaveApp {
             }
         } else if recover {
             self.orphans.remove(0);
-            // Lo que ya haya sin guardar en esta ejecución no se pisa.
-            if self.edits != self.saved_edits {
+            // Lo que ya haya sin guardar en esta ejecución (sesión, archivos o grabación) no se pisa.
+            if self.unsaved() || self.ctx.recording || self.recorder.is_some() {
                 self.orphans.insert(0, o);
                 self.toast("Guarda primero los cambios de la sesión actual", now);
                 return;
