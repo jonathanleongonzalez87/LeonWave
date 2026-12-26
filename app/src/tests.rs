@@ -934,7 +934,7 @@ fn audio_wav_y_flac_ida_y_vuelta_exactos() {
         assert_eq!(d.sample_rate, 44_100, "{ext}");
         assert_eq!(d.l.len(), l.len(), "{ext}");
         let rr = d.r.expect("estéreo");
-        let err = l.iter().zip(&d.l).chain(r.iter().zip(&rr)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err = l.iter().zip(d.l.iter()).chain(r.iter().zip(rr.iter())).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(err < 2e-6, "{ext}: error máximo {err}");
     }
 }

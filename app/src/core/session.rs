@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::samples::{SampleWriter, Samples};
 use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_FX_SLOTS, MAX_VIDEO_LANES};
 
 const MAGIC: &[u8; 4] = b"LWX1";
@@ -406,8 +407,8 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
             return Err("sesión dañada: archivos con el mismo id".into());
         }
         let n = f.frames as usize;
-        let l = read_samples(src, n).map_err(io)?;
-        let r = if f.stereo { Some(read_samples(src, n).map_err(io)?) } else { None };
+        let l = read_samples(src, n)?;
+        let r = if f.stereo { Some(read_samples(src, n)?) } else { None };
         let mut af = AudioFile::new(f.id, &text(&f.name), f.color, f.sample_rate, l, r);
         af.dirty = f.dirty;
         for m in &f.markers {
@@ -497,20 +498,18 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
 }
 
 /// Muestras f32 LE; un valor no finito (archivo corrupto) se vuelve silencio.
-fn read_samples(src: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
-    let mut out = Vec::with_capacity(n);
+fn read_samples(src: &mut impl Read, n: usize) -> Result<Samples, String> {
+    let io = |e: std::io::Error| format!("no se pudo leer: {e}");
+    let mut out = SampleWriter::default();
+    out.expect(n);
     let mut buf = vec![0u8; 64 * 1024];
     while out.len() < n {
         let part = &mut buf[..((n - out.len()) * 4).min(64 * 1024)];
-        src.read_exact(part)?;
-        out.extend(part.chunks_exact(4).map(|c| {
+        src.read_exact(part).map_err(io)?;
+        for c in part.chunks_exact(4) {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            if v.is_finite() {
-                v
-            } else {
-                0.0
-            }
-        }));
+            out.push(if v.is_finite() { v } else { 0.0 });
+        }
     }
-    Ok(out)
+    out.finish(n)
 }

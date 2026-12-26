@@ -1,29 +1,233 @@
-//! Muestras de un canal de audio. Hoy viven en memoria (copy-on-write); este tipo es el punto
-//! único de acceso para poder respaldarlas en disco (caché mapeada) sin tocar el resto del código.
+//! Muestras de un canal de audio: en memoria, o en una copia de trabajo en disco (mapeada) cuando
+//! el audio es largo. El resto del programa las ve siempre como `&[f32]`.
+//!
+//! La copia de trabajo vive en la carpeta temporal del sistema y se borra sola al soltar el audio
+//! (en Windows, también si el programa se cierra mal).
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-#[derive(Clone, Default, Debug)]
-pub struct Samples(Arc<Vec<f32>>);
+/// Desde cuántas muestras por canal el audio va al disco (10 min a 48 kHz ≈ 110 MB en memoria).
+pub const SPILL_FRAMES: usize = 28_800_000;
+
+/// El orden importa: primero se suelta el mapa y después el archivo (que entonces se borra).
+struct Disk {
+    map: memmap2::Mmap,
+    _file: File,
+}
+
+enum Data {
+    Mem(Vec<f32>),
+    Disk(Disk),
+}
+
+impl Data {
+    fn slice(&self) -> &[f32] {
+        match self {
+            Data::Mem(v) => v,
+            // SAFETY: el mapa empieza alineado a página, el archivo lo escribió `SampleWriter` con
+            // f32 del mismo equipo y nadie más lo abre (es propio y se borra al cerrarse).
+            Data::Disk(d) => unsafe { std::slice::from_raw_parts(d.map.as_ptr().cast::<f32>(), d.map.len() / 4) },
+        }
+    }
+}
+
+impl Clone for Data {
+    /// Copiar (para editar) siempre deja el resultado en memoria.
+    fn clone(&self) -> Self {
+        Data::Mem(self.slice().to_vec())
+    }
+}
+
+#[derive(Clone)]
+pub struct Samples(Arc<Data>);
 
 impl Samples {
     pub fn from_vec(v: Vec<f32>) -> Self {
-        Self(Arc::new(v))
+        Self(Arc::new(Data::Mem(v)))
     }
     /// ¿Ambos apuntan al mismo buffer? (canales mono enlazados)
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
     }
-    /// Acceso mutable: si los datos se comparten (deshacer, reproducción) se copian antes.
+    #[cfg(test)]
+    pub fn on_disk(&self) -> bool {
+        matches!(*self.0, Data::Disk(_))
+    }
+    /// Acceso mutable: si los datos se comparten (deshacer, reproducción) o están en disco, se copian
+    /// antes a memoria.
     pub fn make_mut(&mut self) -> &mut Vec<f32> {
-        Arc::make_mut(&mut self.0)
+        if matches!(*self.0, Data::Disk(_)) {
+            self.0 = Arc::new(Data::clone(&self.0));
+        }
+        match Arc::make_mut(&mut self.0) {
+            Data::Mem(v) => v,
+            Data::Disk(_) => unreachable!("se acaba de pasar a memoria"),
+        }
+    }
+}
+
+impl Default for Samples {
+    fn default() -> Self {
+        Self::from_vec(vec![])
+    }
+}
+
+impl From<Vec<f32>> for Samples {
+    fn from(v: Vec<f32>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl std::fmt::Debug for Samples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Samples({})", self.len())
     }
 }
 
 impl Deref for Samples {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
-        &self.0
+        self.0.slice()
+    }
+}
+
+/// Archivo propio que desaparece al cerrarse.
+fn scratch_file() -> std::io::Result<File> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let path = std::env::temp_dir().join(format!("leonwave-{}-{}.pcm", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_ATTRIBUTE_TEMPORARY y FILE_FLAG_DELETE_ON_CLOSE.
+        o.custom_flags(0x0000_0100 | 0x0400_0000);
+    }
+    let file = o.open(&path)?;
+    #[cfg(not(windows))]
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// Junta muestras sin saber de antemano cuántas son: pasadas `limit`, siguen en disco.
+pub struct SampleWriter {
+    limit: usize,
+    mem: Vec<f32>,
+    disk: Option<BufWriter<File>>,
+    len: usize,
+    error: Option<std::io::Error>,
+}
+
+impl Default for SampleWriter {
+    fn default() -> Self {
+        Self::with_limit(SPILL_FRAMES)
+    }
+}
+
+impl SampleWriter {
+    pub fn with_limit(limit: usize) -> Self {
+        Self { limit, mem: vec![], disk: None, len: 0, error: None }
+    }
+
+    /// Reserva si `n` entra en memoria.
+    pub fn expect(&mut self, n: usize) {
+        if n <= self.limit {
+            self.mem.reserve_exact(n);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn push(&mut self, v: f32) {
+        self.len += 1;
+        match &mut self.disk {
+            None => {
+                self.mem.push(v);
+                if self.mem.len() > self.limit {
+                    self.spill();
+                }
+            }
+            Some(w) => {
+                if let Err(e) = w.write_all(&v.to_ne_bytes()) {
+                    self.error.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn spill(&mut self) {
+        let res = scratch_file().and_then(|f| {
+            let mut w = BufWriter::with_capacity(1 << 20, f);
+            for v in &self.mem {
+                w.write_all(&v.to_ne_bytes())?;
+            }
+            Ok(w)
+        });
+        match res {
+            Ok(w) => {
+                self.disk = Some(w);
+                self.mem = vec![];
+            }
+            Err(e) => {
+                // Sin disco se sigue en memoria; el error se informa al terminar.
+                self.error.get_or_insert(e);
+                self.limit = usize::MAX;
+            }
+        }
+    }
+
+    /// Entrega las primeras `keep` muestras (o todas si hay menos).
+    pub fn finish(self, keep: usize) -> Result<Samples, String> {
+        let io = |e: std::io::Error| format!("no se pudo guardar la copia de trabajo en disco: {e}");
+        if let Some(e) = self.error {
+            return Err(io(e));
+        }
+        let keep = keep.min(self.len);
+        match self.disk {
+            None => {
+                let mut v = self.mem;
+                v.truncate(keep);
+                Ok(Samples::from_vec(v))
+            }
+            Some(w) => {
+                let file = w.into_inner().map_err(|e| io(e.into_error()))?;
+                file.set_len(keep as u64 * 4).map_err(io)?;
+                // SAFETY: archivo propio recién escrito, que nadie más modifica.
+                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
+                Ok(Samples(Arc::new(Data::Disk(Disk { map, _file: file }))))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lo_largo_va_a_disco_y_se_lee_igual() {
+        let mut w = SampleWriter::with_limit(1000);
+        (0..5000).for_each(|i| w.push(i as f32));
+        let mut s = w.finish(4000).unwrap();
+        assert!(s.on_disk() && s.len() == 4000 && s[3999] == 3999.0);
+        let other = s.clone();
+        s.make_mut()[0] = 7.0;
+        assert!(!s.on_disk() && s[0] == 7.0 && other[0] == 0.0 && other.on_disk());
+    }
+
+    #[test]
+    fn lo_corto_queda_en_memoria() {
+        let mut w = SampleWriter::with_limit(1000);
+        (0..1000).for_each(|i| w.push(i as f32));
+        let s = w.finish(usize::MAX).unwrap();
+        assert!(!s.on_disk() && s.len() == 1000);
     }
 }

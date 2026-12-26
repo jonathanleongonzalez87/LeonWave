@@ -236,7 +236,7 @@ fn load(asset: usize, path: &Path) -> Result<Loaded, String> {
             })
         })
         .collect();
-    Ok(Loaded { asset, rate, l: Arc::new(l), r: Arc::new(r), hits, truncated, peaks })
+    Ok(Loaded { asset, rate, l: Arc::new(l.to_vec()), r: Arc::new(r.to_vec()), hits, truncated, peaks })
 }
 
 /// Prepara un trozo para sonar: copia con fundidos cortos (sin clics al empezar ni terminar).
