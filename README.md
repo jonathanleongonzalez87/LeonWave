@@ -80,7 +80,7 @@ Las pruebas del núcleo se corren con `cargo test`.
 
 ## Estado
 
-Versión v0.4.3. Todavía **no** hay:
+Versión v0.4.4. Todavía **no** hay:
 
 - reducción de ruido en el Bastidor;
 - cambio de atajos de teclado desde la interfaz;
