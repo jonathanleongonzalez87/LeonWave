@@ -492,13 +492,27 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             }
             let ratio = f.sample_rate as f64 / sr;
             let src_of = |i: usize| ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
-            // Cadena del clip: sobre su audio (ya a 48 kHz), antes de su ganancia y fundidos.
-            let clip_fx = if fx::chain_active(&c.fx_slots) {
+            // Audio del clip preparado aparte (desde la muestra `from` del clip): con cadena de efectos,
+            // o con otra frecuencia, que se remuestrea a 48 kHz (Issue #156).
+            let has_fx = fx::chain_active(&c.fx_slots);
+            let resampled = f.sample_rate != SESSION_RATE;
+            let mut from = 0;
+            let prepared = if has_fx || resampled {
                 let m = (0..len).take_while(|&i| src_of(i) < f.len()).count();
-                let mut cl: Vec<f32> = (0..m).map(|i| f.l[src_of(i)]).collect();
-                let mut cr: Vec<f32> = (0..m).map(|i| f.r[src_of(i)]).collect();
-                let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start, &c.fx_slots, sr, &mut cl, &mut cr);
-                rep.meters.extend(cr_rep.meters);
+                // La cadena necesita el clip entero; sin ella basta el tramo que se mezcla.
+                let (a, b) = if has_fx { (0, m) } else { (base.saturating_sub(s0).min(m), (base + n - s0).min(m)) };
+                from = a;
+                let (mut cl, mut cr): (Vec<f32>, Vec<f32>) = if resampled {
+                    let k = super::resample::kernel(f.sample_rate, SESSION_RATE);
+                    let origin = c.offset * f.sample_rate as f64;
+                    k.block(&f.l, &f.r, origin, ratio, a..b)
+                } else {
+                    (a..b).map(|i| (f.l[src_of(i)], f.r[src_of(i)])).unzip()
+                };
+                if has_fx {
+                    let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start, &c.fx_slots, sr, &mut cl, &mut cr);
+                    rep.meters.extend(cr_rep.meters);
+                }
                 Some((cl, cr))
             } else {
                 None
@@ -508,8 +522,8 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
                 if o >= n {
                     break;
                 }
-                let (xl, xr) = match &clip_fx {
-                    Some((cl, cr)) => match (cl.get(i), cr.get(i)) {
+                let (xl, xr) = match &prepared {
+                    Some((cl, cr)) => match (cl.get(i - from), cr.get(i - from)) {
                         (Some(a), Some(b)) => (*a, *b),
                         _ => break,
                     },

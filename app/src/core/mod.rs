@@ -20,6 +20,7 @@ pub mod modules;
 pub mod project;
 pub mod samples;
 pub mod registry;
+pub mod resample;
 pub mod session;
 pub mod spatial;
 pub mod synth;
