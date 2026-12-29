@@ -3810,3 +3810,21 @@ fn una_sesion_no_puede_mandar_a_buscar_audio_a_la_red() {
     std::fs::write(&ses, bad).unwrap();
     assert!(session::load(&ses).is_err());
 }
+
+#[test]
+fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra() {
+    use crate::core::{audio_io, session};
+    let base = ref_dir("cambio");
+    let (p, wav) = session_with_file(&base);
+    let ses = base.join("s.lwx");
+    session::save(&ses, &p).unwrap();
+    // Mismo largo, frecuencia y canales, otro contenido.
+    let other = vec![0.1f32; 4800];
+    session::keep_original(&wav).unwrap();
+    audio_io::write(&wav, 48_000, &other, &other, true).unwrap();
+    let q = session::load(&ses).unwrap();
+    assert!(!q.files[0].is_missing());
+    assert_eq!(*q.files[0].l, *p.files[0].l, "se abre la copia conservada");
+    std::fs::rename(base.join("audio").join("_originales"), base.join("aparte")).unwrap();
+    assert!(session::load(&ses).unwrap().files[0].is_missing(), "el cambiado no se toma por bueno");
+}

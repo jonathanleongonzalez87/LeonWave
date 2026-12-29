@@ -105,6 +105,8 @@ struct SourceRef {
     /// Respecto de la carpeta de la sesión, para poder mover ambas juntas.
     #[serde(default)]
     rel: Option<String>,
+    /// Huella de cada canal: un archivo que cambió no se toma por el original.
+    hash: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,6 +294,9 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         return Err("la sesión tiene demasiados datos (clips, envolventes o datos de addons)".into());
     }
     check_counts(&header)?;
+    if header.files.iter().map(|f| f.frames).sum::<u64>() > super::audio_io::PROJECT_FRAMES_BUDGET as u64 {
+        return Err("la sesión tiene más audio del que se puede volver a abrir; quita archivos que no uses".into());
+    }
     if 8 + json.len() as u64 + audio_bytes(&header)? > MAX_FILE_BYTES {
         return Err("la sesión tiene más audio del que se puede volver a abrir; quita archivos que no uses".into());
     }
@@ -542,7 +547,8 @@ fn reference(f: &AudioFile, dir: Option<&Path>) -> Option<SourceRef> {
     if !safe_source(&o.path) || (!o.missing && (!o.unchanged() || o.path.starts_with(&temp))) {
         return None;
     }
-    Some(SourceRef { path: o.path.to_str()?.to_string(), rel: dir.and_then(|d| relative(d, &o.path)) })
+    let hash = [&f.l, &f.r].iter().take(if f.stereo { 2 } else { 1 }).map(|s| s.origin_hash()).collect::<Option<Vec<_>>>()?;
+    Some(SourceRef { path: o.path.to_str()?.to_string(), rel: dir.and_then(|d| relative(d, &o.path)), hash })
 }
 
 /// Ruta de `file` respecto de `dir`, si están en el mismo disco.
@@ -561,13 +567,39 @@ fn relative(dir: &Path, file: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Canales de un archivo si es el que la sesión espera (mismo largo, frecuencia y canales).
-fn read_match(path: &Path, frames: usize, rate: u32, stereo: bool) -> Option<(Samples, Option<Samples>)> {
+/// Carpeta, junto a un audio, donde queda como estaba antes de que el programa lo reemplace.
+const ORIGINALS: &str = "_originales";
+
+/// Antes de reemplazar un audio existente: lo copia a `_originales`, sin pisar copias anteriores.
+/// Las sesiones que apuntaban a él lo encuentran ahí.
+pub fn keep_original(path: &Path) -> Result<(), String> {
+    if !path.is_file() || !super::audio_io::is_openable(path) {
+        return Ok(());
+    }
+    let Some(parent) = path.parent() else { return Ok(()) };
+    let dir = parent.join(ORIGINALS);
+    std::fs::create_dir_all(&dir).and_then(|_| copy_new(path, &dir)).map(|_| ()).map_err(|e| format!("no se pudo conservar el original antes de reemplazarlo: {e}"))
+}
+
+/// El archivo y sus versiones conservadas.
+fn versions(path: &Path) -> Vec<PathBuf> {
+    let mut v = vec![path.to_path_buf()];
+    if let (Some(parent), Some(stem), Some(ext)) = (path.parent(), path.file_stem(), path.extension()) {
+        let (stem, ext) = (stem.to_string_lossy(), ext.to_string_lossy());
+        let dir = parent.join(ORIGINALS);
+        v.extend((1..100).map(|i| dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({i}).{ext}") })).take_while(|p| p.is_file()));
+    }
+    v
+}
+
+/// Canales de un archivo si es el que la sesión espera (largo, frecuencia, canales y contenido).
+fn read_match(path: &Path, frames: usize, rate: u32, stereo: bool, hash: &[u64]) -> Option<(Samples, Option<Samples>)> {
     if !safe_source(path) {
         return None;
     }
     let d = super::audio_io::read(path).ok()?;
-    (d.l.len() == frames && d.sample_rate == rate && d.r.is_some() == stereo).then_some((d.l, d.r))
+    let same = d.l.len() == frames && d.sample_rate == rate && d.r.is_some() == stereo && d.l.origin_hash() == hash.first().copied() && d.r.as_ref().is_none_or(|r| r.origin_hash() == hash.get(1).copied());
+    same.then_some((d.l, d.r))
 }
 
 /// Busca el audio referenciado: primero junto a la sesión y después donde estaba. Si no aparece (o
@@ -578,12 +610,16 @@ fn resolve(s: &SourceRef, dir: Option<&Path>, frames: usize, rate: u32, stereo: 
         return Err("sesión dañada: ruta de audio no permitida".into());
     }
     let near = dir.zip(s.rel.as_ref().filter(|r| r.len() <= 4096)).and_then(|(d, r)| std::path::absolute(d.join(r)).ok());
-    if let Some(found) = near.iter().chain([&path]).find_map(|p| read_match(p, frames, rate, stereo)) {
+    if let Some(found) = near.iter().chain([&path]).flat_map(|p| versions(p)).find_map(|p| read_match(&p, frames, rate, stereo, &s.hash)) {
         return Ok(found);
     }
     let silent = |channel: u8| -> Result<Samples, String> {
         let mut x = Samples::silent(frames)?;
-        x.set_origin(Origin { path: path.clone(), channel, stereo, size: 0, modified: None, missing: true });
+        let hash = std::sync::OnceLock::new();
+        if let Some(h) = s.hash.get(channel as usize) {
+            let _ = hash.set(*h);
+        }
+        x.set_origin(Origin { path: path.clone(), channel, stereo, size: 0, modified: None, missing: true, hash });
         Ok(x)
     };
     Ok((silent(0)?, if stereo { Some(silent(1)?) } else { None }))
@@ -619,7 +655,8 @@ pub fn relink(p: &mut Project, folder: &Path) -> usize {
         let Some(o) = f.source().filter(|o| o.missing) else { continue };
         let Some(name) = o.path.file_name() else { continue };
         let Some(list) = names.get(&name.to_string_lossy().to_lowercase()) else { continue };
-        let Some((l, r)) = list.iter().find_map(|c| read_match(c, f.len(), f.sample_rate, f.stereo)) else { continue };
+        let hash: Vec<u64> = [&f.l, &f.r].iter().filter_map(|s| s.origin_hash()).collect();
+        let Some((l, r)) = list.iter().find_map(|c| read_match(c, f.len(), f.sample_rate, f.stereo, &hash)) else { continue };
         f.r = r.unwrap_or_else(|| l.clone());
         f.l = l;
         f.version = super::project::next_version();
@@ -652,7 +689,7 @@ pub fn collect(p: &mut Project, session: &Path) -> Result<usize, String> {
             }
         };
         for (channel, s) in [&mut f.l, &mut f.r].into_iter().enumerate().take(if f.stereo { 2 } else { 1 }) {
-            s.set_origin(Origin { channel: channel as u8, stereo: o.stereo, ..new.clone() });
+            s.set_origin(Origin { channel: channel as u8, stereo: o.stereo, hash: Default::default(), ..new.clone() });
         }
         if !f.stereo {
             f.r = f.l.clone();

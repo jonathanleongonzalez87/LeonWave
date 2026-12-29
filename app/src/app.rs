@@ -102,6 +102,8 @@ pub struct LeonWaveApp {
     session_path: Option<PathBuf>,
     /// Aviso de audios que no se encontraron al abrir.
     show_missing: bool,
+    /// Audios cuyo estado anterior ya se conservó antes de reemplazarlos.
+    kept: std::collections::HashSet<PathBuf>,
     /// Cambios hechos / cambios al momento de guardar: distintos = hay cambios sin guardar.
     edits: u64,
     saved_edits: u64,
@@ -250,6 +252,7 @@ impl LeonWaveApp {
             splash,
             session_path: None,
             show_missing: false,
+            kept: Default::default(),
             edits: 0,
             saved_edits: 0,
             pending: None,
@@ -1252,6 +1255,7 @@ impl LeonWaveApp {
         let Some(path) = self.session_path.clone() else { return };
         let result = crate::core::session::collect(&mut self.project, &path);
         // Aun si falló a mitad, lo ya copiado queda apuntado y se guarda.
+        self.edits += 1;
         let saved = self.save_session(false, now);
         match result {
             Ok(n) if saved => self.toast(format!("Archivos recogidos: {n}"), now),
@@ -1583,6 +1587,10 @@ impl LeonWaveApp {
             if crate::core::audio_io::Format::from_path(&path).is_none() {
                 path.set_extension("wav");
             }
+            if let Err(e) = self.keep_original(&path) {
+                self.toast(e, now);
+                return;
+            }
             match crate::core::audio_io::write(&path, sr, &l, &r, stereo) {
                 Ok(fmt) => {
                     self.log.push(LogKind::Info, format!("Exportado {} ({})", path.display(), fmt.label()));
@@ -1651,6 +1659,15 @@ impl LeonWaveApp {
         self.ctx.src.get(&id).map(|s| s.channels > 2).unwrap_or(false)
     }
 
+    /// La primera vez que se reemplaza un audio en esta ejecución, queda una copia de cómo estaba.
+    fn keep_original(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if !self.kept.contains(path) {
+            crate::core::session::keep_original(path)?;
+            self.kept.insert(path.to_path_buf());
+        }
+        Ok(())
+    }
+
     fn write_file(&mut self, id: u32, path: PathBuf, now: f64) -> bool {
         let Some(f) = self.project.file(id) else { return false };
         if let Some(msg) = f.locked() {
@@ -1658,6 +1675,11 @@ impl LeonWaveApp {
             return false;
         }
         let (sr, stereo, version, l, r) = (f.sample_rate, f.stereo, f.version, f.l.clone(), f.r.clone());
+        if let Err(e) = self.keep_original(&path) {
+            self.log.push(LogKind::Error, e.clone());
+            self.toast(e, now);
+            return false;
+        }
         match crate::core::audio_io::write(&path, sr, &l, &r, stereo) {
             Ok(fmt) => {
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio").to_string();
@@ -1732,7 +1754,7 @@ impl LeonWaveApp {
         egui::Window::new("Reemplazar el archivo original").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.label(format!("Edición de Onda guarda los cambios directo en «{name}»."));
             ui.label(RichText::new(path.display().to_string()).size(10.5).color(theme::GRAY300));
-            ui.label("El original se reemplaza y no se puede recuperar (Deshacer solo funciona mientras el programa está abierto).");
+            ui.label("El original se reemplaza. La primera vez queda una copia en la carpeta «_originales», al lado del archivo.");
             if lossy {
                 ui.label(RichText::new("Es un MP3: se vuelve a codificar y pierde algo de calidad.").color(theme::AMBER));
             }

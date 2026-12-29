@@ -25,13 +25,15 @@ pub struct Origin {
     pub modified: Option<SystemTime>,
     /// No se encontró al abrir la sesión: las muestras son silencio de relleno.
     pub missing: bool,
+    /// Huella de las muestras de este canal (se calcula al guardar la primera vez).
+    pub hash: std::sync::OnceLock<u64>,
 }
 
 impl Origin {
     pub fn of(path: &Path) -> Option<Self> {
         let path = std::path::absolute(path).ok()?;
         let m = std::fs::metadata(&path).ok()?;
-        Some(Self { path, channel: 0, stereo: false, size: m.len(), modified: m.modified().ok(), missing: false })
+        Some(Self { path, channel: 0, stereo: false, size: m.len(), modified: m.modified().ok(), missing: false, hash: Default::default() })
     }
     /// ¿El archivo sigue igual que cuando se leyó?
     pub fn unchanged(&self) -> bool {
@@ -93,6 +95,18 @@ impl Samples {
     }
     pub fn origin(&self) -> Option<&Origin> {
         self.1.as_deref()
+    }
+    /// Huella del contenido (estable entre versiones): dos audios distintos del mismo largo difieren.
+    pub fn fingerprint(&self) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        self.chunks(2).fold(self.len() as u64, |h, c| {
+            let word = c[0].to_bits() as u64 | (c.get(1).map_or(0, |v| v.to_bits() as u64) << 32);
+            (h.rotate_left(23) ^ word).wrapping_mul(K)
+        })
+    }
+    /// La huella del canal según su origen: la anotada o, la primera vez, la de estas muestras.
+    pub fn origin_hash(&self) -> Option<u64> {
+        self.origin().map(|o| *o.hash.get_or_init(|| self.fingerprint()))
     }
     pub fn set_origin(&mut self, origin: Origin) {
         self.1 = Some(Arc::new(origin));
