@@ -325,6 +325,8 @@ pub enum Request {
     OpenSession,
     SaveSession,
     SaveSessionAs,
+    CollectFiles,
+    RelinkFiles,
     SaveFile,
     /// Audio soltado sobre el Multipista: archivos, pista de destino (None = pista nueva) y tiempo.
     DropAudio { paths: Vec<std::path::PathBuf>, track: Option<u32>, time: f64 },

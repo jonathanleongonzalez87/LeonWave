@@ -58,6 +58,26 @@ impl AudioFile {
     pub fn is_long(&self) -> bool {
         self.len() > super::audio_io::LONG_FRAMES
     }
+    /// El archivo de audio del que salió tal cual está (sin ediciones), si lo hay.
+    pub fn source(&self) -> Option<&super::samples::Origin> {
+        let l = self.l.origin().filter(|o| o.channel == 0 && o.stereo == self.stereo)?;
+        if self.stereo {
+            self.r.origin().filter(|o| o.channel == 1 && o.path == l.path)?;
+        }
+        Some(l)
+    }
+    /// ¿Falta su archivo y suena como silencio?
+    pub fn is_missing(&self) -> bool {
+        self.source().is_some_and(|o| o.missing)
+    }
+    /// Por qué no se puede editar, procesar ni exportar (si no se puede).
+    pub fn locked(&self) -> Option<&'static str> {
+        if self.is_missing() {
+            Some(super::audio_io::MISSING_MSG)
+        } else {
+            self.is_long().then_some(super::audio_io::LONG_MSG)
+        }
+    }
     pub fn duration(&self) -> f64 {
         self.len() as f64 / self.sample_rate as f64
     }

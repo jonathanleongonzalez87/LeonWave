@@ -7,8 +7,37 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Archivo del que salió un canal, mientras las muestras sigan siendo las que se leyeron de él: la
+/// sesión puede apuntar al archivo en vez de guardar el audio dentro.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    pub path: PathBuf,
+    /// 0 = izquierdo (o mono), 1 = derecho.
+    pub channel: u8,
+    pub stereo: bool,
+    /// Tamaño y fecha al leerlo, para saber si después cambió.
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// No se encontró al abrir la sesión: las muestras son silencio de relleno.
+    pub missing: bool,
+}
+
+impl Origin {
+    pub fn of(path: &Path) -> Option<Self> {
+        let path = std::path::absolute(path).ok()?;
+        let m = std::fs::metadata(&path).ok()?;
+        Some(Self { path, channel: 0, stereo: false, size: m.len(), modified: m.modified().ok(), missing: false })
+    }
+    /// ¿El archivo sigue igual que cuando se leyó?
+    pub fn unchanged(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == self.size && m.modified().ok() == self.modified)
+    }
+}
 
 /// Desde cuántas muestras por canal el audio va al disco (10 min a 48 kHz ≈ 110 MB en memoria).
 pub const SPILL_FRAMES: usize = 28_800_000;
@@ -22,12 +51,16 @@ struct Disk {
 enum Data {
     Mem(Vec<f32>),
     Disk(Disk),
+    /// Silencio de relleno: páginas en cero que casi no ocupan memoria.
+    Silent(memmap2::Mmap),
 }
 
 impl Data {
     fn slice(&self) -> &[f32] {
         match self {
             Data::Mem(v) => v,
+            // SAFETY: mapa anónimo de solo lectura, alineado a página y lleno de ceros.
+            Data::Silent(m) => unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<f32>(), m.len() / 4) },
             // SAFETY: el mapa empieza alineado a página, el archivo lo escribió `SampleWriter` con
             // f32 del mismo equipo y nadie más lo abre (es propio y se borra al cerrarse).
             Data::Disk(d) => unsafe { std::slice::from_raw_parts(d.map.as_ptr().cast::<f32>(), d.map.len() / 4) },
@@ -43,28 +76,46 @@ impl Clone for Data {
 }
 
 #[derive(Clone)]
-pub struct Samples(Arc<Data>);
+pub struct Samples(Arc<Data>, Option<Arc<Origin>>);
 
 impl Samples {
     pub fn from_vec(v: Vec<f32>) -> Self {
-        Self(Arc::new(Data::Mem(v)))
+        Self(Arc::new(Data::Mem(v)), None)
+    }
+    /// `n` muestras en cero, para un archivo que falta.
+    pub fn silent(n: usize) -> Result<Self, String> {
+        if n == 0 {
+            return Ok(Self::default());
+        }
+        let io = |e: std::io::Error| format!("no hay memoria para el audio que falta: {e}");
+        let map = memmap2::MmapOptions::new().len(n * 4).map_anon().and_then(|m| m.make_read_only()).map_err(io)?;
+        Ok(Self(Arc::new(Data::Silent(map)), None))
+    }
+    pub fn origin(&self) -> Option<&Origin> {
+        self.1.as_deref()
+    }
+    pub fn set_origin(&mut self, origin: Origin) {
+        self.1 = Some(Arc::new(origin));
     }
     /// ¿Ambos apuntan al mismo buffer? (canales mono enlazados)
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
     }
+    /// ¿Vive fuera de la memoria del programa? (copia de trabajo o relleno)
     pub fn on_disk(&self) -> bool {
-        matches!(*self.0, Data::Disk(_))
+        !matches!(*self.0, Data::Mem(_))
     }
     /// Acceso mutable: si los datos se comparten (deshacer, reproducción) o están en disco, se copian
     /// antes a memoria.
     pub fn make_mut(&mut self) -> &mut Vec<f32> {
-        if matches!(*self.0, Data::Disk(_)) {
+        // Lo que se edita deja de ser el contenido de su archivo de origen.
+        self.1 = None;
+        if self.on_disk() {
             self.0 = Arc::new(Data::clone(&self.0));
         }
         match Arc::make_mut(&mut self.0) {
             Data::Mem(v) => v,
-            Data::Disk(_) => unreachable!("se acaba de pasar a memoria"),
+            _ => unreachable!("se acaba de pasar a memoria"),
         }
     }
 }
@@ -220,7 +271,7 @@ impl SampleWriter {
                 file.set_len(keep as u64 * 4).map_err(io)?;
                 // SAFETY: archivo propio recién escrito, que nadie más modifica.
                 let map = unsafe { memmap2::Mmap::map(&file) }.map_err(io)?;
-                Ok(Samples(Arc::new(Data::Disk(Disk { map, _file: file }))))
+                Ok(Samples(Arc::new(Data::Disk(Disk { map, _file: file })), None))
             }
         }
     }

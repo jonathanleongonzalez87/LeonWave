@@ -1,22 +1,25 @@
-//! Sesiones `.lwx`: un solo archivo con el proyecto completo (pistas, clips, mezcla, marcadores,
-//! datos de addons) y el audio dentro. Los WAV originales del usuario nunca se tocan.
+//! Sesiones `.lwx`: el proyecto completo (pistas, clips, mezcla, marcadores, datos de addons). El
+//! audio abierto desde un archivo y no editado queda como referencia a ese archivo; las grabaciones
+//! y lo editado van dentro de la sesión. Los archivos originales del usuario nunca se tocan.
 //!
 //! Formato: `LWX1` · u32 LE = tamaño de la cabecera · cabecera JSON · audio en f32 LE
-//! (por cada archivo, en el orden de la cabecera: canal L y, si es estéreo, canal R).
+//! (por cada archivo incrustado, en el orden de la cabecera: canal L y, si es estéreo, canal R).
 //! Al abrir, todo valor que venga del archivo se valida: es un dato externo, no confiable.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::samples::{SampleWriter, Samples};
+use super::samples::{Origin, SampleWriter, Samples};
 use super::project::{AudioFile, Clip, FxSlot, Marker, Project, Env, Track, VideoClip, MAX_FX_SLOTS, MAX_VIDEO_LANES};
 
 const MAGIC: &[u8; 4] = b"LWX1";
 const VERSION: u32 = 1;
+/// Con audio referenciado: las versiones anteriores avisan que no la entienden.
+const VERSION_REFS: u32 = 2;
 /// Límites al abrir (un archivo corrupto o malicioso no puede pedir memoria sin tope).
 const MAX_HEADER: usize = 8 * 1024 * 1024;
 /// Cubre todo el audio que el programa deja cargar (estéreo, f32): lo que cabe en la sesión se puede abrir (Issue #148).
@@ -91,6 +94,17 @@ struct FileDto {
     frames: u64,
     dirty: bool,
     markers: Vec<MarkerDto>,
+    /// Si está, el audio no va dentro de la sesión.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<SourceRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceRef {
+    path: String,
+    /// Respecto de la carpeta de la sesión, para poder mover ambas juntas.
+    #[serde(default)]
+    rel: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -209,8 +223,10 @@ fn fx_from_dto(list: &[FxDto]) -> Result<Vec<FxSlot>, String> {
 /// Guarda la sesión. Escribe a un archivo temporal junto al destino y lo renombra al final:
 /// si algo falla a medias, la sesión anterior queda intacta.
 pub fn save(path: &Path, p: &Project) -> Result<(), String> {
+    let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let refs: Vec<Option<SourceRef>> = p.files.iter().map(|f| reference(f, dir.as_deref())).collect();
     let header = Header {
-        version: VERSION,
+        version: if refs.iter().any(Option::is_some) { VERSION_REFS } else { VERSION },
         session_name: p.session_name.clone(),
         tempo: p.tempo,
         bars: p.bars,
@@ -223,7 +239,9 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         files: p
             .files
             .iter()
-            .map(|f| FileDto {
+            .zip(refs)
+            .map(|(f, source)| FileDto {
+                source,
                 id: f.id,
                 name: f.name.clone(),
                 color: f.color,
@@ -285,7 +303,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
         w.write_all(MAGIC)?;
         w.write_all(&(json.len() as u32).to_le_bytes())?;
         w.write_all(&json)?;
-        for f in &p.files {
+        for (f, _) in p.files.iter().zip(&header.files).filter(|(_, d)| d.source.is_none()) {
             write_samples(&mut w, &f.l)?;
             if f.stereo {
                 write_samples(&mut w, &f.r)?;
@@ -328,7 +346,7 @@ fn check_counts(h: &Header) -> Result<(), String> {
 
 /// Bytes de audio que declara la cabecera.
 fn audio_bytes(h: &Header) -> Result<u64, String> {
-    h.files.iter().try_fold(0u64, |n, f| f.frames.checked_mul(if f.stereo { 8 } else { 4 })?.checked_add(n)).ok_or_else(|| "tamaño de audio inválido".into())
+    h.files.iter().filter(|f| f.source.is_none()).try_fold(0u64, |n, f| f.frames.checked_mul(if f.stereo { 8 } else { 4 })?.checked_add(n)).ok_or_else(|| "tamaño de audio inválido".into())
 }
 
 fn fin(v: f64, what: &str) -> Result<f64, String> {
@@ -349,17 +367,18 @@ pub fn load(path: &Path) -> Result<Project, String> {
         return Err("el archivo es demasiado grande para una sesión".into());
     }
     let file = std::fs::File::open(path).map_err(|e| format!("no se pudo abrir: {e}"))?;
-    read_from(&mut std::io::BufReader::new(file), meta.len())
+    let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    read_from(&mut std::io::BufReader::new(file), meta.len(), dir.as_deref())
 }
 
 #[cfg(test)]
 pub fn parse(bytes: &[u8]) -> Result<Project, String> {
-    read_from(&mut &bytes[..], bytes.len() as u64)
+    read_from(&mut &bytes[..], bytes.len() as u64, None)
 }
 
 /// Lee la sesión por partes: el audio va directo a su destino, sin tener además el archivo entero en
 /// memoria. `total` = tamaño del archivo; se compara con lo que declara la cabecera antes de reservar.
-fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
+fn read_from(src: &mut impl Read, total: u64, dir: Option<&Path>) -> Result<Project, String> {
     let io = |e: std::io::Error| format!("no se pudo leer: {e}");
     let mut head = [0u8; 8];
     if total < 8 {
@@ -376,7 +395,7 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
     let mut json = vec![0u8; hlen];
     src.read_exact(&mut json).map_err(io)?;
     let h: Header = serde_json::from_slice(&json).map_err(|e| format!("sesión dañada: {e}"))?;
-    if h.version != VERSION {
+    if h.version != VERSION && h.version != VERSION_REFS {
         return Err(format!("versión de sesión {} no compatible con esta versión de LeonWave", h.version));
     }
     check_counts(&h).map_err(|e| format!("sesión dañada: {e}"))?;
@@ -396,6 +415,11 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
             return Err("sesión dañada: frecuencia de muestreo inválida".into());
         }
     }
+    // Lo referenciado no lo limita el tamaño de la sesión: se le pone tope aparte.
+    let declared = h.files.iter().try_fold(0u64, |n, f| n.checked_add(f.frames));
+    if h.files.iter().any(|f| f.source.is_some() && f.frames > super::audio_io::MAX_FRAMES as u64) || declared.is_none_or(|n| n > super::audio_io::PROJECT_FRAMES_BUDGET as u64) {
+        return Err("sesión dañada: demasiado audio".into());
+    }
     if audio_bytes(&h).map_err(|e| format!("sesión dañada: {e}"))? != total - 8 - hlen as u64 {
         return Err("sesión dañada: el audio está incompleto o sobra".into());
     }
@@ -407,8 +431,10 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
             return Err("sesión dañada: archivos con el mismo id".into());
         }
         let n = f.frames as usize;
-        let l = read_samples(src, n)?;
-        let r = if f.stereo { Some(read_samples(src, n)?) } else { None };
+        let (l, r) = match &f.source {
+            Some(s) => resolve(s, dir, n, f.sample_rate, f.stereo)?,
+            None => (read_samples(src, n)?, if f.stereo { Some(read_samples(src, n)?) } else { None }),
+        };
         let mut af = AudioFile::new(f.id, &text(&f.name), f.color, f.sample_rate, l, r);
         af.dirty = f.dirty;
         for m in &f.markers {
@@ -495,6 +521,167 @@ fn read_from(src: &mut impl Read, total: u64) -> Result<Project, String> {
             None => Default::default(),
         },
     })
+}
+
+/// Ruta de disco local, absoluta y de un formato de audio que se abre. Una sesión ajena no puede
+/// hacer que el programa vaya a buscar a la red (UNC) ni a un dispositivo.
+fn safe_source(p: &Path) -> bool {
+    let local = match p.components().next() {
+        Some(Component::Prefix(x)) => matches!(x.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        Some(Component::RootDir) => cfg!(not(windows)),
+        _ => false,
+    };
+    local && p.is_absolute() && super::audio_io::is_openable(p)
+}
+
+/// ¿Se puede guardar la sesión apuntando al archivo de `f` en vez de llevar el audio dentro?
+/// No, si el archivo cambió, ya no está o vive en la carpeta temporal (se va a borrar).
+fn reference(f: &AudioFile, dir: Option<&Path>) -> Option<SourceRef> {
+    let o = f.source()?;
+    let temp = std::env::temp_dir();
+    if !safe_source(&o.path) || (!o.missing && (!o.unchanged() || o.path.starts_with(&temp))) {
+        return None;
+    }
+    Some(SourceRef { path: o.path.to_str()?.to_string(), rel: dir.and_then(|d| relative(d, &o.path)) })
+}
+
+/// Ruta de `file` respecto de `dir`, si están en el mismo disco.
+fn relative(dir: &Path, file: &Path) -> Option<String> {
+    let a: Vec<Component> = dir.components().collect();
+    let b: Vec<Component> = file.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    // Al menos el disco y su raíz.
+    if common < 2 {
+        return None;
+    }
+    let mut parts = vec![".."; a.len() - common];
+    for c in &b[common..] {
+        parts.push(c.as_os_str().to_str()?);
+    }
+    Some(parts.join("/"))
+}
+
+/// Canales de un archivo si es el que la sesión espera (mismo largo, frecuencia y canales).
+fn read_match(path: &Path, frames: usize, rate: u32, stereo: bool) -> Option<(Samples, Option<Samples>)> {
+    if !safe_source(path) {
+        return None;
+    }
+    let d = super::audio_io::read(path).ok()?;
+    (d.l.len() == frames && d.sample_rate == rate && d.r.is_some() == stereo).then_some((d.l, d.r))
+}
+
+/// Busca el audio referenciado: primero junto a la sesión y después donde estaba. Si no aparece (o
+/// cambió), queda silencio del mismo largo que recuerda la ruta, para no perder el montaje.
+fn resolve(s: &SourceRef, dir: Option<&Path>, frames: usize, rate: u32, stereo: bool) -> Result<(Samples, Option<Samples>), String> {
+    let path = PathBuf::from(&s.path);
+    if s.path.len() > 4096 || !safe_source(&path) {
+        return Err("sesión dañada: ruta de audio no permitida".into());
+    }
+    let near = dir.zip(s.rel.as_ref().filter(|r| r.len() <= 4096)).and_then(|(d, r)| std::path::absolute(d.join(r)).ok());
+    if let Some(found) = near.iter().chain([&path]).find_map(|p| read_match(p, frames, rate, stereo)) {
+        return Ok(found);
+    }
+    let silent = |channel: u8| -> Result<Samples, String> {
+        let mut x = Samples::silent(frames)?;
+        x.set_origin(Origin { path: path.clone(), channel, stereo, size: 0, modified: None, missing: true });
+        Ok(x)
+    };
+    Ok((silent(0)?, if stereo { Some(silent(1)?) } else { None }))
+}
+
+/// Cuántos archivos de la sesión no se encontraron.
+pub fn missing(p: &Project) -> Vec<PathBuf> {
+    p.files.iter().filter_map(|f| f.source().filter(|o| o.missing).map(|o| o.path.clone())).collect()
+}
+
+/// Tope de la búsqueda de archivos que faltan.
+const SEARCH_DEPTH: u32 = 4;
+const SEARCH_ENTRIES: usize = 20_000;
+
+/// Busca los archivos que faltan, por nombre, en `folder` y sus subcarpetas. Devuelve cuántos encontró.
+pub fn relink(p: &mut Project, folder: &Path) -> usize {
+    let mut names: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut dirs = vec![(folder.to_path_buf(), 0)];
+    let mut seen = 0;
+    while let Some((d, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten().take(SEARCH_ENTRIES.saturating_sub(seen)) {
+            seen += 1;
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() && depth < SEARCH_DEPTH {
+                dirs.push((e.path(), depth + 1));
+            } else if kind.is_file() {
+                names.entry(e.file_name().to_string_lossy().to_lowercase()).or_default().push(e.path());
+            }
+        }
+    }
+    let mut found = 0;
+    for f in &mut p.files {
+        let Some(o) = f.source().filter(|o| o.missing) else { continue };
+        let Some(name) = o.path.file_name() else { continue };
+        let Some(list) = names.get(&name.to_string_lossy().to_lowercase()) else { continue };
+        let Some((l, r)) = list.iter().find_map(|c| read_match(c, f.len(), f.sample_rate, f.stereo)) else { continue };
+        f.r = r.unwrap_or_else(|| l.clone());
+        f.l = l;
+        f.version = super::project::next_version();
+        found += 1;
+    }
+    found
+}
+
+/// «Recoger archivos»: copia junto a la sesión, en `<nombre>_archivos`, el audio referenciado que está
+/// en otra parte, y lo apunta ahí. Nunca pisa un archivo. Devuelve cuántos copió; falta guardar.
+pub fn collect(p: &mut Project, session: &Path) -> Result<usize, String> {
+    let session = std::path::absolute(session).map_err(|e| e.to_string())?;
+    let (Some(parent), Some(stem)) = (session.parent(), session.file_stem()) else { return Err("ruta de sesión inválida".into()) };
+    let mut name = stem.to_os_string();
+    name.push("_archivos");
+    let dir = parent.join(name);
+    let mut copied: HashMap<PathBuf, Origin> = HashMap::new();
+    let mut n = 0;
+    for f in &mut p.files {
+        let Some(o) = f.source().filter(|o| !o.missing && o.unchanged() && !o.path.starts_with(&dir)).cloned() else { continue };
+        let new = match copied.get(&o.path) {
+            Some(x) => x.clone(),
+            None => {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("no se pudo crear la carpeta de archivos: {e}"))?;
+                let dest = copy_new(&o.path, &dir).map_err(|e| format!("no se pudo copiar {}: {e}", o.path.display()))?;
+                let x = Origin::of(&dest).ok_or("no se pudo leer la copia")?;
+                copied.insert(o.path.clone(), x.clone());
+                n += 1;
+                x
+            }
+        };
+        for (channel, s) in [&mut f.l, &mut f.r].into_iter().enumerate().take(if f.stereo { 2 } else { 1 }) {
+            s.set_origin(Origin { channel: channel as u8, stereo: o.stereo, ..new.clone() });
+        }
+        if !f.stereo {
+            f.r = f.l.clone();
+        }
+    }
+    Ok(n)
+}
+
+/// Copia `from` dentro de `dir` con su nombre o, si ya existe, con un número: nunca sobrescribe.
+fn copy_new(from: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let stem = from.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = from.extension().unwrap_or_default().to_string_lossy().into_owned();
+    let mut src = std::fs::File::open(from)?;
+    for i in 1..1000 {
+        let dest = dir.join(if i == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({i}).{ext}") });
+        let mut out = match std::fs::File::create_new(&dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
+            drop(out);
+            // La copia a medias la acaba de crear esta función.
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
+        }
+        return Ok(dest);
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Muestras f32 LE; un valor no finito (archivo corrupto) se vuelve silencio.

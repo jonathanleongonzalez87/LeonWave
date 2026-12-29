@@ -100,6 +100,8 @@ pub struct LeonWaveApp {
     splash: Option<Splash>,
     /// Archivo .lwx de la sesión actual (None = sesión sin guardar todavía).
     session_path: Option<PathBuf>,
+    /// Aviso de audios que no se encontraron al abrir.
+    show_missing: bool,
     /// Cambios hechos / cambios al momento de guardar: distintos = hay cambios sin guardar.
     edits: u64,
     saved_edits: u64,
@@ -247,6 +249,7 @@ impl LeonWaveApp {
             logo,
             splash,
             session_path: None,
+            show_missing: false,
             edits: 0,
             saved_edits: 0,
             pending: None,
@@ -595,6 +598,8 @@ impl LeonWaveApp {
                 Request::SaveSessionAs => {
                     self.save_session(true, now);
                 }
+                Request::CollectFiles => self.collect_files(now),
+                Request::RelinkFiles => self.relink_files(now),
                 Request::OpenSession => {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Sesión de LeonWave", &["lwx"]).pick_file() {
                         if self.unsaved() {
@@ -1239,6 +1244,70 @@ impl LeonWaveApp {
         self.project.files.iter().fold(self.edits.wrapping_add(1), |h, f| h.wrapping_mul(1_000_003).wrapping_add(f.version))
     }
 
+    /// Copia junto a la sesión el audio que está en otras carpetas y la vuelve a guardar.
+    fn collect_files(&mut self, now: f64) {
+        if self.session_path.is_none() && !self.save_session(false, now) {
+            return;
+        }
+        let Some(path) = self.session_path.clone() else { return };
+        let result = crate::core::session::collect(&mut self.project, &path);
+        // Aun si falló a mitad, lo ya copiado queda apuntado y se guarda.
+        let saved = self.save_session(false, now);
+        match result {
+            Ok(n) if saved => self.toast(format!("Archivos recogidos: {n}"), now),
+            Ok(_) => {}
+            Err(e) => {
+                self.log.push(LogKind::Error, e.clone());
+                self.toast(e, now);
+            }
+        }
+    }
+
+    fn relink_files(&mut self, now: f64) {
+        let Some(folder) = rfd::FileDialog::new().set_title("Carpeta donde están los audios").pick_folder() else { return };
+        let found = crate::core::session::relink(&mut self.project, &folder);
+        let left = crate::core::session::missing(&self.project).len();
+        if found > 0 {
+            // Deshacer no debe devolver el silencio de relleno.
+            self.history = History::default();
+            self.caches = Caches::default();
+            self.mix_dirty = true;
+            self.edits += 1;
+        }
+        self.show_missing = left > 0;
+        let msg = format!("Archivos encontrados: {found}. Faltan: {left}");
+        self.log.push(LogKind::Info, msg.clone());
+        self.toast(msg, now);
+    }
+
+    fn missing_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_missing || self.pending.is_some() {
+            return;
+        }
+        let missing = crate::core::session::missing(&self.project);
+        let (mut search, mut close) = (false, missing.is_empty());
+        egui::Window::new("Archivos que faltan").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label("No se encontraron estos audios (o cambiaron). Suenan en silencio:");
+            for p in missing.iter().take(8) {
+                ui.label(RichText::new(format!("• {}", p.display())).color(theme::CREAM));
+            }
+            if missing.len() > 8 {
+                ui.label(format!("... y {} más", missing.len() - 8));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                search = ui.button("Buscar en una carpeta...").clicked();
+                close |= ui.button("Dejar en silencio").clicked();
+            });
+        });
+        if search {
+            self.requests.push(Request::RelinkFiles);
+        }
+        if close || search {
+            self.show_missing = false;
+        }
+    }
+
     /// Copia periódica en otro hilo. No mientras se graba: la toma se escribe aparte.
     fn autosave_tick(&mut self, ctx: &egui::Context, now: f64) {
         if self.autosave.is_none() {
@@ -1270,7 +1339,9 @@ impl LeonWaveApp {
             return;
         }
         // La copia incrusta el audio: con archivos muy largos llenaría el disco cada minuto.
-        if self.project.files.iter().any(|f| f.is_long()) || self.project.loaded_frames() > crate::core::audio_io::MEMORY_FRAMES_BUDGET {
+        // Lo referenciado no se copia: solo cuenta lo que iría dentro.
+        let inside = || self.project.files.iter().filter(|f| f.source().is_none());
+        if inside().any(|f| f.is_long()) || inside().map(|f| f.len()).sum::<usize>() > crate::core::audio_io::MEMORY_FRAMES_BUDGET {
             let msg = "Sin autoguardado: la sesión tiene demasiado audio. Guarda a mano con Ctrl+S";
             self.log.push(LogKind::Warn, msg.to_string());
             self.toast(msg, now);
@@ -1387,6 +1458,7 @@ impl LeonWaveApp {
         self.ctx.src.clear();
         self.overwrite_ok.clear();
         self.overwrite_ask = None;
+        self.show_missing = !crate::core::session::missing(&self.project).is_empty();
     }
 
     /// Aplica la disposición guardada en la sesión; si está dañada o vacía, se deja la actual.
@@ -1488,8 +1560,8 @@ impl LeonWaveApp {
     fn export(&mut self, now: f64) {
         let (name, sr, l, r) = if self.ctx.mode == EditMode::Destructive {
             let Some(f) = self.project.file(self.ctx.active_file) else { return };
-            if f.is_long() {
-                self.toast(crate::core::audio_io::LONG_MSG, now);
+            if let Some(msg) = f.locked() {
+                self.toast(msg, now);
                 return;
             }
             let g = dsp::db_to_lin(self.project.out_gain_db as f64) as f32;
@@ -1498,6 +1570,10 @@ impl LeonWaveApp {
             crate::core::fx::render_master(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r, g);
             (f.name.clone(), f.sample_rate, l, r)
         } else {
+            if self.project.files.iter().any(|f| f.is_missing()) {
+                self.toast("Faltan archivos de audio: la mezcla saldría incompleta. Búscalos antes de exportar", now);
+                return;
+            }
             let (l, r) = dsp::mixdown(&self.project);
             (self.project.session_name.replace(".lwx", "_mezcla.wav"), SESSION_RATE, l, r)
         };
@@ -1577,8 +1653,8 @@ impl LeonWaveApp {
 
     fn write_file(&mut self, id: u32, path: PathBuf, now: f64) -> bool {
         let Some(f) = self.project.file(id) else { return false };
-        if f.is_long() {
-            self.toast(crate::core::audio_io::LONG_MSG, now);
+        if let Some(msg) = f.locked() {
+            self.toast(msg, now);
             return false;
         }
         let (sr, stereo, version, l, r) = (f.sample_rate, f.stereo, f.version, f.l.clone(), f.r.clone());
@@ -2005,6 +2081,15 @@ impl LeonWaveApp {
                     }
                     if theme::menu_item(ui, Some(Icon::Save), "Guardar sesión como...", Some("Ctrl+Shift+S"), true, false).clicked() {
                         self.requests.push(Request::SaveSessionAs);
+                        ui.close_menu();
+                    }
+                    if theme::menu_item(ui, Some(Icon::Save), "Recoger archivos junto a la sesión", None, true, false).clicked() {
+                        self.requests.push(Request::CollectFiles);
+                        ui.close_menu();
+                    }
+                    let missing = self.project.files.iter().any(|f| f.is_missing());
+                    if theme::menu_item(ui, Some(Icon::Folder), "Buscar archivos que faltan...", None, missing, false).clicked() {
+                        self.requests.push(Request::RelinkFiles);
                         ui.close_menu();
                     }
                 }
@@ -2664,6 +2749,7 @@ impl eframe::App for LeonWaveApp {
         self.handle_leftover_drops(ctx, now);
         self.pending_dialog(ctx, now);
         self.recovery_dialog(ctx, now);
+        self.missing_dialog(ctx);
         self.autosave_tick(ctx, now);
         self.overwrite_dialog(ctx, now);
         self.drop_dialog(ctx, now);
