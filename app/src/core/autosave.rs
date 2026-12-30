@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::audio_io::MAX_FRAMES;
 use super::project::Project;
+use super::samples::{SampleWriter, Samples};
 use super::session;
 
 /// Cada cuánto se guarda una copia si hubo cambios.
@@ -336,7 +337,7 @@ pub fn orphans(dir: &Path) -> Vec<Orphan> {
     out
 }
 
-fn read_take(path: &Path) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
+fn read_take(path: &Path) -> Result<(u32, Samples, Samples), String> {
     let io = |e: std::io::Error| format!("no se pudo leer la toma: {e}");
     let f = File::open(path).map_err(io)?;
     let mut r = std::io::BufReader::new(f).take(8 + MAX_FRAMES as u64 * 8);
@@ -346,7 +347,8 @@ fn read_take(path: &Path) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
     if &head[..4] != TAKE_MAGIC || !(8_000..=384_000).contains(&rate) {
         return Err("toma dañada".into());
     }
-    let (mut l, mut rr) = (vec![], vec![]);
+    // Una toma larga va a la copia de trabajo en disco, no a memoria.
+    let (mut l, mut rr) = (SampleWriter::default(), SampleWriter::default());
     let mut frame = [0u8; 8];
     // Un cuadro a medias al final (corte en plena escritura) se ignora.
     while r.read_exact(&mut frame).is_ok() {
@@ -354,7 +356,7 @@ fn read_take(path: &Path) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
         l.push(v(&frame[..4]));
         rr.push(v(&frame[4..]));
     }
-    Ok((rate, l, rr))
+    Ok((rate, l.finish(usize::MAX)?, rr.finish(usize::MAX)?))
 }
 
 /// Reconstruye el proyecto: la copia de la sesión más las tomas como medios nuevos.

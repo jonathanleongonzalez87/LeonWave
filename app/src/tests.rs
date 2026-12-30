@@ -1123,14 +1123,14 @@ fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
     let clips = p.tracks[0].clips.len();
     c.rec_start = 2.0;
     let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone(), r: sine, truncated: false });
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone().into(), r: sine.into(), truncated: false, name: None });
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     assert_eq!(p.files.len(), n + 1);
     let clip = p.tracks[0].clips.last().unwrap();
     assert_eq!(p.tracks[0].clips.len(), clips + 1);
     assert!((clip.start - 2.0).abs() < 1e-9 && (clip.len - 1.0).abs() < 0.01);
     // Una toma casi vacía se descarta.
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10], r: vec![0.0; 10], truncated: false });
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10].into(), r: vec![0.0; 10].into(), truncated: false, name: None });
     assert!(call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).is_err());
 }
 
@@ -1243,7 +1243,7 @@ fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
     c.rec_start = 4.0;
     c.punch_end = Some(6.0);
     let long: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: long.clone(), r: long, truncated: false });
+    c.take = Some(crate::core::record::Take { rate: 44_100, l: long.clone().into(), r: long.into(), truncated: false, name: None });
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     let mut cl: Vec<(f64, f64, f64)> = p.tracks[0].clips.iter().map(|x| (x.start, x.len, x.offset)).collect();
     cl.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1811,7 +1811,7 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
     c.mode = crate::core::context::EditMode::NonDestructive;
     let tid = p.tracks[0].id;
     call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
-    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n], r: vec![0.2; n], truncated: false };
+    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n].into(), r: vec![0.2; n].into(), truncated: false, name: None };
     // 40 ms de latencia: una toma que empezó en 2 s queda en 1,96 s.
     c.input_latency_ms = 40.0;
     c.rec_start = 2.0;
@@ -3912,6 +3912,58 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
     assert_eq!(*q.files[0].l, *p.files[0].l, "se abre la copia conservada");
     std::fs::rename(base.join("audio").join("_originales"), base.join("aparte")).unwrap();
     assert!(session::load(&ses).unwrap().files[0].is_missing(), "el cambiado no se toma por bueno");
+}
+
+#[test]
+fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
+    use crate::core::take_file::{folder, TakeFile};
+    let ses = std::path::Path::new("C:/peli/Escena 1.lwx");
+    assert_eq!(folder(Some(ses)).unwrap(), std::path::Path::new("C:/peli/Escena 1 - Grabaciones"));
+    let dir = tmp_path("tomas");
+    let l: Vec<f32> = (0..3000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+    let r: Vec<f32> = l.iter().map(|v| -v).collect();
+    let mut a = TakeFile::create(&dir, 48_000).unwrap();
+    a.push(&l, &r).unwrap();
+    let crate::core::take_file::Finished { l: al, r: ar, path, warning } = a.finish().unwrap();
+    assert!(warning.is_none());
+    assert_eq!(path.file_name().unwrap(), "Toma 1.wav");
+    let back = crate::core::audio_io::read(&path).unwrap();
+    assert_eq!((back.sample_rate, &back.l[..], &back.r.as_ref().unwrap()[..]), (48_000, &l[..], &r[..]));
+    assert_eq!(&al[..], &l[..]);
+    assert_eq!(ar.origin().unwrap().channel, 1);
+    let b = TakeFile::create(&dir, 48_000).unwrap();
+    assert_eq!(b.path.file_name().unwrap(), "Toma 2.wav");
+}
+
+#[test]
+fn los_picos_de_un_audio_largo_se_guardan_y_se_vuelven_a_leer() {
+    use crate::core::caches::Caches;
+    use crate::core::samples::{Origin, SampleWriter};
+    let dir = tmp_path("picos");
+    let src = tmp_path("origen.bin");
+    std::fs::write(&src, b"audio").unwrap();
+    let canal = || {
+        let mut w = SampleWriter::with_limit(100);
+        (0..5000).for_each(|i| w.push((i as f32 * 0.01).sin() * 0.5));
+        let mut s = w.finish(usize::MAX).unwrap();
+        s.set_origin(Origin::of(&src).unwrap());
+        s
+    };
+    let f = crate::core::project::AudioFile::new(1, "a.wav", [0, 0, 0], 48_000, canal(), Some(canal()));
+    let mut a = Caches::default();
+    a.peak_dir = Some(dir.clone());
+    let first = a.peaks(&f).max_l.clone();
+    let pk = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    // Se altera un valor guardado: si la segunda lectura lo trae, salió del disco.
+    let mut data = std::fs::read(&pk).unwrap();
+    let at = data.len() - 4;
+    data[at..].copy_from_slice(&0.9f32.to_le_bytes());
+    std::fs::write(&pk, data).unwrap();
+    let mut b = Caches::default();
+    b.peak_dir = Some(dir);
+    let again = b.peaks(&f);
+    assert_eq!(again.max_l, first);
+    assert_eq!(*again.max_r.last().unwrap(), 0.9);
 }
 
 #[test]

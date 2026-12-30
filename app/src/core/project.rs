@@ -92,6 +92,15 @@ impl AudioFile {
         fr.extend_from_slice(r);
         self.grow = Some(from);
     }
+    /// Cambia el audio por el de una toma recién cerrada, enlazado a su archivo.
+    pub fn set_take(&mut self, l: Samples, r: Samples) {
+        self.l = l;
+        self.r = r;
+        self.stereo = true;
+        self.grow = None;
+        self.dirty = false;
+        self.version = next_version();
+    }
     /// Acceso mutable a los dos canales; marca la versión nueva y "modificado".
     pub fn channels_mut(&mut self) -> (&mut Vec<f32>, &mut Vec<f32>) {
         self.grow = None;

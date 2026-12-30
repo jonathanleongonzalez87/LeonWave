@@ -101,43 +101,41 @@ impl Addon for MultitrackModule {
             if take.l.len() < (take.rate as usize / 20) {
                 return Err("La toma es demasiado corta; se descartó".into());
             }
-            if take.l.len() > audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
+            if !take.l.on_disk() && take.l.len() > audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
                 return Err("No hay memoria suficiente en la sesión para la toma".into());
             }
             if cx.project.files.len() >= 4096 {
                 return Err("demasiados archivos en la sesión".into());
             }
             let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
-            let mut take = take;
+            // Punch y latencia se aplican al clip: el archivo de la toma queda entero.
             // Punch: la toma termina en el punto de salida y reemplaza lo que había en el rango.
             let punch = cx.ctx.punch_end.take().map(|end| (cx.ctx.rec_start, end));
+            let mut usable = take.l.len();
             if let Some((s, e)) = punch {
-                let keep = (((e - s).max(0.0)) * take.rate as f64) as usize;
-                take.l.truncate(keep);
-                take.r.truncate(keep);
-                if take.l.len() < take.rate as usize / 20 {
+                usable = usable.min((((e - s).max(0.0)) * take.rate as f64) as usize);
+                if usable < take.rate as usize / 20 {
                     return Err("La toma del punch es demasiado corta; se descartó".into());
                 }
             }
             // Compensación de latencia de entrada: la toma se adelanta lo que tardó en llegar el sonido.
             let lat = (cx.ctx.input_latency_ms.clamp(0.0, 500.0) as f64) / 1000.0;
             let mut start = cx.ctx.rec_start.clamp(0.0, 86_400.0) - lat;
+            let mut cut = 0;
             if start < 0.0 {
-                let cut = ((-start * take.rate as f64) as usize).min(take.l.len());
-                take.l.drain(..cut);
-                take.r.drain(..cut);
+                cut = ((-start * take.rate as f64) as usize).min(usable);
                 start = 0.0;
-                if take.l.len() < take.rate as usize / 20 {
+                if usable - cut < take.rate as usize / 20 {
                     return Err("La toma es demasiado corta tras compensar la latencia; se descartó".into());
                 }
             }
+            let (offset, dur) = (cut as f64 / take.rate as f64, (usable - cut) as f64 / take.rate as f64);
             let n = cx.project.files.len() + 1;
             let fid = cx.project.alloc_id();
             let color = PALETTE[cx.project.files.len() % PALETTE.len()];
-            let name = format!("Toma {n}.wav");
-            let file = AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r));
-            let dur = file.duration();
-            cx.project.files.push(file);
+            let name = take.name.clone().unwrap_or_else(|| format!("Toma {n}.wav"));
+            let title: String = name.trim_end_matches(".wav").to_string();
+            cx.project.files.push(AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r)));
             let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
             cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
             let cid = cx.project.alloc_id();
@@ -146,9 +144,9 @@ impl Addon for MultitrackModule {
             if let Some((s, e)) = punch {
                 punch_cut(tr, start, start + dur.min(e - s), extra);
             }
-            tr.clips.push(Clip { id: cid, title: format!("Toma {n}"), file: fid, start, offset: 0.0, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+            tr.clips.push(Clip { id: cid, title, file: fid, start, offset, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
             cx.ctx.selected_clip = Some((tid, cid));
-            Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tope de 10 min" } else { "" }))
+            Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tamaño máximo de un WAV" } else { "" }))
         }).category("Clip"))?;
 
         r.operator(op("add_track", "Añadir pista", |cx, _| {

@@ -1,5 +1,5 @@
-//! Captura de audio desde el dispositivo de entrada (cpal). El audio se acumula en memoria
-//! (tope de `MAX_REC_SECS`) y al detener se entrega como un medio nuevo; nunca se pisa un archivo.
+//! Captura de audio desde el dispositivo de entrada (cpal). La aplicación retira lo capturado en
+//! cada cuadro y lo escribe en un WAV (`take_file`); en memoria solo queda lo aún no retirado.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,9 +8,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
 
 use super::audio::{AudioPrefs, MonitorTap};
+use super::samples::Samples;
 
-/// Duración máxima de una toma (límite de memoria: ~2 canales × 4 bytes × 48 kHz × 600 s ≈ 230 MB).
-pub const MAX_REC_SECS: f64 = 600.0;
+/// Largo máximo de una toma: un WAV no pasa de 4 GB (casi 3 h estéreo a 48 kHz).
+pub const MAX_REC_FRAMES: usize = 500_000_000;
 
 /// Cuadros por bloque del resumen de onda en vivo.
 pub const WAVE_BLOCK: usize = 512;
@@ -39,9 +40,11 @@ pub struct Recorder {
 #[derive(Clone, Debug)]
 pub struct Take {
     pub rate: u32,
-    pub l: Vec<f32>,
-    pub r: Vec<f32>,
+    pub l: Samples,
+    pub r: Samples,
     pub truncated: bool,
+    /// Nombre del archivo en que quedó la toma.
+    pub name: Option<String>,
 }
 
 impl Recorder {
@@ -58,8 +61,8 @@ impl Recorder {
         let cfg: cpal::StreamConfig = config.into();
         let shared = Arc::new(Shared::default());
         if let Ok(mut d) = shared.data.lock() {
-            d.0.reserve(rate as usize * 30);
-            d.1.reserve(rate as usize * 30);
+            d.0.reserve(rate as usize);
+            d.1.reserve(rate as usize);
         }
         let stream = match fmt {
             cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
@@ -73,11 +76,9 @@ impl Recorder {
 
     /// Entrega (y quita) lo capturado desde la última llamada: para escribirlo en un archivo mientras se graba.
     pub fn drain(&self) -> (Vec<f32>, Vec<f32>) {
-        self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default()
-    }
-    /// Copia de lo capturado desde la muestra `from`, sin quitarlo.
-    pub fn copy_from(&self, from: usize) -> (Vec<f32>, Vec<f32>) {
-        self.shared.data.lock().map(|d| (d.0.get(from..).unwrap_or_default().to_vec(), d.1.get(from..).unwrap_or_default().to_vec())).unwrap_or_default()
+        // Se deja sitio reservado para que el hilo de audio no tenga que pedir memoria.
+        let room = self.rate as usize / 5;
+        self.shared.data.lock().map(|mut d| (std::mem::replace(&mut d.0, Vec::with_capacity(room)), std::mem::replace(&mut d.1, Vec::with_capacity(room)))).unwrap_or_default()
     }
     /// Resumen de onda compartido con la interfaz.
     pub fn wave(&self) -> Arc<Mutex<Vec<(f32, f32)>>> {
@@ -96,12 +97,10 @@ impl Recorder {
     pub fn failed(&self) -> bool {
         self.shared.error.load(Ordering::Relaxed)
     }
-    /// Detiene la captura y entrega la toma.
-    pub fn finish(self) -> Take {
-        let truncated = self.shared.full.load(Ordering::Relaxed);
+    /// Detiene la captura y entrega lo que faltaba por retirar.
+    pub fn finish(self) -> (Vec<f32>, Vec<f32>) {
         drop(self._stream);
-        let (l, r) = self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default();
-        Take { rate: self.rate, l, r, truncated }
+        self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default()
     }
 }
 
@@ -111,7 +110,7 @@ where
     f32: cpal::FromSample<T>,
 {
     let ch = channels.max(1) as usize;
-    let cap = (MAX_REC_SECS * rate as f64) as usize;
+    let cap = MAX_REC_FRAMES;
     let err = shared.clone();
     let (mut bmin, mut bmax, mut bn) = (0.0f32, 0.0f32, 0usize);
     device
@@ -154,7 +153,7 @@ where
                         (bmin, bmax, bn) = (0.0, 0.0, 0);
                     }
                 }
-                shared.frames.store(d.0.len(), Ordering::Relaxed);
+                shared.frames.fetch_add(data.len() / ch, Ordering::Relaxed);
                 // Tope de ~120 ms en la cola de monitoreo para que la latencia no crezca.
                 if let Some((_, q)) = &mut mon {
                     let cap = (rate as usize) * 12 / 100;
