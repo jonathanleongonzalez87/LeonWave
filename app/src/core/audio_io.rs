@@ -18,7 +18,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::samples::{SampleWriter, Samples};
+use super::samples::{Origin, SampleWriter, Samples};
 use super::wav;
 
 /// Tope de tamaño del archivo a abrir (el máximo de un WAV).
@@ -31,6 +31,7 @@ pub const PROJECT_FRAMES_BUDGET: usize = 2 * MAX_FRAMES;
 /// editar, procesar ni exportar: esas operaciones lo copiarían entero a memoria.
 pub const LONG_FRAMES: usize = 120_000_000;
 pub const LONG_MSG: &str = "Este audio pasa de 41 minutos: por ahora solo se puede reproducir y montar en la Multipista";
+pub const MISSING_MSG: &str = "Falta el archivo de este audio: búscalo con «Archivo > Buscar archivos que faltan»";
 /// Tope del audio que se produce o queda en memoria (grabaciones, Kratos, ediciones): ≈ 2,4 GB.
 pub const MEMORY_FRAMES_BUDGET: usize = 300_000_000;
 /// Hasta este tamaño un WAV se lee entero con el lector propio; más grande, por partes.
@@ -82,7 +83,23 @@ pub fn is_openable(p: &Path) -> bool {
 }
 
 /// Abre un archivo de audio. Más de 2 canales: se usan los dos primeros.
+/// Las muestras recuerdan de qué archivo salieron.
 pub fn read(path: &Path) -> Result<Decoded, String> {
+    // Se anota antes de leer: si cambia a mitad de camino, se detecta.
+    let origin = Origin::of(path);
+    let mut d = read_file(path)?;
+    if let Some(mut o) = origin {
+        o.stereo = d.r.is_some();
+        d.l.set_origin(o.clone());
+        if let Some(r) = &mut d.r {
+            o.channel = 1;
+            r.set_origin(o);
+        }
+    }
+    Ok(d)
+}
+
+fn read_file(path: &Path) -> Result<Decoded, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("no se pudo leer: {e}"))?;
     if !meta.is_file() {
         return Err("no es un archivo".into());

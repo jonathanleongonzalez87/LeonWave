@@ -3708,3 +3708,123 @@ mod buses {
         assert_eq!(en, vec![4_000], "ambas pistas deben caer en la misma muestra: {en:?}");
     }
 }
+
+/// Carpeta de pruebas fuera de la temporal del sistema (lo que está ahí no se referencia).
+fn ref_dir(name: &str) -> std::path::PathBuf {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("test-refs-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn session_with_file(dir: &std::path::Path) -> (crate::core::project::Project, std::path::PathBuf) {
+    use crate::core::{audio_io, project::AudioFile, project::Project};
+    let wav = dir.join("audio").join("toma.wav");
+    std::fs::create_dir_all(wav.parent().unwrap()).unwrap();
+    let x: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+    audio_io::write(&wav, 48_000, &x, &x, true).unwrap();
+    let d = audio_io::read(&wav).unwrap();
+    let mut p = Project::empty();
+    let id = p.alloc_id();
+    p.files.push(AudioFile::new(id, "toma.wav", [1, 2, 3], d.sample_rate, d.l, d.r));
+    (p, wav)
+}
+
+#[test]
+fn la_sesion_apunta_al_archivo_y_sobrevive_a_mover_la_carpeta() {
+    use crate::core::session;
+    let base = ref_dir("mover");
+    let first = base.join("a");
+    let (mut p, _) = session_with_file(&first);
+    let ses = first.join("s.lwx");
+    session::save(&ses, &p).unwrap();
+    assert!(std::fs::metadata(&ses).unwrap().len() < 4096, "el audio no va dentro");
+    let second = base.join("b");
+    std::fs::rename(&first, &second).unwrap();
+    let q = session::load(&second.join("s.lwx")).unwrap();
+    assert!(session::missing(&q).is_empty());
+    assert_eq!(*q.files[0].l, *p.files[0].l);
+    // Editado: el audio pasa a ir dentro de la sesión.
+    p = q;
+    p.files[0].channels_mut().0[0] = 0.25;
+    assert!(p.files[0].source().is_none());
+    let edited = second.join("editada.lwx");
+    session::save(&edited, &p).unwrap();
+    assert!(std::fs::metadata(&edited).unwrap().len() > 4800 * 8);
+    assert_eq!(session::load(&edited).unwrap().files[0].l[0], 0.25);
+}
+
+#[test]
+fn si_falta_un_archivo_no_se_pierde_la_referencia_y_se_puede_reubicar() {
+    use crate::core::session;
+    let base = ref_dir("falta");
+    let (p, wav) = session_with_file(&base.join("a"));
+    let ses = base.join("a").join("s.lwx");
+    session::save(&ses, &p).unwrap();
+    let elsewhere = base.join("otra").join("sub");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::rename(&wav, elsewhere.join("toma.wav")).unwrap();
+    let q = session::load(&ses).unwrap();
+    assert!(q.files[0].is_missing() && q.files[0].len() == 4800 && q.files[0].l.iter().all(|v| *v == 0.0));
+    // Guardar así no convierte el silencio en el audio de la sesión.
+    session::save(&ses, &q).unwrap();
+    let mut q = session::load(&ses).unwrap();
+    assert!(q.files[0].is_missing());
+    assert_eq!(session::relink(&mut q, &base.join("otra")), 1);
+    assert!(!q.files[0].is_missing());
+    assert_eq!(*q.files[0].r, *p.files[0].r);
+}
+
+#[test]
+fn recoger_archivos_copia_junto_a_la_sesion_sin_pisar() {
+    use crate::core::session;
+    let base = ref_dir("recoger");
+    let (mut p, wav) = session_with_file(&base.join("fuera"));
+    let ses = base.join("proyecto").join("s.lwx");
+    let dir = base.join("proyecto").join("s_archivos");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("toma.wav"), b"ajeno").unwrap();
+    assert_eq!(session::collect(&mut p, &ses).unwrap(), 1);
+    assert_eq!(std::fs::read(dir.join("toma.wav")).unwrap(), b"ajeno");
+    session::save(&ses, &p).unwrap();
+    std::fs::remove_file(&wav).unwrap();
+    let q = session::load(&ses).unwrap();
+    assert!(session::missing(&q).is_empty());
+    assert_eq!(session::collect(&mut p, &ses).unwrap(), 0);
+}
+
+#[test]
+fn una_sesion_no_puede_mandar_a_buscar_audio_a_la_red() {
+    use crate::core::session;
+    let base = ref_dir("red");
+    let (p, _) = session_with_file(&base);
+    let ses = base.join("s.lwx");
+    session::save(&ses, &p).unwrap();
+    let bytes = std::fs::read(&ses).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
+    v["files"][0]["source"] = serde_json::json!({"path": "\\\\servidor\\recurso\\a.wav"});
+    let json = serde_json::to_vec(&v).unwrap();
+    let mut bad = b"LWX1".to_vec();
+    bad.extend((json.len() as u32).to_le_bytes());
+    bad.extend(json);
+    std::fs::write(&ses, bad).unwrap();
+    assert!(session::load(&ses).is_err());
+}
+
+#[test]
+fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra() {
+    use crate::core::{audio_io, session};
+    let base = ref_dir("cambio");
+    let (p, wav) = session_with_file(&base);
+    let ses = base.join("s.lwx");
+    session::save(&ses, &p).unwrap();
+    // Mismo largo, frecuencia y canales, otro contenido.
+    let other = vec![0.1f32; 4800];
+    session::keep_original(&wav).unwrap();
+    audio_io::write(&wav, 48_000, &other, &other, true).unwrap();
+    let q = session::load(&ses).unwrap();
+    assert!(!q.files[0].is_missing());
+    assert_eq!(*q.files[0].l, *p.files[0].l, "se abre la copia conservada");
+    std::fs::rename(base.join("audio").join("_originales"), base.join("aparte")).unwrap();
+    assert!(session::load(&ses).unwrap().files[0].is_missing(), "el cambiado no se toma por bueno");
+}
