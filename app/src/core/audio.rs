@@ -98,19 +98,41 @@ pub struct PlayBuf {
     pub gain: f32,
     /// Remuestreo hacia la frecuencia del dispositivo; lo pone el motor al recibir el buffer.
     pub kernel: Option<Arc<Kernel>>,
+    /// Muestra de la sesión en la que empiezan `l`/`r` (0 salvo en un tramo de una sesión larga).
+    pub start: usize,
+    /// Largo de todo lo que se reproduce, aunque `l`/`r` sean solo un tramo.
+    pub total: usize,
+    /// Comienzo de la sesión, para que la vuelta del bucle suene mientras llega su tramo.
+    pub head: Option<(Samples, Samples)>,
 }
 
 impl PlayBuf {
+    /// Todo el audio está en `l`/`r`.
+    pub fn whole(l: Samples, r: Samples, sr: u32, gain: f32) -> Self {
+        let total = l.len();
+        PlayBuf { l, r, sr, gain, kernel: None, start: 0, total, head: None }
+    }
+
     /// La muestra del instante `pos` (segundos).
     #[inline]
     fn at(&self, pos: f64) -> (f32, f32) {
         let x = pos * self.sr as f64;
-        if x as usize >= self.l.len() {
+        let i = x as usize;
+        if i >= self.total {
             return (0.0, 0.0);
         }
+        // Fuera del tramo y del comienzo: silencio hasta que llegue el tramo nuevo.
+        let (bl, br, base) = if i >= self.start && i - self.start < self.l.len() {
+            (&self.l, &self.r, self.start)
+        } else {
+            match &self.head {
+                Some((hl, hr)) if i < hl.len() => (hl, hr, 0),
+                _ => return (0.0, 0.0),
+            }
+        };
         let (l, r) = match &self.kernel {
-            Some(k) => k.stereo(&self.l, &self.r, x),
-            None => (self.l[x as usize], self.r[x as usize]),
+            Some(k) => k.stereo(bl, br, x - base as f64),
+            None => (bl[i - base], br[i - base]),
         };
         (l * self.gain, r * self.gain)
     }
@@ -379,7 +401,7 @@ where
                 let ls = f64_load(&shared.loop_start);
                 let le = f64_load(&shared.loop_end);
                 let looping = shared.looping.load(Ordering::Relaxed);
-                let total = buf.map(|b| b.l.len() as f64 / b.sr as f64).unwrap_or(0.0);
+                let total = buf.map(|b| b.total as f64 / b.sr as f64).unwrap_or(0.0);
                 let end = if looping && le > ls { le } else { total };
                 let met = shared.met_on.load(Ordering::Relaxed);
                 let bpm = f64_load(&shared.met_bpm).max(20.0);
@@ -524,4 +546,18 @@ where
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_tramo_se_lee_en_su_sitio_y_fuera_hay_silencio() {
+        let s = |v: &[f32]| Samples::from_vec(v.to_vec());
+        let buf = PlayBuf { l: s(&[0.5, 0.6]), r: s(&[0.5, 0.6]), sr: 1, gain: 1.0, kernel: None, start: 10, total: 20, head: Some((s(&[0.1]), s(&[0.1]))) };
+        let at = |t: f64| buf.at(t).0;
+        assert_eq!((at(10.0), at(11.0), at(0.0)), (0.5, 0.6, 0.1));
+        assert_eq!((at(9.0), at(12.0), at(25.0)), (0.0, 0.0, 0.0));
+    }
 }
