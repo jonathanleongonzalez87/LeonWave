@@ -75,6 +75,8 @@ pub struct LeonWaveApp {
     rec_flush: f64,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
     audio_prefs: AudioPrefs,
+    /// Último intento de reabrir una salida desconectada.
+    audio_retry: f64,
     audio_win: Option<(DeviceList, AudioPrefs, String)>,
     mix_dirty: bool,
     last_mix_build: f64,
@@ -238,6 +240,7 @@ impl LeonWaveApp {
             count_next: 0.0,
             rec_flush: 0.0,
             audio_prefs,
+            audio_retry: f64::NEG_INFINITY,
             audio_win: None,
             mix_dirty: true,
             last_mix_build: 0.0,
@@ -750,6 +753,7 @@ impl LeonWaveApp {
     /// Cuadro «Renombrar clip» (F2): Enter acepta, Esc cancela.
     /// Ventana «Dispositivos de audio»: salida, entrada y buffer. Aplicar reabre la salida y guarda.
     fn audio_window(&mut self, ctx: &egui::Context) {
+        let (block, rate) = (self.audio.block_frames(), self.audio.device_rate);
         let Some((list, draft, msg)) = self.audio_win.as_mut() else { return };
         let (mut apply, mut close, mut refresh) = (false, false, false);
         let mut open = true;
@@ -785,6 +789,11 @@ impl LeonWaveApp {
                     ui.selectable_value(&mut draft.buffer, Some(b), format!("{b} muestras"));
                 }
             });
+            if block > 0 {
+                let ms = crate::core::audio::block_ms(block, rate);
+                ui.label(RichText::new(format!("En uso: bloques de {block} muestras a {rate} Hz. Latencia estimada: {ms:.1} ms de salida, {:.1} ms ida y vuelta (sin contar la del dispositivo)", ms * 2.0)).size(10.5).color(theme::GRAY300));
+            }
+            ui.label(RichText::new("La frecuencia la fija Windows en las propiedades del dispositivo.").size(10.5).color(theme::GRAY300));
             ui.add_space(6.0);
             ui.label("Compensación de latencia de entrada (ms): adelanta las tomas grabadas");
             ui.add(egui::DragValue::new(&mut draft.input_latency_ms).range(0.0..=500.0).speed(0.5).suffix(" ms")).on_hover_text("Se resta al punto donde se inserta la toma. Mide el desfase grabando un clic y ajusta hasta que coincida; 0 = sin compensar");
@@ -836,6 +845,27 @@ impl LeonWaveApp {
         if close || !open {
             self.audio_win = None;
         }
+    }
+
+    /// Si el dispositivo de salida desaparece, se para y se abre otro (el elegido o el del sistema).
+    fn audio_watch(&mut self, now: f64) {
+        if !self.audio.failed() || now - self.audio_retry < 2.0 {
+            return;
+        }
+        self.audio_retry = now;
+        self.ctx.playing = false;
+        self.was_playing = false;
+        self.audio.stop();
+        let (engine, _) = self.audio.reopen(&self.audio_prefs);
+        self.audio = engine;
+        self.mix_dirty = true;
+        let text = if self.audio.available() {
+            format!("Se desconectó la salida de audio; ahora suena por {}", self.audio.device_name)
+        } else {
+            "Se desconectó la salida de audio y no hay otra: conéctala y aplica en «Dispositivos de audio»".to_string()
+        };
+        self.log.push(LogKind::Warn, text.clone());
+        self.toast(text, now);
     }
 
     /// Kratos: trae los resultados de los hilos y maneja la preescucha por el motor de audio.
@@ -2045,6 +2075,7 @@ impl LeonWaveApp {
             }
         }
         self.was_playing = self.ctx.playing;
+        self.audio_watch(now);
         self.record_tick(now);
 
         // Medidores

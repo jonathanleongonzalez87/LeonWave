@@ -36,6 +36,11 @@ pub const XFADE_MS: f64 = 20.0;
 /// Tamaños de buffer ofrecidos en la ventana.
 pub const BUFFER_SIZES: [u32; 6] = [64, 128, 256, 512, 1024, 2048];
 
+/// Duración de un bloque de `frames` muestras, en ms.
+pub fn block_ms(frames: u32, rate: u32) -> f32 {
+    frames as f32 * 1000.0 / rate.max(1) as f32
+}
+
 impl AudioPrefs {
     fn path() -> std::path::PathBuf {
         crate::workspaces::config_dir().join("audio.json")
@@ -152,6 +157,9 @@ struct Shared {
     looping: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    /// Muestras del último bloque que pidió el dispositivo, y si la salida dejó de funcionar.
+    block: AtomicU32,
+    failed: AtomicBool,
     /// Metrónomo (sigue la posición de reproducción) y clics sueltos (cuenta previa).
     met_on: AtomicBool,
     met_bpm: AtomicU64,
@@ -214,9 +222,18 @@ impl AudioEngine {
 
     /// Abre la salida elegida (o la del sistema). Si falla, devuelve el motor sin sonido y el motivo.
     pub fn with_prefs(prefs: &AudioPrefs) -> (Self, Option<String>) {
-        match Self::try_new(prefs) {
+        Self::open(prefs, MonitorTap::default())
+    }
+
+    /// Vuelve a abrir la salida conservando el puente de monitoreo (la grabación sigue oyéndose).
+    pub fn reopen(&self, prefs: &AudioPrefs) -> (Self, Option<String>) {
+        Self::open(prefs, self.monitor_tap())
+    }
+
+    fn open(prefs: &AudioPrefs, mon: MonitorTap) -> (Self, Option<String>) {
+        match Self::try_new(prefs, mon.clone()) {
             Ok(e) => (e, None),
-            Err(e) => match Self::try_new(&AudioPrefs::default()) {
+            Err(e) => match Self::try_new(&AudioPrefs::default(), mon) {
                 // El dispositivo elegido falló: se vuelve al del sistema y se avisa.
                 Ok(sys) if prefs.output.is_some() || prefs.buffer.is_some() => (sys, Some(e)),
                 _ => (Self::disabled(), Some(e)),
@@ -224,14 +241,24 @@ impl AudioEngine {
         }
     }
 
-    fn try_new(prefs: &AudioPrefs) -> Result<Self, String> {
+    /// ¿La salida abierta dejó de funcionar (se desconectó el dispositivo)?
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
+    }
+
+    /// Muestras por bloque que está usando la salida (0 hasta que suena el primero).
+    pub fn block_frames(&self) -> u32 {
+        self.shared.block.load(Ordering::Relaxed)
+    }
+
+    fn try_new(prefs: &AudioPrefs, mon: MonitorTap) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = match &prefs.output {
             Some(n) => host.output_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| &x == n).unwrap_or(false)).ok_or_else(|| format!("'{n}' ya no está conectado"))?,
             None => host.default_output_device().ok_or("sin dispositivo")?,
         };
         let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { mon, ..Default::default() });
         let rate = config.sample_rate().0;
         shared.mon.out_rate.store(rate, Ordering::Relaxed);
         let channels = config.channels() as usize;
@@ -386,10 +413,12 @@ where
     let (mut click_left, mut click_len, mut click_freq, mut click_phase) = (0usize, 1usize, 1000.0f32, 0.0f32);
     let mut voice = super::voice::Voice::default();
     let mut eng: [super::voice::Voice; 8] = Default::default();
+    let err = shared.clone();
     device
         .build_output_stream(
             cfg,
             move |data: &mut [T], _| {
+                shared.block.store((data.len() / channels.max(1)) as u32, Ordering::Relaxed);
                 let playing = shared.playing.load(Ordering::Relaxed);
                 let guard = if playing { shared.buf.try_lock().ok() } else { None };
                 let buf = guard.as_ref().and_then(|g| g.as_ref());
@@ -542,7 +571,12 @@ where
                     shared.playing.store(false, Ordering::Relaxed);
                 }
             },
-            |_err| {},
+            move |e| {
+                // Un corte suelto no es motivo para reabrir; que el dispositivo ya no esté, sí.
+                if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+                    err.failed.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())
