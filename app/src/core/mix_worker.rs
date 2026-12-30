@@ -9,6 +9,9 @@
 //! 2. **Completa:** la sesión entera, igual a la exportación. Reemplaza a la ventana en cuanto está.
 //!
 //! Si llega un pedido nuevo mientras tanto, gana el último: un arrastre no encola mezclas viejas.
+//!
+//! En una sesión larga (más de `LONG_MIX`) no se mezcla entera: solo un tramo de `BLOCK` segundos
+//! desde el cabezal (Issue #1), y se pide el siguiente antes de que se acabe.
 
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
@@ -22,6 +25,52 @@ pub const AHEAD: f64 = 2.0;
 /// Fundido (s) al final de la ventana, hacia la mezcla anterior.
 const SPLICE_FADE: f64 = 0.02;
 
+/// Desde este largo (muestras a 48 kHz, 10 min) se reproduce por tramos.
+pub const LONG_MIX: usize = 10 * 60 * SESSION_RATE as usize;
+/// Largo de cada tramo (s).
+pub const BLOCK: f64 = 30.0;
+/// Cuánto antes del final del tramo se pide el siguiente (s).
+pub const BLOCK_MARGIN: f64 = 15.0;
+/// Comienzo de la sesión que acompaña a cada tramo, para el bucle (s).
+const HEAD: f64 = 5.0;
+/// Pre-roll mínimo de un tramo (s): compresores, retardos y reverberación llegan en marcha.
+const BLOCK_PREROLL: f64 = 5.0;
+
+/// Un tramo de la mezcla listo para reproducir.
+pub struct Block {
+    pub l: Vec<f32>,
+    pub r: Vec<f32>,
+    /// Muestra de la sesión donde empieza.
+    pub start: usize,
+    /// Muestras de la sesión completa.
+    pub total: usize,
+    pub head: (Vec<f32>, Vec<f32>),
+    pub report: FxReport,
+}
+
+impl Block {
+    /// Instantes (s) que cubre.
+    pub fn range(&self) -> (f64, f64) {
+        let sr = SESSION_RATE as f64;
+        (self.start as f64 / sr, (self.start + self.l.len()) as f64 / sr)
+    }
+}
+
+/// Mezcla el tramo que empieza un segundo antes de `playhead`.
+pub fn block(p: &Project, playhead: f64) -> Block {
+    let sr = SESSION_RATE as f64;
+    let total = session_samples(p);
+    let from = (playhead - 1.0).max(0.0);
+    let t0 = (from - preroll(p).max(BLOCK_PREROLL)).max(0.0);
+    let (mut l, mut r, report) = mixdown_window(p, t0, from - t0 + BLOCK);
+    let w0 = ((t0 * sr) as usize / 32 * 32).min(total);
+    let start = ((from * sr) as usize).clamp(w0, w0 + l.len());
+    l.drain(..start - w0);
+    r.drain(..start - w0);
+    let (hl, hr, _) = mixdown_window(p, 0.0, HEAD);
+    Block { l, r, start, total, head: (hl, hr), report }
+}
+
 /// Pre-roll de la ventana: lo que tardan en asentarse la reverberación de la escena y los efectos.
 pub fn preroll(p: &Project) -> f64 {
     let rt = if p.spatial.enabled { p.spatial.env.rt60.iter().copied().fold(0.0f32, f32::max) as f64 } else { 0.0 };
@@ -34,6 +83,8 @@ pub struct MixJob {
     pub playhead: f64,
     /// Última mezcla completa (para empalmar la ventana).
     pub base: Option<(Samples, Samples)>,
+    /// Sesión larga: solo el tramo del cabezal.
+    pub blocks: bool,
 }
 
 pub enum MixResult {
@@ -41,6 +92,8 @@ pub enum MixResult {
     Partial { seq: u64, l: Vec<f32>, r: Vec<f32> },
     /// La sesión completa.
     Full { seq: u64, l: Vec<f32>, r: Vec<f32>, report: FxReport },
+    /// Un tramo de una sesión larga.
+    Block { seq: u64, block: Block },
 }
 
 pub struct MixWorker {
@@ -89,6 +142,12 @@ fn run(jobs: Receiver<MixJob>, out: Sender<MixResult>) {
             },
         };
         let Ok(job) = latest(first, &jobs) else { return };
+        if job.blocks {
+            if out.send(MixResult::Block { seq: job.seq, block: block(&job.project, job.playhead) }).is_err() {
+                return;
+            }
+            continue;
+        }
         if let Some((l, r)) = window(&job) {
             if out.send(MixResult::Partial { seq: job.seq, l, r }).is_err() {
                 return;

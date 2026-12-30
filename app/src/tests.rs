@@ -3256,7 +3256,7 @@ mod odeon_views {
 
 mod mezcla_ventana {
     use super::*;
-    use crate::core::mix_worker::{window, MixJob, MixResult, MixWorker, AHEAD};
+    use crate::core::mix_worker::{block, window, MixJob, MixResult, MixWorker, AHEAD, BLOCK, LONG_MIX};
     use crate::core::samples::Samples;
 
     fn con_fuentes() -> Project {
@@ -3292,7 +3292,7 @@ mod mezcla_ventana {
         call(&reg, &mut p, &mut c, "core.odeon.set_source", json!({"track": tid, "field": "pos", "value": [-2.0, 1.0, 2.0]})).unwrap();
         let (fl, _, _) = dsp::mixdown_fx(&p);
         let ph = 8.0;
-        let job = MixJob { seq: 1, project: p.clone(), playhead: ph, base: Some((Samples::from_vec(bl.clone()), Samples::from_vec(br))) };
+        let job = MixJob { seq: 1, project: p.clone(), playhead: ph, base: Some((Samples::from_vec(bl.clone()), Samples::from_vec(br))), blocks: false };
         let (wl, _) = window(&job).expect("hay base del mismo largo");
         let sr = 48_000.0;
         let (a, b) = ((ph * sr) as usize, ((ph + AHEAD - 0.05) * sr) as usize);
@@ -3312,7 +3312,7 @@ mod mezcla_ventana {
         let (bl, br, _) = dsp::mixdown_fx(&p);
         let base = Some((Samples::from_vec(bl), Samples::from_vec(br)));
         // Medida directa de la ventana (lo que tarda en oírse un cambio).
-        let job = MixJob { seq: 1, project: p.clone(), playhead: 12.0, base: base.clone() };
+        let job = MixJob { seq: 1, project: p.clone(), playhead: 12.0, base: base.clone(), blocks: false };
         let t = std::time::Instant::now();
         window(&job).unwrap();
         let wt = t.elapsed();
@@ -3324,7 +3324,7 @@ mod mezcla_ventana {
         // Muchos pedidos seguidos: llega la completa del último.
         let w = MixWorker::spawn();
         for seq in 1..=20 {
-            w.request(MixJob { seq, project: p.clone(), playhead: 12.0, base: base.clone() });
+            w.request(MixJob { seq, project: p.clone(), playhead: 12.0, base: base.clone(), blocks: false });
         }
         let t = std::time::Instant::now();
         let mut full = None;
@@ -3337,6 +3337,80 @@ mod mezcla_ventana {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(full, Some(20));
+    }
+
+    /// Sesión más larga que `LONG_MIX`: la demo con un clip que empieza a los 11 minutos.
+    fn larga() -> Project {
+        let mut p = con_fuentes();
+        let mut c = p.tracks[0].clips[0].clone();
+        c.id = 9_999;
+        c.start = 660.0;
+        p.tracks[0].clips.push(c);
+        p.bars = (720.0 / p.bar_len()).ceil() as u32;
+        p
+    }
+
+    #[test]
+    fn el_tramo_suena_como_la_mezcla_completa_y_no_la_contiene() {
+        let mut p = larga();
+        assert!(dsp::session_samples(&p) > LONG_MIX);
+        // Con un compresor en un clip: la cadena del clip arranca en el pre-roll, no en su comienzo.
+        let (tid, cid) = (p.tracks[0].id, p.tracks[0].clips[0].id);
+        let params = crate::core::fx::FxParams::Comp(Default::default());
+        p.chain_mut(crate::core::fx::FxTarget::Clip(tid, cid)).unwrap().push(crate::core::project::FxSlot { name: "C".into(), enabled: true, params });
+        let (fl, _, _) = dsp::mixdown_fx(&p);
+        for ph in [0.0, 9.0, 661.0] {
+            let b = block(&p, ph);
+            let (t0, t1) = b.range();
+            assert!(t0 <= ph && b.l.len() <= (BLOCK * 48_000.0) as usize && b.total == fl.len(), "{t0}..{t1}");
+            let full = &fl[b.start..b.start + b.l.len()];
+            let peak = full.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let err = b.l.iter().zip(full).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            // −40 dB: tras muchos minutos la fase de la reverberación de la escena, que la mezcla completa
+            // acumula muestra a muestra, se separa un poco de la que el tramo calcula directamente.
+            assert!(peak > 0.01 && err < peak * 0.01, "en {ph}: error {err}, pico {peak}");
+            assert!(b.head.0 == fl[..b.head.0.len()], "comienzo para el bucle");
+        }
+    }
+
+    #[test]
+    fn el_hilo_entrega_el_tramo_de_una_sesion_larga() {
+        let p = larga();
+        let w = MixWorker::spawn();
+        w.request(MixJob { seq: 7, project: p, playhead: 100.0, base: None, blocks: true });
+        let t = std::time::Instant::now();
+        let mut got = None;
+        while got.is_none() && t.elapsed().as_secs() < 30 {
+            got = w.poll().into_iter().next();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let Some(MixResult::Block { seq: 7, block }) = got else { panic!("debía llegar un tramo") };
+        assert_eq!(block.start, 99 * 48_000);
+    }
+
+    /// `cargo test --release tramo_de_tres_horas -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn tramo_de_tres_horas() {
+        let mut p = con_fuentes();
+        let n = 3 * 3600 * 48_000;
+        let (fid, silent) = (p.files[0].id, Samples::silent(n).unwrap());
+        let f = p.file_mut(fid).unwrap();
+        (f.l, f.r, f.sample_rate) = (silent.clone(), silent, 48_000);
+        for t in &mut p.tracks {
+            t.clips.clear();
+        }
+        let mut c = crate::core::project::Clip::clone(&con_fuentes().tracks[0].clips[0]);
+        (c.file, c.start, c.offset, c.len) = (fid, 0.0, 0.0, n as f64 / 48_000.0);
+        let params = crate::core::fx::FxParams::Comp(Default::default());
+        c.fx_slots.push(crate::core::project::FxSlot { name: "C".into(), enabled: true, params });
+        p.tracks[0].clips.push(c);
+        p.bars = (10_800.0 / p.bar_len()).ceil() as u32;
+        let t = std::time::Instant::now();
+        let b = block(&p, 5400.0);
+        assert!(b.total >= n && b.l.len() == (BLOCK * 48_000.0) as usize);
+        eprintln!("tramo en {:?}; {} MB", t.elapsed(), (b.l.len() + b.head.0.len()) * 8 / 1_000_000);
+        assert!(t.elapsed().as_secs() < 5);
     }
 }
 

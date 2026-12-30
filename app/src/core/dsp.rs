@@ -522,10 +522,14 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             };
             // `from` = muestra del clip donde empieza lo preparado.
             let mut from = 0;
+            // Hasta dónde se va a leer (lo que entra en la ventana).
+            let last = (base + n).saturating_sub(s0).min(m);
             let mut prepared = if has_fx {
-                // La cadena necesita el clip entero.
-                let (mut cl, mut cr) = read(0, m);
-                let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start, &c.fx_slots, sr, &mut cl, &mut cr);
+                // La cadena procesa desde donde empieza la ventana (el pre-roll la pone en marcha):
+                // así un clip de horas no se copia entero a memoria. En la mezcla completa es todo el clip.
+                from = (base.saturating_sub(s0) / 32 * 32).min(last);
+                let (mut cl, mut cr) = read(from, last);
+                let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start + from as f64 / sr, &c.fx_slots, sr, &mut cl, &mut cr);
                 rep.meters.extend(cr_rep.meters);
                 Some((cl, cr))
             } else {
@@ -533,8 +537,6 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
                 resampled.then(|| (vec![], vec![]))
             };
             let by_parts = resampled && !has_fx;
-            // Hasta dónde se va a leer (lo que entra en la ventana).
-            let last = (base + n).saturating_sub(s0).min(m);
             for i in base.saturating_sub(s0)..len {
                 let o = s0 + i - base;
                 if o >= n {
@@ -641,7 +643,8 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
     }
     // Bus master: la pila del bastidor y después el fader × la ganancia de salida.
     let mg = fader_gain(p.master_vol) * db_to_lin(p.out_gain_db as f64) as f32;
-    let mrep = super::fx::render_master(&p.fx_slots, sr, &mut l, &mut r, mg);
+    let mut mrep = super::fx::render_master(&p.fx_slots, sr, &mut l, &mut r, mg);
+    mrep.meters.iter_mut().for_each(|m| m.start += t0);
     rep.meters.extend(mrep.meters);
     (l, r, rep)
 }

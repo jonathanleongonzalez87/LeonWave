@@ -84,6 +84,9 @@ pub struct LeonWaveApp {
     mix_applied: u64,
     /// Última mezcla completa que suena: la base donde se empalma la ventana.
     mix_full: Option<(crate::core::samples::Samples, crate::core::samples::Samples)>,
+    /// Sesión larga: instantes que cubre el tramo que suena, y si ya se pidió otro.
+    mix_block: Option<(f64, f64)>,
+    mix_block_pending: bool,
     was_playing: bool,
     last_play_file_version: u64,
     /// Cadena del bastidor con la que se armó el último buffer de Edición de Onda.
@@ -238,6 +241,8 @@ impl LeonWaveApp {
             mix_seq: 0,
             mix_applied: 0,
             mix_full: None,
+            mix_block: None,
+            mix_block_pending: false,
             was_playing: false,
             last_play_file_version: 0,
             last_play_fx: vec![],
@@ -838,7 +843,7 @@ impl LeonWaveApp {
             self.ctx.playing = false;
             self.was_playing = false;
             let len = l.len() as f64 / sr as f64;
-            self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr, gain: 1.0, kernel: None }, 0.0, (0.0, len), looping);
+            self.audio.start(PlayBuf::whole(crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r), sr, 1.0), 0.0, (0.0, len), looping);
         }
         // Hephaestus: RPM, canales y sus muestras viajan al motor de audio cada cuadro.
         self.ctx.kratos.engine_tick(ctx.input(|i| i.time));
@@ -900,7 +905,7 @@ impl LeonWaveApp {
                 if let Some((rate, l, r)) = self.ctx.kratos.take_ares_refresh() {
                     let len = l.len() as f64 / rate as f64;
                     let pos = self.audio.position().min(len);
-                    self.audio.start(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: rate, gain: 1.0, kernel: None }, pos, (0.0, len), self.ctx.kratos.ares_loop());
+                    self.audio.start(PlayBuf::whole(crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r), rate, 1.0), pos, (0.0, len), self.ctx.kratos.ares_loop());
                 }
                 ctx.request_repaint();
             }
@@ -1813,15 +1818,23 @@ impl LeonWaveApp {
                 // Un audio muy largo suena sin efectos: procesarlo lo copiaría entero a memoria.
                 if f.is_long() || !crate::core::fx::chain_active(&self.project.fx_slots) {
                     self.ctx.fx_report = None;
-                    return Some(PlayBuf { l: f.l.clone(), r: f.r.clone(), sr: f.sample_rate, gain, kernel: None });
+                    return Some(PlayBuf::whole(f.l.clone(), f.r.clone(), f.sample_rate, gain));
                 }
                 let (mut l, mut r) = (f.l.to_vec(), f.r.to_vec());
                 // La ganancia de salida va dentro del buffer: el limitador actúa después de ella.
                 let rep = crate::core::fx::render_master(&self.project.fx_slots, f.sample_rate as f64, &mut l, &mut r, gain);
                 self.ctx.fx_report = Some((std::sync::Arc::new(rep), f.sample_rate as f64));
-                Some(PlayBuf { l: crate::core::samples::Samples::from_vec(l), r: crate::core::samples::Samples::from_vec(r), sr: f.sample_rate, gain: 1.0, kernel: None })
+                Some(PlayBuf::whole(crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r), f.sample_rate, 1.0))
             }
             EditMode::NonDestructive => {
+                self.mix_block_pending = false;
+                if self.long_session() {
+                    let block = crate::core::mix_worker::block(&self.project, self.ctx.playhead);
+                    self.mix_dirty = false;
+                    self.mix_applied = self.mix_seq;
+                    return Some(self.use_block(block));
+                }
+                self.mix_block = None;
                 let (l, r, rep) = dsp::mixdown_fx(&self.project);
                 self.ctx.fx_report = Some((std::sync::Arc::new(rep), SESSION_RATE as f64));
                 self.mix_dirty = false;
@@ -1829,9 +1842,23 @@ impl LeonWaveApp {
                 self.mix_applied = self.mix_seq;
                 let (l, r) = (crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r));
                 self.mix_full = Some((l.clone(), r.clone()));
-                Some(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0, kernel: None })
+                Some(PlayBuf::whole(l, r, SESSION_RATE, 1.0))
             }
         }
+    }
+
+    fn long_session(&self) -> bool {
+        dsp::session_samples(&self.project) > crate::core::mix_worker::LONG_MIX
+    }
+
+    /// Un tramo de una sesión larga, listo para el motor.
+    fn use_block(&mut self, b: crate::core::mix_worker::Block) -> PlayBuf {
+        use crate::core::samples::Samples;
+        self.mix_block = Some(b.range());
+        self.mix_full = None;
+        self.ctx.fx_report = Some((std::sync::Arc::new(b.report), SESSION_RATE as f64));
+        let head = Some((Samples::from_vec(b.head.0), Samples::from_vec(b.head.1)));
+        PlayBuf { l: Samples::from_vec(b.l), r: Samples::from_vec(b.r), sr: SESSION_RATE, gain: 1.0, kernel: None, start: b.start, total: b.total, head }
     }
 
     fn loop_range(&self) -> (f64, f64) {
@@ -1848,24 +1875,43 @@ impl LeonWaveApp {
     fn sync_background_mix(&mut self) {
         use crate::core::mix_worker::{MixJob, MixResult};
         use crate::core::samples::Samples;
-        if self.mix_dirty {
+        let blocks = self.long_session();
+        let mut wanted = self.mix_dirty;
+        if blocks {
+            self.mix_full = None;
+            // El cabezal se salió del tramo, o le queda poco.
+            let pos = self.ctx.playhead;
+            let len = self.project.session_len();
+            let stale = self.mix_block.is_none_or(|(a, b)| pos < a || (pos > b - crate::core::mix_worker::BLOCK_MARGIN && b < len));
+            wanted |= stale && !self.mix_block_pending;
+        } else {
+            self.mix_block = None;
+        }
+        if wanted {
             self.mix_dirty = false;
             self.mix_seq += 1;
-            self.mix_worker.request(MixJob { seq: self.mix_seq, project: self.project.clone(), playhead: self.ctx.playhead, base: self.mix_full.clone() });
+            self.mix_block_pending = blocks;
+            self.mix_worker.request(MixJob { seq: self.mix_seq, project: self.project.clone(), playhead: self.ctx.playhead, base: self.mix_full.clone(), blocks });
         }
         for res in self.mix_worker.poll() {
             match res {
                 // Una ventana solo si es más nueva que lo que ya suena.
                 MixResult::Partial { seq, l, r } if seq > self.mix_applied => {
                     self.mix_applied = seq;
-                    self.audio.swap_buffer(PlayBuf { l: Samples::from_vec(l), r: Samples::from_vec(r), sr: SESSION_RATE, gain: 1.0, kernel: None });
+                    self.audio.swap_buffer(PlayBuf::whole(Samples::from_vec(l), Samples::from_vec(r), SESSION_RATE, 1.0));
                 }
                 MixResult::Full { seq, l, r, report } if seq >= self.mix_applied => {
                     self.mix_applied = seq;
                     self.ctx.fx_report = Some((std::sync::Arc::new(report), SESSION_RATE as f64));
                     let (l, r) = (Samples::from_vec(l), Samples::from_vec(r));
                     self.mix_full = Some((l.clone(), r.clone()));
-                    self.audio.swap_buffer(PlayBuf { l, r, sr: SESSION_RATE, gain: 1.0, kernel: None });
+                    self.audio.swap_buffer(PlayBuf::whole(l, r, SESSION_RATE, 1.0));
+                }
+                MixResult::Block { seq, block } if seq > self.mix_applied => {
+                    self.mix_applied = seq;
+                    self.mix_block_pending &= seq != self.mix_seq;
+                    let buf = self.use_block(block);
+                    self.audio.swap_buffer(buf);
                 }
                 _ => {}
             }
