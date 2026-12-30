@@ -3915,6 +3915,14 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
 }
 
 #[test]
+fn en_una_sesion_de_horas_el_iman_sigue_siendo_fino() {
+    let mut p = Project::empty();
+    p.tempo = 120.0;
+    p.bars = 5400;
+    assert_eq!(crate::core::modules::multitrack::snap_pos(&p, false, 100.2), 100.0);
+}
+
+#[test]
 fn una_sesion_de_largometraje_cabe_crece_y_se_vuelve_a_abrir() {
     use crate::core::project::MAX_BARS;
     // Tres horas al tempo más alto caben en la línea de tiempo.
@@ -3938,4 +3946,15 @@ fn la_cuadricula_se_espacia_y_el_zoom_crece_en_sesiones_largas() {
     assert_eq!(bar_step(1000.0 / 5400.0, 8.0), 64);
     assert_eq!(zoom_max(60.0), ZOOM_MAX);
     assert!(10_800.0 / zoom_max(10_800.0) as f64 <= 10.01);
+}
+
+#[test]
+fn las_miniaturas_salen_completas_y_de_instantes_distintos() {
+    use crate::core::video;
+    let Some(f) = make_test_video("miniaturas.mp4", 4, false) else { return };
+    let tools = video::find_tools().unwrap();
+    let info = video::VideoInfo { path: f.clone(), width: 320, height: 180, fps: 30.0, duration: 4.0, codec: "h264".into(), has_audio: false };
+    let t = video::thumbnails(&tools, &f, &info, 8, 48).unwrap();
+    assert_eq!(t.len(), 8);
+    assert!(t[0].rgba != t[7].rgba, "la última miniatura es de otro instante");
 }

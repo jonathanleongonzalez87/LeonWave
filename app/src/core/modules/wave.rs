@@ -36,6 +36,10 @@ fn loudness_source(cx: &mut OpCx, a: &Value) -> Result<(String, u32, Vec<f32>, V
         let name = if has { format!("{} (selección)", file.name) } else { file.name.clone() };
         Ok((name, file.sample_rate, file.l[s0..e0].to_vec(), file.r[s0..e0].to_vec()))
     } else {
+        // Medir mezcla la sesión entera en memoria: con horas de material no cabe.
+        if dsp::session_samples(cx.project) > crate::core::audio_io::LONG_FRAMES {
+            return Err("la sesión es demasiado larga para medirla de una vez (más de 41 minutos)".into());
+        }
         let (l, r) = dsp::mixdown(cx.project);
         Ok((cx.project.session_name.clone(), crate::core::project::SESSION_RATE, l, r))
     }

@@ -295,49 +295,55 @@ pub fn extract_audio_ex(tools: &Tools, path: &Path, duration: f64, rate: u32, bu
 }
 
 /// Miniaturas repartidas a lo largo de todo el video, para dibujar el clip en la línea de tiempo.
+/// Cada una salta directo a su instante: decodificar una película entera no termina a tiempo.
 pub fn thumbnails(tools: &Tools, path: &Path, info: &VideoInfo, count: u32, height: u32) -> Result<Vec<Frame>, String> {
     let path = validate_path(path)?;
     let count = count.clamp(1, 64);
     let h = height.clamp(16, 128) & !1;
     let w = ((h as u64 * info.width as u64 / info.height.max(1) as u64) as u32).clamp(16, 512) & !1;
-    let mut c = command(&tools.ffmpeg);
-    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-i"]).arg(&path);
-    // Un cuadro cada duración/count segundos.
-    c.args(["-an", "-sn", "-dn", "-vf"]).arg(format!("fps={count}/{:.4},scale={w}:{h}:flags=fast_bilinear", info.duration.max(0.1))).arg("-frames:v").arg(count.to_string());
-    c.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-    let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
-    let mut out = child.stdout.take().ok_or("sin salida")?;
     let frame_bytes = w as usize * h as usize * 4;
-    let reader = std::thread::spawn(move || {
-        let mut frames = vec![];
-        for i in 0..count {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut got: Vec<Option<Vec<u8>>> = vec![];
+    for i in 0..count {
+        let at = info.duration.max(0.0) * i as f64 / count as f64;
+        let mut c = command(&tools.ffmpeg);
+        c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file", "-ss"]).arg(format!("{at:.3}")).arg("-i").arg(&path);
+        c.args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf"]).arg(format!("scale={w}:{h}:flags=fast_bilinear"));
+        c.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+        let mut child = c.stdout(Stdio::piped()).spawn().map_err(|e| format!("no se pudo lanzar ffmpeg: {e}"))?;
+        let mut out = child.stdout.take().ok_or("sin salida")?;
+        let reader = std::thread::spawn(move || {
             let mut buf = vec![0u8; frame_bytes];
-            if out.read_exact(&mut buf).is_err() {
-                break;
-            }
-            frames.push(Frame { pts: i as f64, w: w as usize, h: h as usize, rgba: buf });
-        }
-        frames
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() > Duration::from_secs(60) => {
+            out.read_exact(&mut buf).ok().map(|_| buf)
+        });
+        while let Ok(None) = child.try_wait() {
+            if Instant::now() > deadline {
                 let _ = child.kill();
-                let _ = child.wait();
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break,
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = child.wait();
+        got.push(reader.join().unwrap_or(None));
+        if Instant::now() > deadline {
+            break;
         }
     }
-    let frames = reader.join().unwrap_or_default();
-    if frames.is_empty() {
-        Err("no se pudieron generar las miniaturas".into())
-    } else {
-        Ok(frames)
-    }
+    // Cada hueco repite la anterior, para que las demás no se corran de su sitio.
+    let Some(mut last) = got.iter().flatten().next().cloned() else {
+        return Err("no se pudieron generar las miniaturas".into());
+    };
+    got.resize(count as usize, None);
+    Ok(got
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if let Some(f) = f {
+                last = f;
+            }
+            Frame { pts: i as f64, w: w as usize, h: h as usize, rgba: last.clone() }
+        })
+        .collect())
 }
 
 /// Una ejecución de ffmpeg que entrega cuadros RGBA a la tasa del video desde `start`.

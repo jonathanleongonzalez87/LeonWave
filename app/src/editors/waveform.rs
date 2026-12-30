@@ -161,7 +161,7 @@ impl Editor for WaveformEditor {
             }
         }
         // Pico del archivo (lectura útil antes de normalizar)
-        let pk = peaks.max_l.iter().chain(peaks.max_r.iter()).chain(peaks.min_l.iter()).chain(peaks.min_r.iter()).fold(0.0f32, |a, v| a.max(v.abs()));
+        let pk = peaks.peak;
         pc.text(pos2(canvas.max.x - 8.0, canvas.min.y + 8.0), Align2::RIGHT_TOP, format!("Pico {:.1} dBFS · {} Hz · {}", lin_to_db(pk as f64), file.sample_rate, if file.stereo { "Estéreo" } else { "Mono" }), FontId::proportional(10.0), theme::GRAY300);
 
         timeline::playhead(&pc, canvas, tm.x(cx.ctx.playhead));

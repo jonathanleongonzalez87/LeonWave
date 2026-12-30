@@ -202,7 +202,7 @@ impl Addon for EditModule {
             let anchor = u(a, "clip").ok_or("falta el clip")?;
             let mut want = f(a, "start").filter(|v| v.is_finite()).ok_or("falta el inicio")?;
             if cx.ctx.snap {
-                want = super::multitrack::snap_time(cx.project.session_len(), want);
+                want = super::multitrack::snap_time(cx.project, want);
             }
             let mut ids = selection(cx);
             ids.insert(anchor);

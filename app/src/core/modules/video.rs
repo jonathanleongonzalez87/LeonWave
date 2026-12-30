@@ -97,7 +97,7 @@ impl Addon for VideoModule {
             let first = cx.project.video_clips.is_empty();
             let mut start = d.start.unwrap_or(if first { 0.0 } else { d.playhead });
             if cx.ctx.snap && !first {
-                start = super::multitrack::snap_time(cx.project.session_len(), start);
+                start = super::multitrack::snap_time(cx.project, start);
             }
             let start = start.clamp(0.0, 86_400.0);
             if cx.project.video_clips.len() >= 4096 || cx.project.tracks.len() >= 1024 {
@@ -170,7 +170,7 @@ impl Addon for VideoModule {
                 return Err("inicio inválido".into());
             }
             if cx.ctx.snap {
-                new_start = super::multitrack::snap_time(session, new_start);
+                new_start = super::multitrack::snap_time(cx.project, new_start);
             }
             let new_lane = u(a, "lane").map(|l| l.min(MAX_VIDEO_LANES - 1));
             if let Some(l) = new_lane {
@@ -224,7 +224,7 @@ impl Addon for VideoModule {
             let edge = s(a, "edge").ok_or("falta el borde")?;
             let mut time = f(a, "time").filter(|v| v.is_finite()).ok_or("falta el tiempo")?;
             if cx.ctx.snap {
-                time = super::multitrack::snap_time(cx.project.session_len(), time);
+                time = super::multitrack::snap_time(cx.project, time);
             }
             let v = cx.project.video_clips.iter().find(|c| c.id == id).ok_or("el clip de video ya no existe")?.clone();
             let min = (1.0 / v.fps).max(0.05);

@@ -28,10 +28,8 @@ fn fx_chain<'a>(cx: &'a mut OpCx, a: &Value) -> Result<&'a mut Vec<FxSlot>, Stri
     cx.project.chain_mut(t).ok_or_else(|| "esa pista o ese clip ya no existe".to_string())
 }
 
-/// Margen mínimo para dividir un clip: 2 % de la sesión (prototipo HTML, splitClipAtPlayhead).
-pub const SPLIT_MARGIN_FRAC: f64 = 0.02;
-/// Cuadrícula del ajuste magnético: 1/32 de la sesión (prototipo HTML, startDraggingClip).
-pub const SNAP_DIVISIONS: f64 = 32.0;
+/// Margen mínimo desde cada borde para dividir un clip.
+pub const SPLIT_MARGIN_S: f64 = 0.05;
 /// Fundido no destructivo por defecto de un clip (estimado).
 pub const CLIP_FADE_DEFAULT_S: f64 = 1.0;
 
@@ -52,18 +50,19 @@ pub fn snap_pos(p: &crate::core::project::Project, by_frame: bool, t: f64) -> f6
     if by_frame {
         p.frame_rate.snap(t)
     } else {
-        snap_time(p.session_len(), t)
+        snap_time(p, t)
     }
 }
 
-pub fn snap_time(session: f64, t: f64) -> f64 {
-    let step = session / SNAP_DIVISIONS;
+/// Al pulso más cercano. No depende del largo de la sesión: en una de horas el imán sigue siendo fino.
+pub fn snap_time(p: &crate::core::project::Project, t: f64) -> f64 {
+    let step = p.bar_len() / 4.0;
     (t / step).round() * step
 }
 
 /// Divide un clip de audio en `at`; devuelve el id de la parte derecha.
 pub(super) fn split_clip(cx: &mut OpCx, track: u32, clip: u32, at: f64) -> Option<u32> {
-    let margin = SPLIT_MARGIN_FRAC * cx.project.session_len();
+    let margin = SPLIT_MARGIN_S;
     let new_id = cx.project.alloc_id();
     let t = cx.project.track_mut(track)?;
     let idx = t.clips.iter().position(|c| c.id == clip)?;
