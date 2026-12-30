@@ -380,9 +380,12 @@ fn draw_clip(p: &egui::Painter, cx: &mut EditorCx, r: Rect, c: &Clip, t: &Track,
         let cy = body.center().y;
         let amp = body.height() * 0.5;
         let w = body.width().max(1.0);
-        let mut x = 0.0;
         let pb = p.with_clip_rect(body.intersect(p.clip_rect()));
-        while x < w {
+        // Solo se recorre lo visible: acercado, un clip de horas mide cientos de miles de píxeles.
+        let vis = p.clip_rect();
+        let x_end = w.min(vis.max.x - body.min.x);
+        let mut x = ((vis.min.x - body.min.x).max(0.0) / 2.0).floor() * 2.0;
+        while x < x_end {
             let t0 = c.offset + (x / w) as f64 * c.len;
             let t1 = c.offset + ((x + 2.0) / w) as f64 * c.len;
             let a = f.to_index(t0);
@@ -395,7 +398,9 @@ fn draw_clip(p: &egui::Painter, cx: &mut EditorCx, r: Rect, c: &Clip, t: &Track,
         }
         // Línea de ganancia del clip (envolvente de volumen no destructiva).
         let gy = body.min.y + (1.0 - (c.gain * 0.7).min(1.0)) * body.height();
-        pb.extend(Shape::dashed_line(&[pos2(body.min.x, gy), pos2(body.max.x, gy)], Stroke::new(1.0, theme::cream_a(0.6)), 4.0, 3.0));
+        // El guion (4 + 3 px) mantiene la fase al desplazarse.
+        let gx = body.min.x + ((vis.min.x - body.min.x).max(0.0) / 7.0).floor() * 7.0;
+        pb.extend(Shape::dashed_line(&[pos2(gx, gy), pos2(body.max.x.min(vis.max.x), gy)], Stroke::new(1.0, theme::cream_a(0.6)), 4.0, 3.0));
         // Fundidos
         let fx = |sec: f64| (sec / c.len.max(1e-6)) as f32 * w;
         if c.fade_in > 0.0 {
@@ -479,8 +484,12 @@ impl Editor for MultitrackEditor {
         p.rect_filled(ruler, CornerRadius::ZERO, theme::GRAPHITE900);
         let bar = project.bar_len();
         let bar_px = (bar / tm.visible) as f32 * ruler.width();
-        let every = [1u32, 2, 4, 8, 16].into_iter().find(|e| bar_px * *e as f32 >= 74.0).unwrap_or(16);
-        for b in 0..=project.bars {
+        let every = timeline::bar_step(bar_px, 74.0);
+        // Solo los compases visibles; alejada del todo, una marca cada 2ⁿ compases.
+        let tick = timeline::bar_step(bar_px, 6.0);
+        let first = (tm.start / bar).max(0.0) as u32 / tick * tick;
+        let last = (((tm.start + tm.visible) / bar).ceil() as u32).min(project.bars);
+        for b in (first..=last).step_by(tick as usize) {
             let bx = tm.x(b as f64 * bar);
             if bx < ruler.min.x - 1.0 || bx > ruler.max.x {
                 continue;

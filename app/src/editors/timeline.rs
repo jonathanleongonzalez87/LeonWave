@@ -9,6 +9,10 @@ use crate::workspaces::AreaView;
 /// Zoom permitido: de 1× (todo visible) a 512× (estimado; el HTML iba de 1× a 4×).
 pub const ZOOM_MIN: f32 = 1.0;
 pub const ZOOM_MAX: f32 = 512.0;
+/// En líneas de tiempo largas el tope crece: siempre se puede acercar hasta ver 10 s.
+pub fn zoom_max(total: f64) -> f32 {
+    ZOOM_MAX.max((total / 10.0) as f32)
+}
 /// Paso de zoom por clic o rueda (estimado).
 pub const ZOOM_STEP: f32 = 1.25;
 
@@ -20,7 +24,7 @@ pub struct TimeMap {
 
 impl TimeMap {
     pub fn new(rect: Rect, view: &mut AreaView, total: f64) -> TimeMap {
-        view.zoom = view.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        view.zoom = view.zoom.clamp(ZOOM_MIN, zoom_max(total));
         let visible = (total / view.zoom as f64).max(1e-4);
         view.scroll = view.scroll.clamp(0.0, (total - visible).max(0.0));
         TimeMap { rect, start: view.scroll, visible }
@@ -84,6 +88,15 @@ pub fn time_grid(p: &egui::Painter, r: Rect, tm: &TimeMap) {
     }
 }
 
+/// Cada cuántos compases (potencia de 2) se marca para dejar al menos `min_px` entre marcas.
+pub fn bar_step(bar_px: f32, min_px: f32) -> u32 {
+    let mut every = 1u32;
+    while bar_px * (every as f32) < min_px && every < 1 << 20 {
+        every *= 2;
+    }
+    every
+}
+
 /// Cuadrícula de tempo (compás 4/4): compás, pulso y, al acercar, subdivisiones de 1/8 y 1/16.
 /// Sigue el BPM de la sesión: si cambia, las líneas se mueven con él.
 pub fn tempo_grid(p: &egui::Painter, r: Rect, tm: &TimeMap, tempo: f32, bars: u32) {
@@ -94,7 +107,10 @@ pub fn tempo_grid(p: &egui::Painter, r: Rect, tm: &TimeMap, tempo: f32, bars: u3
     let total = bars as i64 * 4 * sub;
     let first = ((tm.start / cell).floor() as i64).max(0);
     let last = (((tm.start + tm.visible) / cell).ceil() as i64).min(total);
-    for i in first..=last {
+    // Alejada del todo, solo una de cada 2ⁿ líneas de compás (al menos 8 px entre ellas).
+    let every = bar_step((beat * 4.0 / tm.visible) as f32 * r.width(), 8.0) as i64;
+    let skip = if beat_px < 9.0 { 4 * sub * every } else { 1 };
+    for i in (first / skip * skip..=last).step_by(skip as usize) {
         let x = tm.x(i as f64 * cell);
         if x < r.min.x || x > r.max.x {
             continue;
@@ -130,7 +146,7 @@ pub fn wheel(ui: &egui::Ui, resp: &Response, view: &mut AreaView, tm: &TimeMap, 
 }
 
 pub fn zoom_at(view: &mut AreaView, factor: f32, anchor: f64, tm: &TimeMap, total: f64) {
-    let new_zoom = (view.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+    let new_zoom = (view.zoom * factor).clamp(ZOOM_MIN, zoom_max(total));
     let new_vis = total / new_zoom as f64;
     let frac = (anchor - tm.start) / tm.visible.max(1e-9);
     view.zoom = new_zoom;
@@ -242,14 +258,14 @@ pub fn hbar(ui: &mut egui::Ui, r: Rect, view: &mut AreaView, total: f64, id: egu
     }
     let per_px = total / track.width().max(1.0) as f64;
     let end = view.scroll + vis;
-    let min_vis = total / ZOOM_MAX as f64;
+    let min_vis = total / zoom_max(total) as f64;
     if lr.dragged() {
         let new_start = (view.scroll + lr.drag_delta().x as f64 * per_px).clamp(0.0, end - min_vis);
-        view.zoom = (total / (end - new_start)).clamp(ZOOM_MIN as f64, ZOOM_MAX as f64) as f32;
+        view.zoom = (total / (end - new_start)).clamp(ZOOM_MIN as f64, zoom_max(total) as f64) as f32;
         view.scroll = new_start;
     } else if rr.dragged() {
         let new_end = (end + rr.drag_delta().x as f64 * per_px).clamp(view.scroll + min_vis, total);
-        view.zoom = (total / (new_end - view.scroll)).clamp(ZOOM_MIN as f64, ZOOM_MAX as f64) as f32;
+        view.zoom = (total / (new_end - view.scroll)).clamp(ZOOM_MIN as f64, zoom_max(total) as f64) as f32;
     } else if resp.dragged() {
         view.scroll += resp.drag_delta().x as f64 * per_px;
     }

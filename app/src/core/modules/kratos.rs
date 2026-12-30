@@ -112,7 +112,7 @@ fn insert_clip(cx: &mut crate::api::OpCx, title: &str, rate: u32, l: Vec<f32>, r
     };
     let start = cx.ctx.playhead.max(0.0);
     let need = ((start + len) / cx.project.bar_len()).ceil() as u32;
-    cx.project.bars = cx.project.bars.max(need.min(1024));
+    cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
     let cid = cx.project.alloc_id();
     let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
     tr.clips.push(Clip { id: cid, title: title.to_string(), file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });

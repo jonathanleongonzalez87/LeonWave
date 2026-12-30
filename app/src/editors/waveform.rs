@@ -55,7 +55,7 @@ impl Editor for WaveformEditor {
         // ---- Mapa de tiempo, regla y rueda ----
         // Grabando: ventana fija de ~10 s que avanza con el final de la toma (como en los editores de audio profesionales); al detener vuelve el zoom libre.
         if cx.ctx.rec_info.is_some() && dur > 10.0 {
-            cx.view.zoom = ((dur / 10.0) as f32).clamp(1.0, timeline::ZOOM_MAX);
+            cx.view.zoom = ((dur / 10.0) as f32).clamp(1.0, timeline::zoom_max(dur));
             cx.view.scroll = (dur - dur / cx.view.zoom as f64).max(0.0);
         }
         let mut tm = TimeMap::new(canvas, cx.view, dur);
@@ -161,7 +161,7 @@ impl Editor for WaveformEditor {
             }
         }
         // Pico del archivo (lectura útil antes de normalizar)
-        let pk = peaks.max_l.iter().chain(peaks.max_r.iter()).chain(peaks.min_l.iter()).chain(peaks.min_r.iter()).fold(0.0f32, |a, v| a.max(v.abs()));
+        let pk = peaks.peak;
         pc.text(pos2(canvas.max.x - 8.0, canvas.min.y + 8.0), Align2::RIGHT_TOP, format!("Pico {:.1} dBFS · {} Hz · {}", lin_to_db(pk as f64), file.sample_rate, if file.stereo { "Estéreo" } else { "Mono" }), FontId::proportional(10.0), theme::GRAY300);
 
         timeline::playhead(&pc, canvas, tm.x(cx.ctx.playhead));

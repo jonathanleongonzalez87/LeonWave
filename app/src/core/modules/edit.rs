@@ -151,7 +151,7 @@ impl Addon for EditModule {
                 }
             }
             let need = (end / cx.project.bar_len()).ceil() as u32;
-            cx.project.bars = cx.project.bars.max(need.min(1024));
+            cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
             cx.ctx.selected_clip = None;
             cx.ctx.selected_video_clip = None;
             cx.ctx.multi = new_ids.iter().copied().collect();
@@ -202,7 +202,7 @@ impl Addon for EditModule {
             let anchor = u(a, "clip").ok_or("falta el clip")?;
             let mut want = f(a, "start").filter(|v| v.is_finite()).ok_or("falta el inicio")?;
             if cx.ctx.snap {
-                want = super::multitrack::snap_time(cx.project.session_len(), want);
+                want = super::multitrack::snap_time(cx.project, want);
             }
             let mut ids = selection(cx);
             ids.insert(anchor);
@@ -233,7 +233,7 @@ impl Addon for EditModule {
             }
             let end = cx.project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| ids.contains(&c.id)).map(|c| c.end())).chain(cx.project.video_clips.iter().filter(|v| ids.contains(&v.id)).map(|v| v.end())).fold(0.0, f64::max);
             let need = (end / cx.project.bar_len()).ceil() as u32;
-            cx.project.bars = cx.project.bars.max(need.min(1024));
+            cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
             Ok(format!("{} clip(s) movido(s)", ids.len()))
         }).category("Selección"))?;
 

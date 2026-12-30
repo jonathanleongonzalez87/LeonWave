@@ -181,9 +181,15 @@ pub struct Peaks {
     pub max_l: Vec<f32>,
     pub min_r: Vec<f32>,
     pub max_r: Vec<f32>,
+    /// Pico absoluto de todo el archivo (guardado: recorrer horas de picos en cada cuadro es caro).
+    pub peak: f32,
 }
 
 impl Peaks {
+    fn top(&self) -> f32 {
+        self.max_l.iter().chain(&self.max_r).chain(&self.min_l).chain(&self.min_r).fold(0.0f32, |a, v| a.max(v.abs()))
+    }
+
     /// Completa los picos de un archivo que solo creció al final (`f.grow`). Devuelve false si no aplica.
     pub fn extend(&mut self, f: &AudioFile) -> bool {
         // `grow` marca dónde empezó una racha de añadidos; unos picos hechos dentro de la racha siguen valiendo hasta su largo.
@@ -213,12 +219,13 @@ impl Peaks {
         }
         self.version = f.version;
         self.len = f.len();
+        self.peak = self.top();
         true
     }
 
     pub fn build(f: &AudioFile) -> Peaks {
         let blocks = f.len().div_ceil(PEAK_BLOCK);
-        let mut p = Peaks { version: f.version, len: f.len(), min_l: Vec::with_capacity(blocks), max_l: Vec::with_capacity(blocks), min_r: Vec::with_capacity(blocks), max_r: Vec::with_capacity(blocks) };
+        let mut p = Peaks { version: f.version, len: f.len(), min_l: Vec::with_capacity(blocks), max_l: Vec::with_capacity(blocks), min_r: Vec::with_capacity(blocks), max_r: Vec::with_capacity(blocks), peak: 0.0 };
         for b in 0..blocks {
             let s = b * PEAK_BLOCK;
             let e = (s + PEAK_BLOCK).min(f.len());
@@ -234,6 +241,7 @@ impl Peaks {
             p.min_r.push(c);
             p.max_r.push(d);
         }
+        p.peak = p.top();
         p
     }
 
