@@ -78,6 +78,42 @@ pub struct TakeFile {
     r: SampleWriter,
 }
 
+/// Número de una toma a partir de su nombre: «Toma 3 - ….wav» o «Toma 3.wav».
+fn take_number(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("Toma ")?;
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    rest[..digits].parse().ok()
+}
+
+/// Fecha y hora locales para el nombre de la toma: «2026-12-30 14-05».
+#[cfg(windows)]
+fn stamp() -> String {
+    // SAFETY: GetLocalTime solo escribe en la estructura que se le pasa.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    format!("{:04}-{:02}-{:02} {:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
+
+#[cfg(not(windows))]
+fn stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{secs}")
+}
+
+/// Archivos de toma que un paso de deshacer sacó de la sesión. No se borran: siguen en su carpeta.
+pub fn removed_takes(before: &super::project::Project, after: &super::project::Project) -> Vec<PathBuf> {
+    before
+        .files
+        .iter()
+        .filter(|f| !after.files.iter().any(|a| a.id == f.id))
+        .filter_map(|f| f.l.origin().map(|o| o.path.clone()))
+        .filter(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().ends_with("Grabaciones")))
+        .collect()
+}
+
 fn header(rate: u32, channels: u16, frames: usize) -> [u8; 44] {
     let align = channels * 4;
     let data = (frames * align as usize) as u32;
@@ -105,8 +141,11 @@ impl TakeFile {
         if short_of_space(dir, START_FREE) {
             return Err("hay menos de 1 GB libre en el disco: libera espacio antes de grabar".into());
         }
-        for n in 1..10_000 {
-            let path = dir.join(format!("Toma {n}.wav"));
+        let date = stamp();
+        // La numeración sigue a la mayor de la carpeta, sea de la fecha que sea.
+        let first = std::fs::read_dir(dir).map_err(io)?.flatten().filter_map(|e| take_number(&e.file_name().to_string_lossy())).max().unwrap_or(0).saturating_add(1);
+        for n in first..first.saturating_add(10_000) {
+            let path = dir.join(format!("Toma {n} - {date}.wav"));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => {
                     let mut file = BufWriter::with_capacity(1 << 16, f);

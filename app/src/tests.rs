@@ -3983,6 +3983,25 @@ fn grabar_en_bucle_deja_una_toma_por_vuelta() {
 }
 
 #[test]
+fn deshacer_una_toma_no_borra_su_archivo() {
+    use crate::core::take_file::{removed_takes, TakeFile};
+    let dir = tmp_path("deshacer").join("Corto - Grabaciones");
+    let mut a = TakeFile::create(&dir, 48_000, false).unwrap();
+    a.push(&[0.5; 4800], &[]).unwrap();
+    let done = a.finish().unwrap();
+    let before = {
+        let mut p = small_project();
+        p.files.push(crate::core::project::AudioFile::new(777, "t.wav", [0; 3], 48_000, done.l.clone(), None));
+        p
+    };
+    let mut after = before.clone();
+    after.files.pop();
+    assert_eq!(removed_takes(&before, &after), vec![done.path.clone()]);
+    assert!(removed_takes(&before, &before).is_empty());
+    assert!(done.path.is_file());
+}
+
+#[test]
 fn la_latencia_de_un_bloque_se_calcula_con_la_frecuencia() {
     use crate::core::audio::block_ms;
     assert!((block_ms(480, 48_000) - 10.0).abs() < 1e-4);
@@ -4001,13 +4020,15 @@ fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
     a.push(&l, &r).unwrap();
     let crate::core::take_file::Finished { l: al, r: ar, path, warning } = a.finish().unwrap();
     assert!(warning.is_none());
-    assert_eq!(path.file_name().unwrap(), "Toma 1.wav");
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    // «Toma 1 - AAAA-MM-DD HH-MM.wav»
+    assert!(name.starts_with("Toma 1 - 20") && name.len() == "Toma 1 - 2026-12-30 14-05.wav".len(), "{name}");
     let back = crate::core::audio_io::read(&path).unwrap();
     assert_eq!((back.sample_rate, &back.l[..], &back.r.as_ref().unwrap()[..]), (48_000, &l[..], &r[..]));
     assert_eq!(&al[..], &l[..]);
     assert_eq!(ar.origin().unwrap().channel, 1);
     let b = TakeFile::create(&dir, 48_000, true).unwrap();
-    assert_eq!(b.path.file_name().unwrap(), "Toma 2.wav");
+    assert!(b.path.file_name().unwrap().to_string_lossy().starts_with("Toma 2 - "));
 }
 
 #[test]
