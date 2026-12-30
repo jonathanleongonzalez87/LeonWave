@@ -196,6 +196,8 @@ struct ClipDto {
     /// Cadena de efectos del clip (Issue #110); las sesiones anteriores no la tienen.
     #[serde(default)]
     fx_slots: Vec<FxDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    takes: Option<(f64, f64)>,
 }
 
 /// Cadena de efectos para guardar.
@@ -279,7 +281,7 @@ pub fn save(path: &Path, p: &Project) -> Result<(), String> {
                 clips: t
                     .clips
                     .iter()
-                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone(), fx_slots: fx_to_dto(&c.fx_slots) })
+                    .map(|c| ClipDto { id: c.id, title: c.title.clone(), file: c.file, start: c.start, offset: c.offset, len: c.len, gain: c.gain, fade_in: c.fade_in, fade_out: c.fade_out, group: c.group, takes: c.takes.map(|t| (t.first, t.len)), vol_env: c.vol_env.nodes.clone(), pan_env: c.pan_env.nodes.clone(), fx_slots: fx_to_dto(&c.fx_slots) })
                     .collect(),
             })
             .collect(),
@@ -470,7 +472,8 @@ fn read_from(src: &mut impl Read, total: u64, dir: Option<&Path>) -> Result<Proj
             if start < 0.0 || offset < 0.0 || len <= 0.0 || fi < 0.0 || fo < 0.0 || !c.gain.is_finite() || c.gain < 0.0 {
                 return Err(format!("sesión dañada: el clip «{}» tiene valores inválidos", c.title));
             }
-            clips.push(Clip { id: c.id, title: text(&c.title), file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&c.fx_slots)? });
+            let takes = c.takes.filter(|t| t.0.is_finite() && t.0.abs() <= 86_400.0 && (0.05..=86_400.0).contains(&t.1)).map(|t| crate::core::project::Takes { first: t.0, len: t.1 });
+            clips.push(Clip { takes, id: c.id, title: text(&c.title), file: c.file, start, offset, len, gain: c.gain.min(16.0), fade_in: fi, fade_out: fo, group: c.group, vol_env: Env::sanitize(&c.vol_env, 0.0, 2.0), pan_env: Env::sanitize(&c.pan_env, -100.0, 100.0), fx_slots: fx_from_dto(&c.fx_slots)? });
         }
         if !t.pan.is_finite() || !t.vol.is_finite() {
             return Err("sesión dañada: pista con valores inválidos".into());

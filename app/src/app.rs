@@ -143,6 +143,8 @@ struct Splash {
 }
 
 
+/// Segundos que suena antes de la selección al grabar en bucle: así la primera vuelta entra entera.
+const LOOP_PREROLL: f64 = 1.0;
 /// Segundos que suena la sesión antes del punto de entrada del punch.
 const PUNCH_PREROLL: f64 = 2.0;
 
@@ -1037,6 +1039,9 @@ impl LeonWaveApp {
         }
         if !self.ctx.recording {
             self.punch_state = 0;
+            if self.recorder.is_none() {
+                self.ctx.rec_loop = None;
+            }
         }
         if self.ctx.recording && self.recorder.is_none() && self.ctx.punch && self.ctx.mode == EditMode::NonDestructive {
             let (s, _) = self.ctx.sel_sorted();
@@ -1052,6 +1057,23 @@ impl LeonWaveApp {
                 return;
             }
             if self.ctx.playhead < s {
+                return;
+            }
+        }
+        // Con el bucle activo y una selección, cada vuelta es una toma. Se arranca antes, como en el punch.
+        if self.ctx.recording && self.recorder.is_none() && !self.ctx.punch && self.ctx.looping && self.ctx.has_selection() && self.ctx.mode == EditMode::NonDestructive {
+            if self.punch_state == 0 {
+                self.ctx.rec_loop = Some(self.ctx.sel_sorted());
+                self.ctx.playhead = (self.ctx.sel_sorted().0 - LOOP_PREROLL).max(0.0);
+                if self.was_playing {
+                    self.audio.seek(self.ctx.playhead);
+                }
+                self.ctx.playing = true;
+                self.punch_state = 1;
+                return;
+            }
+            if !self.ctx.playing {
+                self.ctx.recording = false;
                 return;
             }
         }
@@ -1226,6 +1248,7 @@ impl LeonWaveApp {
         self.autosave_at = f64::NEG_INFINITY;
         self.ctx.rec_info = None;
         self.ctx.rec_waves.clear();
+        let rec_loop = self.ctx.rec_loop.take();
         let wave_file = self.rec_file.take();
         let mut takes = vec![];
         let tracks = std::mem::take(&mut self.take_tracks);
@@ -1264,9 +1287,11 @@ impl LeonWaveApp {
             }
         } else {
             self.ctx.takes = takes;
+            self.ctx.rec_loop = rec_loop;
             self.ctx.playing = false;
             self.run(Invocation { op: "core.mt.add_take".into(), args: json!({}), coalesce: None }, now);
             self.ctx.takes.clear();
+            self.ctx.rec_loop = None;
         }
     }
 
@@ -1984,7 +2009,9 @@ impl LeonWaveApp {
     }
 
     fn loop_range(&self) -> (f64, f64) {
-        if self.ctx.mode == EditMode::Destructive && self.ctx.has_selection() {
+        if let Some(r) = self.ctx.rec_loop {
+            r
+        } else if self.ctx.has_selection() && (self.ctx.mode == EditMode::Destructive || self.ctx.looping) {
             self.ctx.sel_sorted()
         } else {
             (0.0, self.content_len())
@@ -2082,7 +2109,10 @@ impl LeonWaveApp {
                         self.ctx.playhead = pos;
                     }
                 }
-                self.audio.set_looping(self.ctx.looping);
+                // Grabando en bucle se sigue repitiendo aunque se apague el botón.
+                self.audio.set_looping(self.ctx.looping || self.ctx.rec_loop.is_some());
+                let range = self.loop_range();
+                self.audio.set_loop_range(range);
                 if self.ctx.mode == EditMode::NonDestructive {
                     self.sync_background_mix();
                 }
@@ -2103,9 +2133,10 @@ impl LeonWaveApp {
             } else {
                 self.ctx.playhead += dt;
                 let (ls, le) = self.loop_range();
-                let end = if self.ctx.looping { le } else { len };
+                let looping = self.ctx.looping || self.ctx.rec_loop.is_some();
+                let end = if looping { le } else { len };
                 if self.ctx.playhead >= end {
-                    if self.ctx.looping {
+                    if looping {
                         self.ctx.playhead = ls;
                     } else {
                         self.ctx.playing = false;

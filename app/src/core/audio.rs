@@ -417,6 +417,10 @@ impl AudioEngine {
     pub fn set_looping(&self, l: bool) {
         self.shared.looping.store(l, Ordering::Relaxed);
     }
+    pub fn set_loop_range(&self, r: (f64, f64)) {
+        f64_store(&self.shared.loop_start, r.0);
+        f64_store(&self.shared.loop_end, r.1);
+    }
     pub fn seek(&self, t: f64) {
         f64_store(&self.shared.pos, t);
     }
