@@ -1078,7 +1078,9 @@ impl LeonWaveApp {
                 Ok((r, files))
             });
             match started {
-                Ok((r, files)) => {
+                Ok((r, mut files)) => {
+                    let channels: usize = r.stereo.iter().map(|&s| if s { 2 } else { 1 }).sum();
+                    files.iter_mut().for_each(|f| f.share_memory(channels));
                     for f in &files {
                         self.log.push(LogKind::Info, format!("La toma se guarda en {}", f.path.display()));
                     }
@@ -1114,7 +1116,8 @@ impl LeonWaveApp {
                         self.ctx.playing = false;
                     }
                     self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
-                    if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_start(r.rate, self.take_files.len())) {
+                    let wavs: Vec<PathBuf> = self.take_files.iter().map(|f| f.path.clone()).collect();
+                    if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_start(&wavs)) {
                         self.log.push(LogKind::Warn, format!("La grabación no tiene copia de seguridad: {e}"));
                     }
                     self.ctx.rec_waves = self.take_tracks.iter().zip(r.waves()).filter_map(|(t, w)| t.map(|t| (t, w))).collect();
@@ -1198,14 +1201,11 @@ impl LeonWaveApp {
         }
     }
 
-    /// Escribe lo capturado en los WAV y en las copias de seguridad.
+    /// Escribe lo capturado en los WAV.
     fn write_takes(&mut self, chunks: &crate::core::record::Chunks) -> Result<(), String> {
         let mut res = Ok(());
         for (i, (l, r)) in chunks.iter().enumerate() {
             let right = if r.is_empty() { l } else { r };
-            if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_push(i, l, right)) {
-                self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
-            }
             // Un fallo en un archivo no impide escribir los demás.
             if let Some(Err(e)) = self.take_files.get_mut(i).map(|t| t.push(l, right)) {
                 self.log.push(LogKind::Warn, e.clone());

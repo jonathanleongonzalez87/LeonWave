@@ -146,6 +146,8 @@ where
     // (mínimo, máximo, cuadros) del bloque de onda en curso de cada fuente.
     let mut blocks = vec![(0.0f32, 0.0f32, 0usize); src.len()];
     let mut buf = vec![0.0f32; ch];
+    // Al monitor cada entrada entra una sola vez, aunque la graben varias pistas.
+    let heard: Vec<bool> = src.iter().enumerate().map(|(i, s)| !src[..i].iter().any(|o| o.0 == s.0)).collect();
     device
         .build_input_stream(
             cfg,
@@ -172,8 +174,10 @@ where
                         if stereo {
                             r_out.push(r);
                         }
-                        ml += l;
-                        mr += r;
+                        if heard[i] {
+                            ml += l;
+                            mr += r;
+                        }
                         let (bmin, bmax, bn) = &mut blocks[i];
                         let m = (l + r) * 0.5;
                         *bmin = bmin.min(m);

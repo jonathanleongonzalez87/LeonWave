@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::audio_io::MAX_FRAMES;
 use super::project::Project;
@@ -22,7 +22,10 @@ use super::session;
 /// Cada cuánto se guarda una copia si hubo cambios.
 pub const INTERVAL_SECS: f64 = 60.0;
 
+/// Copia del audio de una toma (versiones anteriores).
 const TAKE_MAGIC: &[u8; 4] = b"LWT1";
+/// Anotación de dónde está el WAV de una toma: el audio no se duplica.
+const TAKE_REF: &[u8; 4] = b"LWT2";
 const TRASH: &str = "_papelera";
 const REGISTRY: &str = "registro.txt";
 /// La papelera conserva a lo sumo estas entradas y estos bytes (la más nueva queda aunque los pase),
@@ -169,18 +172,12 @@ fn lock_file(path: &Path) -> Option<File> {
     Some(f)
 }
 
-struct Take {
-    w: BufWriter<File>,
-    path: PathBuf,
-    flushed: Instant,
-}
-
 pub struct Autosave {
     dir: PathBuf,
     id: String,
     lock: Option<File>,
     job: Option<JoinHandle<Result<(), String>>>,
-    live: Vec<Take>,
+    live: Vec<PathBuf>,
     takes: u32,
     /// Tomas terminadas que todavía no están en ninguna copia de la sesión.
     done: Vec<PathBuf>,
@@ -241,42 +238,22 @@ impl Autosave {
         Some(res)
     }
 
-    /// Abre la copia de seguridad de `n` tomas que se graban a la vez.
-    pub fn take_start(&mut self, rate: u32, n: usize) -> Result<(), String> {
+    /// Anota los WAV de las tomas que se empiezan a grabar, para ofrecerlos si el programa se cierra mal.
+    pub fn take_start(&mut self, wavs: &[PathBuf]) -> Result<(), String> {
         self.take_end();
-        for _ in 0..n {
+        for wav in wavs {
             self.takes += 1;
             let path = self.dir.join(format!("{}.{}.toma", self.id, self.takes));
-            let mut w = BufWriter::new(File::create(&path).map_err(|e| e.to_string())?);
-            w.write_all(TAKE_MAGIC).and_then(|_| w.write_all(&rate.to_le_bytes())).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
-            self.live.push(Take { w, path, flushed: Instant::now() });
+            let mut data = TAKE_REF.to_vec();
+            data.extend(wav.to_str().ok_or("la ruta de la toma no se puede anotar")?.as_bytes());
+            std::fs::write(&path, data).map_err(|e| e.to_string())?;
+            self.live.push(path);
         }
         Ok(())
     }
 
-    /// Añade audio a la toma `i` en curso. Se vacía al sistema cada segundo.
-    pub fn take_push(&mut self, i: usize, l: &[f32], r: &[f32]) -> Result<(), String> {
-        let Some(t) = self.live.get_mut(i) else { return Ok(()) };
-        let mut res = Ok(());
-        for (a, b) in l.iter().zip(r) {
-            res = res.and_then(|_| t.w.write_all(&a.to_le_bytes())).and_then(|_| t.w.write_all(&b.to_le_bytes()));
-        }
-        if t.flushed.elapsed() >= Duration::from_secs(1) {
-            t.flushed = Instant::now();
-            res = res.and_then(|_| t.w.flush());
-        }
-        if res.is_err() {
-            // Disco lleno o similar: se deja de copiar y se avisa una sola vez.
-            self.take_end();
-        }
-        res.map_err(|e| e.to_string())
-    }
-
     pub fn take_end(&mut self) {
-        for mut t in self.live.drain(..) {
-            let _ = t.w.flush();
-            self.done.push(t.path);
-        }
+        self.done.append(&mut self.live);
     }
 
     /// El trabajo quedó guardado (o el usuario lo descartó): la copia va a la papelera.
@@ -340,12 +317,25 @@ pub fn orphans(dir: &Path) -> Vec<Orphan> {
     out
 }
 
-fn read_take(path: &Path) -> Result<(u32, Samples, Samples), String> {
+fn read_take(path: &Path) -> Result<(u32, Samples, Option<Samples>), String> {
     let io = |e: std::io::Error| format!("no se pudo leer la toma: {e}");
     let f = File::open(path).map_err(io)?;
     let mut r = std::io::BufReader::new(f).take(8 + MAX_FRAMES as u64 * 8);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).map_err(io)?;
+    if &magic == TAKE_REF {
+        let mut name = String::new();
+        r.take(4096).read_to_string(&mut name).map_err(io)?;
+        let wav = Path::new(&name);
+        if !session::safe_source(wav) {
+            return Err("toma dañada: ruta no permitida".into());
+        }
+        let d = super::audio_io::read(wav)?;
+        return Ok((d.sample_rate, d.l, d.r));
+    }
     let mut head = [0u8; 8];
-    r.read_exact(&mut head).map_err(io)?;
+    head[..4].copy_from_slice(&magic);
+    r.read_exact(&mut head[4..]).map_err(io)?;
     let rate = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
     if &head[..4] != TAKE_MAGIC || !(8_000..=384_000).contains(&rate) {
         return Err("toma dañada".into());
@@ -359,7 +349,7 @@ fn read_take(path: &Path) -> Result<(u32, Samples, Samples), String> {
         l.push(v(&frame[..4]));
         rr.push(v(&frame[4..]));
     }
-    Ok((rate, l.finish(usize::MAX)?, rr.finish(usize::MAX)?))
+    Ok((rate, l.finish(usize::MAX)?, Some(rr.finish(usize::MAX)?)))
 }
 
 /// Reconstruye el proyecto: la copia de la sesión más las tomas como medios nuevos.
@@ -368,16 +358,27 @@ pub fn load_orphan(o: &Orphan) -> Result<Project, String> {
         Some(s) => session::load(s)?,
         None => Project::empty(),
     };
+    let mut failed = None;
     for (n, take) in o.takes.iter().enumerate() {
-        let (rate, l, r) = read_take(take)?;
+        // Una toma ilegible no impide recuperar las demás.
+        let (rate, l, r) = match read_take(take) {
+            Ok(t) => t,
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
+        };
         if l.is_empty() {
             continue;
         }
         let id = p.alloc_id();
         let color = super::project::PALETTE[p.files.len() % super::project::PALETTE.len()];
-        let mut f = super::project::AudioFile::new(id, &format!("Toma recuperada {}.wav", n + 1), color, rate, l, Some(r));
+        let mut f = super::project::AudioFile::new(id, &format!("Toma recuperada {}.wav", n + 1), color, rate, l, r);
         f.dirty = true;
         p.files.push(f);
+    }
+    if let Some(e) = failed.filter(|_| p.files.is_empty() && o.session.is_none()) {
+        return Err(e);
     }
     Ok(p)
 }
@@ -423,9 +424,14 @@ mod tests {
     /// Simula un cierre forzado: se suelta el candado sin recoger nada.
     fn crash(mut a: Autosave) {
         a.join();
-        if let Some(mut t) = a.live.pop() {
-            t.w.flush().unwrap();
-        }
+        a.live.clear();
+    }
+
+    /// Un WAV de toma con esas muestras, como el que deja la grabación.
+    fn wav(d: &Path, rate: u32, l: &[f32], r: &[f32]) -> PathBuf {
+        let mut t = crate::core::take_file::TakeFile::create(&d.join("tomas"), rate, true).unwrap();
+        t.push(l, r).unwrap();
+        t.finish().unwrap().path
     }
 
     #[test]
@@ -434,8 +440,7 @@ mod tests {
         let mut a = Autosave::start(d.clone()).unwrap();
         assert!(a.request(project()));
         wait(&mut a);
-        a.take_start(44_100, 1).unwrap();
-        a.take_push(0, &[0.1, 0.2, 0.3], &[-0.1, -0.2, -0.3]).unwrap();
+        a.take_start(&[wav(&d, 44_100, &[0.1, 0.2, 0.3], &[-0.1, -0.2, -0.3])]).unwrap();
         // Con el programa vivo no se ofrece recuperar.
         assert!(orphans(&d).is_empty());
         crash(a);
@@ -456,9 +461,8 @@ mod tests {
     fn una_toma_cortada_a_media_escritura_se_recupera() {
         let d = dir("corte");
         let mut a = Autosave::start(d.clone()).unwrap();
-        a.take_start(48_000, 1).unwrap();
-        a.take_push(0, &[0.5], &[0.5]).unwrap();
-        let path = a.live[0].path.clone();
+        let path = wav(&d, 48_000, &[0.5], &[0.5]);
+        a.take_start(std::slice::from_ref(&path)).unwrap();
         crash(a);
         OpenOptions::new().append(true).open(path).unwrap().write_all(&[1, 2, 3]).unwrap();
         let p = load_orphan(&orphans(&d)[0]).unwrap();
@@ -478,8 +482,7 @@ mod tests {
     fn la_toma_se_retira_cuando_la_copia_de_la_sesion_la_cubre() {
         let d = dir("cubre");
         let mut a = Autosave::start(d.clone()).unwrap();
-        a.take_start(48_000, 1).unwrap();
-        a.take_push(0, &[0.5], &[0.5]).unwrap();
+        a.take_start(&[wav(&d, 48_000, &[0.5], &[0.5])]).unwrap();
         a.take_end();
         a.request(project());
         wait(&mut a);

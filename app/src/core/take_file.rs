@@ -127,6 +127,13 @@ impl TakeFile {
         self.file.flush()
     }
 
+    /// Con varias tomas a la vez, cada una se queda con menos audio en memoria antes de pasar al disco.
+    pub fn share_memory(&mut self, parts: usize) {
+        let limit = super::samples::SPILL_FRAMES / parts.max(1);
+        self.l = SampleWriter::with_limit(limit);
+        self.r = SampleWriter::with_limit(limit);
+    }
+
     pub fn push(&mut self, l: &[f32], r: &[f32]) -> Result<(), String> {
         let io = |e: std::io::Error| format!("no se pudo escribir la toma: {e}");
         let fin = |v: f32| if v.is_finite() { v } else { 0.0 };

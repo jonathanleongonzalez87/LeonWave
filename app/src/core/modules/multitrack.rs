@@ -114,7 +114,11 @@ impl Addon for MultitrackModule {
             }
             // Cada toma va a la pista que la pidió; sin ella, a la armada.
             let fallback = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id));
-            let targets = takes.iter().map(|t| t.track.or(fallback).filter(|id| cx.project.tracks.iter().any(|x| x.id == *id)).ok_or("No hay pista armada para la toma")).collect::<Result<Vec<_>, _>>()?;
+            // Si la pista de una toma ya no existe, el audio entra igual como archivo, sin clip.
+            let targets: Vec<Option<u32>> = takes.iter().map(|t| t.track.or(fallback).filter(|id| cx.project.tracks.iter().any(|x| x.id == *id))).collect();
+            if targets.iter().all(Option::is_none) {
+                return Err("No hay pista armada para la toma".into());
+            }
             // Punch y latencia se aplican al clip: el archivo de la toma queda entero.
             // Punch: la toma termina en el punto de salida y reemplaza lo que había en el rango.
             let punch = cx.ctx.punch_end.take().map(|end| (cx.ctx.rec_start, end));
@@ -147,6 +151,7 @@ impl Addon for MultitrackModule {
                 let title: String = name.trim_end_matches(".wav").to_string();
                 let right = take.stereo.then_some(take.r);
                 cx.project.files.push(AudioFile::new(fid, &name, color, take.rate, take.l, right));
+                let Some(tid) = tid else { continue };
                 let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
                 cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
                 let cid = cx.project.alloc_id();
@@ -160,6 +165,8 @@ impl Addon for MultitrackModule {
             }
             cx.ctx.selected_clip = done.first().map(|d| (d.0, d.1));
             let note = if truncated { " · cortada en el tamaño máximo de un WAV" } else { "" };
+            let lost = count - done.len();
+            let note = if lost > 0 { format!("{note} · {lost} sin pista: quedaron en la lista de archivos") } else { note.to_string() };
             Ok(match done.as_slice() {
                 [(_, _, name)] if count == 1 => format!("Toma grabada en «{name}» ({dur:.1} s){note}"),
                 _ => format!("{count} tomas grabadas ({dur:.1} s){note}"),

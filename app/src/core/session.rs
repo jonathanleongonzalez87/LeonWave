@@ -530,7 +530,7 @@ fn read_from(src: &mut impl Read, total: u64, dir: Option<&Path>) -> Result<Proj
 
 /// Ruta de disco local, absoluta y de un formato de audio que se abre. Una sesión ajena no puede
 /// hacer que el programa vaya a buscar a la red (UNC) ni a un dispositivo.
-fn safe_source(p: &Path) -> bool {
+pub(super) fn safe_source(p: &Path) -> bool {
     let local = match p.components().next() {
         Some(Component::Prefix(x)) => matches!(x.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
         Some(Component::RootDir) => cfg!(not(windows)),
