@@ -3913,3 +3913,29 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
     std::fs::rename(base.join("audio").join("_originales"), base.join("aparte")).unwrap();
     assert!(session::load(&ses).unwrap().files[0].is_missing(), "el cambiado no se toma por bueno");
 }
+
+#[test]
+fn una_sesion_de_largometraje_cabe_crece_y_se_vuelve_a_abrir() {
+    use crate::core::project::MAX_BARS;
+    // Tres horas al tempo más alto caben en la línea de tiempo.
+    assert!(MAX_BARS as f64 * 4.0 * 60.0 / 400.0 >= 3.0 * 3600.0);
+    let mut p = Project::empty();
+    p.tempo = 120.0;
+    p.bars = 5400; // 3 h
+    let path = tmp_path("largometraje.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    assert_eq!(crate::core::session::load(&path).unwrap().bars, 5400);
+    p.bars = MAX_BARS + 1;
+    crate::core::session::save(&path, &p).unwrap();
+    assert!(crate::core::session::load(&path).is_err());
+}
+
+#[test]
+fn la_cuadricula_se_espacia_y_el_zoom_crece_en_sesiones_largas() {
+    use crate::editors::timeline::{bar_step, zoom_max, ZOOM_MAX};
+    assert_eq!(bar_step(100.0, 8.0), 1);
+    // 5400 compases en 1000 px: una marca cada 64, separadas al menos 8 px.
+    assert_eq!(bar_step(1000.0 / 5400.0, 8.0), 64);
+    assert_eq!(zoom_max(60.0), ZOOM_MAX);
+    assert!(10_800.0 / zoom_max(10_800.0) as f64 <= 10.01);
+}

@@ -107,7 +107,7 @@ impl Addon for VideoModule {
 
             // La sesión crece para que el video entre completo.
             let need = ((start + info.duration) / cx.project.bar_len()).ceil() as u32;
-            cx.project.bars = cx.project.bars.max(need.min(1024));
+            cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
 
             // Audio del video: medio nuevo + pista nueva + clip alineado al video.
             let gid = cx.project.alloc_id();

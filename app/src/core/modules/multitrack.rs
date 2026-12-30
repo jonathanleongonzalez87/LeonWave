@@ -140,7 +140,7 @@ impl Addon for MultitrackModule {
             let dur = file.duration();
             cx.project.files.push(file);
             let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
-            cx.project.bars = cx.project.bars.max(need.min(1024));
+            cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
             let cid = cx.project.alloc_id();
             let extra = cx.project.alloc_id();
             let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
@@ -214,9 +214,9 @@ impl Addon for MultitrackModule {
                         (fid, path.file_stem().and_then(|n| n.to_str()).unwrap_or("Audio").chars().take(24).collect::<String>(), color, dur)
                     }
                 };
-                // La sesión crece (hasta 1024 compases) para que el audio entre completo.
+                // La sesión crece (hasta MAX_BARS compases) para que el audio entre completo.
                 let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
-                cx.project.bars = cx.project.bars.max(need.min(1024));
+                cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
                 let tid = match if sequence { shared_track.or(target.take()) } else { target.take() } {
                     Some(t) => t,
                     None => {

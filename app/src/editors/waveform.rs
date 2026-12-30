@@ -55,7 +55,7 @@ impl Editor for WaveformEditor {
         // ---- Mapa de tiempo, regla y rueda ----
         // Grabando: ventana fija de ~10 s que avanza con el final de la toma (como en los editores de audio profesionales); al detener vuelve el zoom libre.
         if cx.ctx.rec_info.is_some() && dur > 10.0 {
-            cx.view.zoom = ((dur / 10.0) as f32).clamp(1.0, timeline::ZOOM_MAX);
+            cx.view.zoom = ((dur / 10.0) as f32).clamp(1.0, timeline::zoom_max(dur));
             cx.view.scroll = (dur - dur / cx.view.zoom as f64).max(0.0);
         }
         let mut tm = TimeMap::new(canvas, cx.view, dur);

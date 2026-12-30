@@ -404,7 +404,7 @@ fn read_from(src: &mut impl Read, total: u64, dir: Option<&Path>) -> Result<Proj
         return Err(format!("versión de sesión {} no compatible con esta versión de LeonWave", h.version));
     }
     check_counts(&h).map_err(|e| format!("sesión dañada: {e}"))?;
-    if !(20.0..=400.0).contains(&h.tempo) || !(1..=1024).contains(&h.bars) {
+    if !(20.0..=400.0).contains(&h.tempo) || !(1..=crate::core::project::MAX_BARS).contains(&h.bars) {
         return Err("sesión dañada: tempo o compases fuera de rango".into());
     }
     for (v, w) in [(h.master_vol, "volumen master"), (h.out_gain_db, "ganancia de salida")] {
