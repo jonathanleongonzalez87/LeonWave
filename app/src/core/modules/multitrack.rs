@@ -97,24 +97,35 @@ impl Addon for MultitrackModule {
     fn register(&self, r: &mut Registrar) -> Result<(), String> {
         // Inserta la toma terminada (ctx.take) como medio nuevo y clip en la pista armada.
         r.operator(op("add_take", "Insertar toma grabada", |cx, _| {
-            let take = cx.ctx.take.take().ok_or("no hay toma pendiente")?;
-            if take.l.len() < (take.rate as usize / 20) {
+            let takes = std::mem::take(&mut cx.ctx.takes);
+            let Some(first) = takes.first() else { return Err("no hay toma pendiente".into()) };
+            let rate = first.rate;
+            let truncated = takes.iter().any(|t| t.truncated);
+            let shortest = takes.iter().map(|t| t.l.len()).min().unwrap_or(0);
+            if shortest < rate as usize / 20 {
                 return Err("La toma es demasiado corta; se descartó".into());
             }
-            if !take.l.on_disk() && take.l.len() > audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
+            let in_memory: usize = takes.iter().filter(|t| !t.l.on_disk()).map(|t| t.l.len()).sum();
+            if in_memory > audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(cx.project.memory_frames()) {
                 return Err("No hay memoria suficiente en la sesión para la toma".into());
             }
-            if cx.project.files.len() >= 4096 {
+            if cx.project.files.len() + takes.len() > 4096 {
                 return Err("demasiados archivos en la sesión".into());
             }
-            let tid = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id)).ok_or("No hay pista armada para la toma")?;
+            // Cada toma va a la pista que la pidió; sin ella, a la armada.
+            let fallback = cx.ctx.selected_track.filter(|id| cx.project.tracks.iter().any(|t| t.id == *id && t.arm)).or_else(|| cx.project.tracks.iter().find(|t| t.arm).map(|t| t.id));
+            // Si la pista de una toma ya no existe, el audio entra igual como archivo, sin clip.
+            let targets: Vec<Option<u32>> = takes.iter().map(|t| t.track.or(fallback).filter(|id| cx.project.tracks.iter().any(|x| x.id == *id))).collect();
+            if targets.iter().all(Option::is_none) {
+                return Err("No hay pista armada para la toma".into());
+            }
             // Punch y latencia se aplican al clip: el archivo de la toma queda entero.
             // Punch: la toma termina en el punto de salida y reemplaza lo que había en el rango.
             let punch = cx.ctx.punch_end.take().map(|end| (cx.ctx.rec_start, end));
-            let mut usable = take.l.len();
+            let mut usable = shortest;
             if let Some((s, e)) = punch {
-                usable = usable.min((((e - s).max(0.0)) * take.rate as f64) as usize);
-                if usable < take.rate as usize / 20 {
+                usable = usable.min((((e - s).max(0.0)) * rate as f64) as usize);
+                if usable < rate as usize / 20 {
                     return Err("La toma del punch es demasiado corta; se descartó".into());
                 }
             }
@@ -123,30 +134,43 @@ impl Addon for MultitrackModule {
             let mut start = cx.ctx.rec_start.clamp(0.0, 86_400.0) - lat;
             let mut cut = 0;
             if start < 0.0 {
-                cut = ((-start * take.rate as f64) as usize).min(usable);
+                cut = ((-start * rate as f64) as usize).min(usable);
                 start = 0.0;
-                if usable - cut < take.rate as usize / 20 {
+                if usable - cut < rate as usize / 20 {
                     return Err("La toma es demasiado corta tras compensar la latencia; se descartó".into());
                 }
             }
-            let (offset, dur) = (cut as f64 / take.rate as f64, (usable - cut) as f64 / take.rate as f64);
-            let n = cx.project.files.len() + 1;
-            let fid = cx.project.alloc_id();
-            let color = PALETTE[cx.project.files.len() % PALETTE.len()];
-            let name = take.name.clone().unwrap_or_else(|| format!("Toma {n}.wav"));
-            let title: String = name.trim_end_matches(".wav").to_string();
-            cx.project.files.push(AudioFile::new(fid, &name, color, take.rate, take.l, Some(take.r)));
-            let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
-            cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
-            let cid = cx.project.alloc_id();
-            let extra = cx.project.alloc_id();
-            let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
-            if let Some((s, e)) = punch {
-                punch_cut(tr, start, start + dur.min(e - s), extra);
+            let (offset, dur) = (cut as f64 / rate as f64, (usable - cut) as f64 / rate as f64);
+            let count = takes.len();
+            let mut done = vec![];
+            for (take, tid) in takes.into_iter().zip(targets) {
+                let n = cx.project.files.len() + 1;
+                let fid = cx.project.alloc_id();
+                let color = PALETTE[cx.project.files.len() % PALETTE.len()];
+                let name = take.name.clone().unwrap_or_else(|| format!("Toma {n}.wav"));
+                let title: String = name.trim_end_matches(".wav").to_string();
+                let right = take.stereo.then_some(take.r);
+                cx.project.files.push(AudioFile::new(fid, &name, color, take.rate, take.l, right));
+                let Some(tid) = tid else { continue };
+                let need = ((start + dur) / cx.project.bar_len()).ceil() as u32;
+                cx.project.bars = cx.project.bars.max(need.min(crate::core::project::MAX_BARS));
+                let cid = cx.project.alloc_id();
+                let extra = cx.project.alloc_id();
+                let tr = cx.project.track_mut(tid).ok_or("pista inexistente")?;
+                if let Some((s, e)) = punch {
+                    punch_cut(tr, start, start + dur.min(e - s), extra);
+                }
+                tr.clips.push(Clip { id: cid, title, file: fid, start, offset, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+                done.push((tid, cid, tr.name.clone()));
             }
-            tr.clips.push(Clip { id: cid, title, file: fid, start, offset, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
-            cx.ctx.selected_clip = Some((tid, cid));
-            Ok(format!("Toma grabada en «{}» ({:.1} s){}", tr.name, dur, if take.truncated { " · cortada en el tamaño máximo de un WAV" } else { "" }))
+            cx.ctx.selected_clip = done.first().map(|d| (d.0, d.1));
+            let note = if truncated { " · cortada en el tamaño máximo de un WAV" } else { "" };
+            let lost = count - done.len();
+            let note = if lost > 0 { format!("{note} · {lost} sin pista: quedaron en la lista de archivos") } else { note.to_string() };
+            Ok(match done.as_slice() {
+                [(_, _, name)] if count == 1 => format!("Toma grabada en «{name}» ({dur:.1} s){note}"),
+                _ => format!("{count} tomas grabadas ({dur:.1} s){note}"),
+            })
         }).category("Clip"))?;
 
         r.operator(op("add_track", "Añadir pista", |cx, _| {

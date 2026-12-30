@@ -1123,14 +1123,14 @@ fn toma_grabada_se_inserta_en_la_pista_armada_y_se_deshace() {
     let clips = p.tracks[0].clips.len();
     c.rec_start = 2.0;
     let sine: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: sine.clone().into(), r: sine.into(), truncated: false, name: None });
+    c.takes = vec![crate::core::record::Take { rate: 44_100, l: sine.clone().into(), r: sine.into(), truncated: false, name: None, track: None, stereo: true }];
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     assert_eq!(p.files.len(), n + 1);
     let clip = p.tracks[0].clips.last().unwrap();
     assert_eq!(p.tracks[0].clips.len(), clips + 1);
     assert!((clip.start - 2.0).abs() < 1e-9 && (clip.len - 1.0).abs() < 0.01);
     // Una toma casi vacía se descarta.
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: vec![0.0; 10].into(), r: vec![0.0; 10].into(), truncated: false, name: None });
+    c.takes = vec![crate::core::record::Take { rate: 44_100, l: vec![0.0; 10].into(), r: vec![0.0; 10].into(), truncated: false, name: None, track: None, stereo: true }];
     assert!(call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).is_err());
 }
 
@@ -1243,7 +1243,7 @@ fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
     c.rec_start = 4.0;
     c.punch_end = Some(6.0);
     let long: Vec<f32> = (0..44_100 * 3).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
-    c.take = Some(crate::core::record::Take { rate: 44_100, l: long.clone().into(), r: long.into(), truncated: false, name: None });
+    c.takes = vec![crate::core::record::Take { rate: 44_100, l: long.clone().into(), r: long.into(), truncated: false, name: None, track: None, stereo: true }];
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     let mut cl: Vec<(f64, f64, f64)> = p.tracks[0].clips.iter().map(|x| (x.start, x.len, x.offset)).collect();
     cl.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1811,24 +1811,24 @@ fn la_toma_se_adelanta_por_la_latencia_y_cada_pista_guarda_su_canal_de_entrada()
     c.mode = crate::core::context::EditMode::NonDestructive;
     let tid = p.tracks[0].id;
     call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
-    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n].into(), r: vec![0.2; n].into(), truncated: false, name: None };
+    let take = |n: usize| crate::core::record::Take { rate: 48_000, l: vec![0.2; n].into(), r: vec![0.2; n].into(), truncated: false, name: None, track: None, stereo: true };
     // 40 ms de latencia: una toma que empezó en 2 s queda en 1,96 s.
     c.input_latency_ms = 40.0;
     c.rec_start = 2.0;
-    c.take = Some(take(48_000));
+    c.takes = vec![take(48_000)];
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     let clip = p.tracks[0].clips.last().unwrap();
     assert!((clip.start - 1.96).abs() < 1e-6 && (clip.len - 1.0).abs() < 1e-6, "{} {}", clip.start, clip.len);
     // Cerca del inicio no se pasa de 0: se recorta el principio de la toma.
     c.rec_start = 0.01;
-    c.take = Some(take(48_000));
+    c.takes = vec![take(48_000)];
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     let clip = p.tracks[0].clips.last().unwrap();
     assert!(clip.start == 0.0 && (clip.len - (1.0 - 0.03)).abs() < 1e-3, "{} {}", clip.start, clip.len);
     // Sin latencia queda donde empezó.
     c.input_latency_ms = 0.0;
     c.rec_start = 3.0;
-    c.take = Some(take(48_000));
+    c.takes = vec![take(48_000)];
     call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
     assert!((p.tracks[0].clips.last().unwrap().start - 3.0).abs() < 1e-9);
     // Canal de entrada por pista: valida el rango, se deshace y viaja en la sesión.
@@ -3915,6 +3915,38 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
 }
 
 #[test]
+fn cada_pista_armada_recibe_su_toma_en_su_propio_archivo() {
+    use crate::core::record::{pick, Take};
+    use crate::core::take_file::TakeFile;
+    let frame = [0.1, 0.2, 0.3, 0.4];
+    assert_eq!((pick(&frame, 0), pick(&frame, 3), pick(&frame, 9)), ((0.1, 0.2), (0.3, 0.3), (0.4, 0.4)));
+    // Una entrada mono se escribe como WAV mono y se vuelve a abrir como mono.
+    let mut a = TakeFile::create(&tmp_path("tomas-mono"), 48_000, false).unwrap();
+    a.push(&[0.25; 4800], &[]).unwrap();
+    let done = a.finish().unwrap();
+    let back = crate::core::audio_io::read(&done.path).unwrap();
+    assert!(back.r.is_none() && back.l.len() == 4800);
+    assert!(!done.l.origin().unwrap().stereo);
+
+    let (reg, _h, _l) = setup();
+    let mut p = Project::demo();
+    let mut c = AppContext::default();
+    let ids: Vec<u32> = p.tracks.iter().take(2).map(|t| t.id).collect();
+    p.tracks.iter_mut().for_each(|t| t.arm = ids.contains(&t.id));
+    let before: Vec<usize> = p.tracks.iter().map(|t| t.clips.len()).collect();
+    let take = |track, v: f32| Take { rate: 48_000, l: vec![v; 48_000].into(), r: vec![v; 48_000].into(), truncated: false, name: None, track: Some(track), stereo: false };
+    c.takes = vec![take(ids[0], 0.1), take(ids[1], 0.2)];
+    let msg = call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert!(msg.contains("2 tomas"), "{msg}");
+    for (i, t) in p.tracks.iter().enumerate() {
+        assert_eq!(t.clips.len(), before[i] + usize::from(i < 2));
+    }
+    let clip = p.tracks[1].clips.last().unwrap();
+    let file = p.file(clip.file).unwrap();
+    assert!(!file.stereo && file.l[0] == 0.2);
+}
+
+#[test]
 fn la_latencia_de_un_bloque_se_calcula_con_la_frecuencia() {
     use crate::core::audio::block_ms;
     assert!((block_ms(480, 48_000) - 10.0).abs() < 1e-4);
@@ -3929,7 +3961,7 @@ fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
     let dir = tmp_path("tomas");
     let l: Vec<f32> = (0..3000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
     let r: Vec<f32> = l.iter().map(|v| -v).collect();
-    let mut a = TakeFile::create(&dir, 48_000).unwrap();
+    let mut a = TakeFile::create(&dir, 48_000, true).unwrap();
     a.push(&l, &r).unwrap();
     let crate::core::take_file::Finished { l: al, r: ar, path, warning } = a.finish().unwrap();
     assert!(warning.is_none());
@@ -3938,7 +3970,7 @@ fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
     assert_eq!((back.sample_rate, &back.l[..], &back.r.as_ref().unwrap()[..]), (48_000, &l[..], &r[..]));
     assert_eq!(&al[..], &l[..]);
     assert_eq!(ar.origin().unwrap().channel, 1);
-    let b = TakeFile::create(&dir, 48_000).unwrap();
+    let b = TakeFile::create(&dir, 48_000, true).unwrap();
     assert_eq!(b.path.file_name().unwrap(), "Toma 2.wav");
 }
 

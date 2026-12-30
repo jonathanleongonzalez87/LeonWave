@@ -52,11 +52,11 @@ pub struct AppContext {
     /// Punch in/out: graba solo dentro de la selección de tiempo (Multipista). `punch_end` = fin del rango de la toma en curso.
     pub punch: bool,
     pub punch_end: Option<f64>,
-    pub take: Option<crate::core::record::Take>,
+    pub takes: Vec<crate::core::record::Take>,
     pub rec_info: Option<(f64, f32, f32)>,
     /// Onda en vivo de la toma (resumen compartido con la captura).
     pub rec_rate: u32,
-    pub rec_wave: Option<std::sync::Arc<std::sync::Mutex<Vec<(f32, f32)>>>>,
+    pub rec_waves: Vec<(u32, crate::core::record::Wave)>,
     pub selected_track: Option<u32>,
     pub selected_clip: Option<(u32, u32)>,
     /// Clip de la pista de video seleccionado.
@@ -174,10 +174,10 @@ impl Default for AppContext {
             counting: 0,
             punch: false,
             punch_end: None,
-            take: None,
+            takes: vec![],
             rec_info: None,
             rec_rate: 48_000,
-            rec_wave: None,
+            rec_waves: vec![],
             selected_track: None,
             selected_clip: None,
             selected_video_clip: None,

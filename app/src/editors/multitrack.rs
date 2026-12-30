@@ -837,9 +837,8 @@ impl Editor for MultitrackEditor {
                 drag = None;
             }
             // Toma en curso: el clip crece y su onda se dibuja en vivo sobre la pista armada.
-            if let (Some((secs, ..)), Some(wave)) = (cx.ctx.rec_info, cx.ctx.rec_wave.clone()) {
-                let target = cx.ctx.selected_track.filter(|id| project.tracks.iter().any(|x| x.id == *id && x.arm)).or_else(|| project.tracks.iter().find(|x| x.arm).map(|x| x.id));
-                if target == Some(t.id) {
+            if let Some((secs, ..)) = cx.ctx.rec_info {
+                if let Some(wave) = cx.ctx.rec_waves.iter().find(|w| w.0 == t.id).map(|w| w.1.clone()) {
                     let (x0, x1) = (tm.x(cx.ctx.rec_start), tm.x(cx.ctx.rec_start + secs));
                     let r = Rect::from_min_max(pos2(x0, lr.min.y + 6.0), pos2(x1.max(x0 + 4.0), lr.max.y - 6.0));
                     let pr = pl.with_clip_rect(r.intersect(lanes));
