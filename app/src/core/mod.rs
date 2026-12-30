@@ -19,6 +19,7 @@ pub mod mix_worker;
 pub mod modules;
 pub mod project;
 pub mod samples;
+pub mod take_file;
 pub mod registry;
 pub mod resample;
 pub mod session;
