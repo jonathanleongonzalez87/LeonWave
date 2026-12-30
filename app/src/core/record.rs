@@ -16,11 +16,31 @@ pub const MAX_REC_FRAMES: usize = 500_000_000;
 /// Cuadros por bloque del resumen de onda en vivo.
 pub const WAVE_BLOCK: usize = 512;
 
+/// Resumen para dibujar en vivo: (mínimo, máximo) por bloque de `WAVE_BLOCK` cuadros.
+pub type Wave = Arc<Mutex<Vec<(f32, f32)>>>;
+
+/// Lo capturado de cada fuente: (izquierdo, derecho). En una fuente mono el derecho queda vacío.
+pub type Chunks = Vec<(Vec<f32>, Vec<f32>)>;
+
+/// Entradas que se pueden grabar a la vez.
+pub const MAX_SOURCES: usize = 16;
+
+/// Muestra (L, R) que toma una fuente de un cuadro del dispositivo: `channel` 0 = canales 1 y 2;
+/// n = solo el canal n, como mono (si no existe, el último).
+pub fn pick(frame: &[f32], channel: u8) -> (f32, f32) {
+    let get = |i: usize| frame.get(i.min(frame.len().saturating_sub(1))).copied().unwrap_or(0.0);
+    if channel > 0 {
+        let c = get(channel as usize - 1);
+        (c, c)
+    } else {
+        (get(0), get(1))
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    data: Mutex<(Vec<f32>, Vec<f32>)>,
-    /// Resumen para dibujar en vivo: (mínimo, máximo) por bloque de `WAVE_BLOCK` cuadros.
-    wave: Arc<Mutex<Vec<(f32, f32)>>>,
+    data: Mutex<Chunks>,
+    waves: Vec<Wave>,
     frames: AtomicUsize,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
@@ -34,6 +54,8 @@ pub struct Recorder {
     pub rate: u32,
     pub channels: u16,
     pub device: String,
+    /// Por cada fuente pedida, si se graba en estéreo.
+    pub stereo: Vec<bool>,
 }
 
 /// Una toma terminada: frecuencia y canales (si el dispositivo es mono, R es copia de L).
@@ -45,10 +67,13 @@ pub struct Take {
     pub truncated: bool,
     /// Nombre del archivo en que quedó la toma.
     pub name: Option<String>,
+    /// Pista que la pidió al empezar a grabar.
+    pub track: Option<u32>,
+    pub stereo: bool,
 }
 
 impl Recorder {
-    pub fn start(prefs: &AudioPrefs, tap: Option<MonitorTap>, channel: u8) -> Result<Self, String> {
+    pub fn start(prefs: &AudioPrefs, tap: Option<MonitorTap>, sources: &[u8]) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = match &prefs.input {
             Some(n) => host.input_devices().map_err(|e| e.to_string())?.find(|d| d.name().map(|x| &x == n).unwrap_or(false)).ok_or_else(|| format!("'{n}' ya no está conectado"))?,
@@ -63,30 +88,32 @@ impl Recorder {
         if let Some(b) = prefs.buffer {
             cfg.buffer_size = cpal::BufferSize::Fixed(b);
         }
-        let shared = Arc::new(Shared::default());
-        if let Ok(mut d) = shared.data.lock() {
-            d.0.reserve(rate as usize);
-            d.1.reserve(rate as usize);
-        }
+        let stereo: Vec<bool> = sources.iter().map(|&c| c == 0 && channels > 1).collect();
+        let room = |on: bool| Vec::with_capacity(if on { rate as usize } else { 0 });
+        let data = stereo.iter().map(|&s| (room(true), room(s))).collect();
+        let waves = sources.iter().map(|_| Wave::default()).collect();
+        let shared = Arc::new(Shared { data: Mutex::new(data), waves, ..Default::default() });
+        let src: Vec<(u8, bool)> = sources.iter().copied().zip(stereo.iter().copied()).collect();
         let stream = match fmt {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
-            cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
-            cpal::SampleFormat::U16 => build::<u16>(&device, &cfg, shared.clone(), rate, channels, tap, channel)?,
+            cpal::SampleFormat::F32 => build::<f32>(&device, &cfg, shared.clone(), rate, channels, tap, src)?,
+            cpal::SampleFormat::I16 => build::<i16>(&device, &cfg, shared.clone(), rate, channels, tap, src)?,
+            cpal::SampleFormat::U16 => build::<u16>(&device, &cfg, shared.clone(), rate, channels, tap, src)?,
             _ => return Err("formato de muestra de entrada no soportado".into()),
         };
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: stream, shared, rate, channels, device: device.name().unwrap_or_default() })
+        Ok(Self { _stream: stream, shared, rate, channels, device: device.name().unwrap_or_default(), stereo })
     }
 
     /// Entrega (y quita) lo capturado desde la última llamada: para escribirlo en un archivo mientras se graba.
-    pub fn drain(&self) -> (Vec<f32>, Vec<f32>) {
+    pub fn drain(&self) -> Chunks {
         // Se deja sitio reservado para que el hilo de audio no tenga que pedir memoria.
-        let room = self.rate as usize / 5;
-        self.shared.data.lock().map(|mut d| (std::mem::replace(&mut d.0, Vec::with_capacity(room)), std::mem::replace(&mut d.1, Vec::with_capacity(room)))).unwrap_or_default()
+        let room = |on: bool| Vec::with_capacity(if on { self.rate as usize / 5 } else { 0 });
+        let empty = self.stereo.iter().map(|&s| (room(true), room(s))).collect();
+        self.shared.data.lock().map(|mut d| std::mem::replace(&mut *d, empty)).unwrap_or_default()
     }
-    /// Resumen de onda compartido con la interfaz.
-    pub fn wave(&self) -> Arc<Mutex<Vec<(f32, f32)>>> {
-        self.shared.wave.clone()
+    /// Resumen de onda de cada fuente, compartido con la interfaz.
+    pub fn waves(&self) -> Vec<Wave> {
+        self.shared.waves.clone()
     }
     pub fn seconds(&self) -> f64 {
         self.shared.frames.load(Ordering::Relaxed) as f64 / self.rate as f64
@@ -102,13 +129,13 @@ impl Recorder {
         self.shared.error.load(Ordering::Relaxed)
     }
     /// Detiene la captura y entrega lo que faltaba por retirar.
-    pub fn finish(self) -> (Vec<f32>, Vec<f32>) {
+    pub fn finish(self) -> Chunks {
         drop(self._stream);
-        self.shared.data.lock().map(|mut d| (std::mem::take(&mut d.0), std::mem::take(&mut d.1))).unwrap_or_default()
+        self.shared.data.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default()
     }
 }
 
-fn build<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, shared: Arc<Shared>, rate: u32, channels: u16, tap: Option<MonitorTap>, channel: u8) -> Result<cpal::Stream, String>
+fn build<T>(device: &cpal::Device, cfg: &cpal::StreamConfig, shared: Arc<Shared>, rate: u32, channels: u16, tap: Option<MonitorTap>, src: Vec<(u8, bool)>) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
@@ -116,7 +143,9 @@ where
     let ch = channels.max(1) as usize;
     let cap = MAX_REC_FRAMES;
     let err = shared.clone();
-    let (mut bmin, mut bmax, mut bn) = (0.0f32, 0.0f32, 0usize);
+    // (mínimo, máximo, cuadros) del bloque de onda en curso de cada fuente.
+    let mut blocks = vec![(0.0f32, 0.0f32, 0usize); src.len()];
+    let mut buf = vec![0.0f32; ch];
     device
         .build_input_stream(
             cfg,
@@ -130,31 +159,35 @@ where
                 // Monitoreo: solo si está activo y la salida corre a la misma frecuencia (no se remuestrea).
                 let mut mon = tap.as_ref().filter(|t| t.on.load(Ordering::Relaxed) && t.out_rate.load(Ordering::Relaxed) == rate).and_then(|t| t.q.try_lock().ok().map(|q| (t, q)));
                 let (mut pl, mut pr) = (0.0f32, 0.0f32);
-                for frame in data.chunks(ch) {
-                    // Canal elegido en la pista: ese canal como mono (si no existe, el 1); 0 = canales 1 y 2.
-                    let (l, r) = if channel > 0 {
-                        let c = f32::from_sample(frame[(channel as usize - 1).min(frame.len() - 1)]);
-                        (c, c)
-                    } else {
-                        let l = f32::from_sample(frame[0]);
-                        (l, if ch > 1 { f32::from_sample(frame[1]) } else { l })
-                    };
-                    pl = pl.max(l.abs());
-                    pr = pr.max(r.abs());
-                    d.0.push(l);
-                    d.1.push(r);
-                    if let Some((_, q)) = &mut mon {
-                        q.push_back((l, r));
+                for frame in data.chunks_exact(ch) {
+                    for (b, &s) in buf.iter_mut().zip(frame) {
+                        *b = f32::from_sample(s);
                     }
-                    let m = (l + r) * 0.5;
-                    bmin = bmin.min(m);
-                    bmax = bmax.max(m);
-                    bn += 1;
-                    if bn == WAVE_BLOCK {
-                        if let Ok(mut w) = shared.wave.lock() {
-                            w.push((bmin, bmax));
+                    let (mut ml, mut mr) = (0.0f32, 0.0f32);
+                    for (i, (&(channel, stereo), (l_out, r_out))) in src.iter().zip(d.iter_mut()).enumerate() {
+                        let (l, r) = pick(&buf, channel);
+                        pl = pl.max(l.abs());
+                        pr = pr.max(r.abs());
+                        l_out.push(l);
+                        if stereo {
+                            r_out.push(r);
                         }
-                        (bmin, bmax, bn) = (0.0, 0.0, 0);
+                        ml += l;
+                        mr += r;
+                        let (bmin, bmax, bn) = &mut blocks[i];
+                        let m = (l + r) * 0.5;
+                        *bmin = bmin.min(m);
+                        *bmax = bmax.max(m);
+                        *bn += 1;
+                        if *bn == WAVE_BLOCK {
+                            if let Ok(mut w) = shared.waves[i].lock() {
+                                w.push((*bmin, *bmax));
+                            }
+                            (*bmin, *bmax, *bn) = (0.0, 0.0, 0);
+                        }
+                    }
+                    if let Some((_, q)) = &mut mon {
+                        q.push_back((ml, mr));
                     }
                 }
                 shared.frames.fetch_add(data.len() / ch, Ordering::Relaxed);

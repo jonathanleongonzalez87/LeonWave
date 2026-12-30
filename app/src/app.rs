@@ -55,7 +55,9 @@ pub struct LeonWaveApp {
     audio: AudioEngine,
     recorder: Option<crate::core::record::Recorder>,
     /// El WAV en que se va escribiendo la toma en curso.
-    take_file: Option<crate::core::take_file::TakeFile>,
+    take_files: Vec<crate::core::take_file::TakeFile>,
+    /// Pista que pidió cada toma en curso (mismo orden que `take_files`).
+    take_tracks: Vec<Option<u32>>,
     dyn_input: Option<crate::core::dyninput::DynInput>,
     /// Edición de Onda: archivo sobre el que se escribe la grabación y último volcado.
     rec_file: Option<u32>,
@@ -228,7 +230,8 @@ impl LeonWaveApp {
             drop_ask: None,
             audio,
             recorder: None,
-            take_file: None,
+            take_files: vec![],
+            take_tracks: vec![],
             dyn_input: None,
             rec_file: None,
             autosave: None,
@@ -1054,18 +1057,33 @@ impl LeonWaveApp {
         }
         if self.ctx.recording && self.recorder.is_none() {
             self.count_state = 0;
-            // Canal de entrada de la pista armada que recibirá la toma (en Edición de Onda no hay pista: 1+2).
-            let rec_channel = if self.ctx.mode == EditMode::NonDestructive { self.project.tracks.iter().find(|t| Some(t.id) == self.ctx.selected_track && t.arm).or_else(|| self.project.tracks.iter().find(|t| t.arm)).map(|t| t.input).unwrap_or(0) } else { 0 };
-            let started = crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap()), rec_channel).and_then(|r| {
+            // Cada pista armada graba su entrada en su propio archivo (en Edición de Onda no hay pista: 1+2).
+            let mut targets: Vec<(Option<u32>, u8)> = vec![];
+            if self.ctx.mode == EditMode::NonDestructive {
+                targets.extend(self.project.tracks.iter().filter(|t| t.arm).map(|t| (Some(t.id), t.input)));
+                // La seleccionada va primero: es la que queda marcada al terminar.
+                targets.sort_by_key(|t| t.0 != self.ctx.selected_track);
+                targets.truncate(crate::core::record::MAX_SOURCES);
+            }
+            if targets.is_empty() {
+                targets.push((None, 0));
+            }
+            let sources: Vec<u8> = targets.iter().map(|t| t.1).collect();
+            let started = crate::core::record::Recorder::start(&self.audio_prefs, Some(self.audio.monitor_tap()), &sources).and_then(|r| {
                 // Sin un archivo donde escribir no se graba.
                 let dir = crate::core::take_file::folder(self.session_path.as_deref())?;
-                let file = crate::core::take_file::TakeFile::create(&dir, r.rate)?;
-                Ok((r, file))
+                // Edición de Onda graba siempre en estéreo sobre su archivo.
+                let onda = self.ctx.mode == EditMode::Destructive;
+                let files = r.stereo.iter().map(|&s| crate::core::take_file::TakeFile::create(&dir, r.rate, s || onda)).collect::<Result<Vec<_>, _>>()?;
+                Ok((r, files))
             });
             match started {
-                Ok((r, file)) => {
-                    self.log.push(LogKind::Info, format!("La toma se guarda en {}", file.path.display()));
-                    self.take_file = Some(file);
+                Ok((r, files)) => {
+                    for f in &files {
+                        self.log.push(LogKind::Info, format!("La toma se guarda en {}", f.path.display()));
+                    }
+                    self.take_files = files;
+                    self.take_tracks = targets.iter().map(|t| t.0).collect();
                     if self.ctx.mode == EditMode::NonDestructive {
                         // En la Multipista se oye el resto de la sesión mientras se graba.
                         self.ctx.playing = true;
@@ -1096,10 +1114,10 @@ impl LeonWaveApp {
                         self.ctx.playing = false;
                     }
                     self.log.push(LogKind::Info, format!("Grabando desde «{}» ({} Hz, {} canal(es))", r.device, r.rate, r.channels));
-                    if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_start(r.rate)) {
+                    if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_start(r.rate, self.take_files.len())) {
                         self.log.push(LogKind::Warn, format!("La grabación no tiene copia de seguridad: {e}"));
                     }
-                    self.ctx.rec_wave = Some(r.wave());
+                    self.ctx.rec_waves = self.take_tracks.iter().zip(r.waves()).filter_map(|(t, w)| t.map(|t| (t, w))).collect();
                     self.ctx.rec_rate = r.rate;
                     self.recorder = Some(r);
                 }
@@ -1113,23 +1131,21 @@ impl LeonWaveApp {
         }
         let mut low_mem = false;
         let mut disk_error = None;
-        if let Some(r) = &self.recorder {
+        if let Some(r) = self.recorder.take() {
             let (pl, pr) = r.take_peaks();
             self.ctx.rec_info = Some((r.seconds(), pl, pr));
             // Lo capturado se escribe cada pocos cuadros en el WAV y en la copia de seguridad.
             if now - self.rec_flush > 0.015 {
                 self.rec_flush = now;
-                let (l, rr) = r.drain();
-                if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_push(&l, &rr)) {
-                    self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
-                }
-                if let Some(Err(e)) = self.take_file.as_mut().map(|t| t.push(&l, &rr)) {
-                    self.log.push(LogKind::Warn, e.clone());
+                let chunks = r.drain();
+                if let Err(e) = self.write_takes(&chunks) {
                     disk_error = Some(e);
                     self.ctx.recording = false;
                 }
                 // Edición de Onda: además el archivo abierto crece y se ve la onda.
-                if let Some(id) = self.rec_file {
+                if let (Some(id), Some((l, rr))) = (self.rec_file, chunks.first()) {
+                    // Con una entrada mono el derecho llega vacío.
+                    let rr = if rr.is_empty() { l } else { rr };
                     let room = crate::core::audio_io::MEMORY_FRAMES_BUDGET.saturating_sub(self.project.memory_frames());
                     if l.len() > room {
                         low_mem = true;
@@ -1137,7 +1153,7 @@ impl LeonWaveApp {
                     }
                     if let Some(f) = self.project.file_mut(id) {
                         if l.len() <= room {
-                            f.append(&l, &rr);
+                            f.append(l, rr);
                         }
                         self.ctx.playhead = f.duration();
                     }
@@ -1157,6 +1173,7 @@ impl LeonWaveApp {
                 }
                 self.ctx.recording = false;
             }
+            self.recorder = Some(r);
         } else {
             self.ctx.rec_info = None;
         }
@@ -1181,42 +1198,63 @@ impl LeonWaveApp {
         }
     }
 
-    /// Cierra la toma: completa el WAV y la pone en la sesión.
+    /// Escribe lo capturado en los WAV y en las copias de seguridad.
+    fn write_takes(&mut self, chunks: &crate::core::record::Chunks) -> Result<(), String> {
+        let mut res = Ok(());
+        for (i, (l, r)) in chunks.iter().enumerate() {
+            let right = if r.is_empty() { l } else { r };
+            if let Some(Err(e)) = self.autosave.as_mut().map(|a| a.take_push(i, l, right)) {
+                self.log.push(LogKind::Warn, format!("La grabación dejó de tener copia de seguridad: {e}"));
+            }
+            // Un fallo en un archivo no impide escribir los demás.
+            if let Some(Err(e)) = self.take_files.get_mut(i).map(|t| t.push(l, right)) {
+                self.log.push(LogKind::Warn, e.clone());
+                res = Err(e);
+            }
+        }
+        res
+    }
+
+    /// Cierra la toma: completa los WAV y los pone en la sesión.
     fn finish_take(&mut self, r: crate::core::record::Recorder, now: f64) {
-        let (rate, truncated) = (r.rate, r.is_full());
-        let (l, rr) = r.finish();
+        let (rate, truncated, stereo) = (r.rate, r.is_full(), r.stereo.clone());
+        let chunks = r.finish();
+        let _ = self.write_takes(&chunks);
         if let Some(a) = self.autosave.as_mut() {
-            let _ = a.take_push(&l, &rr);
             a.take_end();
         }
         self.autosave_at = f64::NEG_INFINITY;
         self.ctx.rec_info = None;
-        self.ctx.rec_wave = None;
+        self.ctx.rec_waves.clear();
         let wave_file = self.rec_file.take();
-        let Some(mut file) = self.take_file.take() else { return };
-        if let Err(e) = file.push(&l, &rr) {
-            self.log.push(LogKind::Warn, e);
-        }
-        let (l_all, r_all, path) = match file.finish() {
-            Ok(x) => {
-                if let Some(w) = x.warning {
-                    self.log.push(LogKind::Warn, w.clone());
-                    self.toast(w, now);
+        let mut takes = vec![];
+        let tracks = std::mem::take(&mut self.take_tracks);
+        for (i, (file, track)) in std::mem::take(&mut self.take_files).into_iter().zip(tracks).enumerate() {
+            match file.finish() {
+                Ok(x) => {
+                    if let Some(w) = x.warning {
+                        self.log.push(LogKind::Warn, w.clone());
+                        self.toast(w, now);
+                    }
+                    let name = x.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Toma.wav".into());
+                    let stereo = stereo.get(i).copied().unwrap_or(true) || wave_file.is_some();
+                    takes.push(crate::core::record::Take { rate, l: x.l, r: x.r, truncated, name: Some(name), track, stereo });
                 }
-                (x.l, x.r, x.path)
+                Err(e) => {
+                    self.log.push(LogKind::Warn, e.clone());
+                    self.toast(e, now);
+                }
             }
-            Err(e) => {
-                self.log.push(LogKind::Warn, e.clone());
-                self.toast(e, now);
-                return;
-            }
-        };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Toma.wav".into());
+        }
+        if takes.is_empty() {
+            return;
+        }
         if let Some(id) = wave_file {
             // Edición de Onda: el archivo abierto pasa a ser el WAV grabado.
+            let take = takes.remove(0);
             if let Some(f) = self.project.file_mut(id) {
-                f.set_take(l_all, r_all);
-                f.name = name;
+                f.set_take(take.l, take.r);
+                f.name = take.name.unwrap_or_else(|| "Toma.wav".into());
                 self.edits += 1;
                 self.ctx.playhead = f.duration();
                 self.ctx.selection = (0.0, 0.0);
@@ -1225,10 +1263,10 @@ impl LeonWaveApp {
                 self.toast(msg, now);
             }
         } else {
-            self.ctx.take = Some(crate::core::record::Take { rate, l: l_all, r: r_all, truncated, name: Some(name) });
+            self.ctx.takes = takes;
             self.ctx.playing = false;
             self.run(Invocation { op: "core.mt.add_take".into(), args: json!({}), coalesce: None }, now);
-            self.ctx.take = None;
+            self.ctx.takes.clear();
         }
     }
 

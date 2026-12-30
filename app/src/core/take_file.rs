@@ -71,24 +71,26 @@ pub struct TakeFile {
     file: BufWriter<File>,
     pub path: PathBuf,
     rate: u32,
+    channels: u16,
     frames: usize,
     patched: Instant,
     l: SampleWriter,
     r: SampleWriter,
 }
 
-fn header(rate: u32, frames: usize) -> [u8; 44] {
-    let data = (frames * 8) as u32;
+fn header(rate: u32, channels: u16, frames: usize) -> [u8; 44] {
+    let align = channels * 4;
+    let data = (frames * align as usize) as u32;
     let mut h = [0u8; 44];
     h[..4].copy_from_slice(b"RIFF");
     h[4..8].copy_from_slice(&(36 + data).to_le_bytes());
     h[8..16].copy_from_slice(b"WAVEfmt ");
     h[16..20].copy_from_slice(&16u32.to_le_bytes());
     h[20..22].copy_from_slice(&3u16.to_le_bytes()); // coma flotante
-    h[22..24].copy_from_slice(&2u16.to_le_bytes());
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
     h[24..28].copy_from_slice(&rate.to_le_bytes());
-    h[28..32].copy_from_slice(&(rate * 8).to_le_bytes());
-    h[32..34].copy_from_slice(&8u16.to_le_bytes());
+    h[28..32].copy_from_slice(&(rate * align as u32).to_le_bytes());
+    h[32..34].copy_from_slice(&align.to_le_bytes());
     h[34..36].copy_from_slice(&32u16.to_le_bytes());
     h[36..40].copy_from_slice(b"data");
     h[40..].copy_from_slice(&data.to_le_bytes());
@@ -96,7 +98,8 @@ fn header(rate: u32, frames: usize) -> [u8; 44] {
 }
 
 impl TakeFile {
-    pub fn create(dir: &Path, rate: u32) -> Result<Self, String> {
+    pub fn create(dir: &Path, rate: u32, stereo: bool) -> Result<Self, String> {
+        let channels = if stereo { 2 } else { 1 };
         let io = |e: std::io::Error| format!("no se pudo crear el archivo de la toma en {}: {e}", dir.display());
         std::fs::create_dir_all(dir).map_err(io)?;
         if short_of_space(dir, START_FREE) {
@@ -107,8 +110,8 @@ impl TakeFile {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => {
                     let mut file = BufWriter::with_capacity(1 << 16, f);
-                    file.write_all(&header(rate, 0)).map_err(io)?;
-                    return Ok(Self { file, path, rate, frames: 0, patched: Instant::now(), l: SampleWriter::default(), r: SampleWriter::default() });
+                    file.write_all(&header(rate, channels, 0)).map_err(io)?;
+                    return Ok(Self { file, path, rate, channels, frames: 0, patched: Instant::now(), l: SampleWriter::default(), r: SampleWriter::default() });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io(e)),
@@ -119,23 +122,27 @@ impl TakeFile {
 
     fn patch(&mut self) -> std::io::Result<()> {
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&header(self.rate, self.frames))?;
+        self.file.write_all(&header(self.rate, self.channels, self.frames))?;
         self.file.seek(SeekFrom::End(0))?;
         self.file.flush()
     }
 
     pub fn push(&mut self, l: &[f32], r: &[f32]) -> Result<(), String> {
         let io = |e: std::io::Error| format!("no se pudo escribir la toma: {e}");
-        for (&a, &b) in l.iter().zip(r) {
-            let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
-            let (a, b) = (fin(a), fin(b));
-            let mut frame = [0u8; 8];
-            frame[..4].copy_from_slice(&a.to_le_bytes());
-            frame[4..].copy_from_slice(&b.to_le_bytes());
-            self.file.write_all(&frame).map_err(io)?;
-            self.frames += 1;
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let stereo = self.channels == 2;
+        // En una toma mono `r` no se usa.
+        let n = if stereo { l.len().min(r.len()) } else { l.len() };
+        for i in 0..n {
+            let a = fin(l[i]);
+            self.file.write_all(&a.to_le_bytes()).map_err(io)?;
             self.l.push(a);
-            self.r.push(b);
+            if stereo {
+                let b = fin(r[i]);
+                self.file.write_all(&b.to_le_bytes()).map_err(io)?;
+                self.r.push(b);
+            }
+            self.frames += 1;
         }
         if self.patched.elapsed() >= Duration::from_secs(1) {
             self.patched = Instant::now();
@@ -154,14 +161,19 @@ impl TakeFile {
         let path = self.path.clone();
         let closed = self.patch();
         drop(self.file);
-        let copy = self.l.finish(usize::MAX).and_then(|l| self.r.finish(usize::MAX).map(|r| (l, r)));
+        let stereo = self.channels == 2;
+        let copy = self.l.finish(usize::MAX).and_then(|l| if stereo { self.r.finish(usize::MAX).map(|r| (l, r)) } else { Ok((l.clone(), l)) });
         match (copy, closed) {
             (Ok((mut l, mut r)), Ok(())) => {
                 if let Some(mut o) = Origin::of(&path) {
-                    o.stereo = true;
+                    o.stereo = stereo;
                     l.set_origin(o.clone());
-                    o.channel = 1;
-                    r.set_origin(o);
+                    if stereo {
+                        o.channel = 1;
+                        r.set_origin(o);
+                    } else {
+                        r = l.clone();
+                    }
                 }
                 Ok(Finished { l, r, path, warning: None })
             }

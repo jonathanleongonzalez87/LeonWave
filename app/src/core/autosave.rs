@@ -180,7 +180,7 @@ pub struct Autosave {
     id: String,
     lock: Option<File>,
     job: Option<JoinHandle<Result<(), String>>>,
-    take: Option<Take>,
+    live: Vec<Take>,
     takes: u32,
     /// Tomas terminadas que todavía no están en ninguna copia de la sesión.
     done: Vec<PathBuf>,
@@ -194,7 +194,7 @@ impl Autosave {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let id = format!("{}-{}-{}", epoch(), std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let lock = lock_file(&dir.join(format!("{id}.lock"))).ok_or("no se pudo bloquear el autoguardado")?;
-        Ok(Self { dir, id, lock: Some(lock), job: None, take: None, takes: 0, done: vec![], covering: vec![] })
+        Ok(Self { dir, id, lock: Some(lock), job: None, live: vec![], takes: 0, done: vec![], covering: vec![] })
     }
 
     fn session_path(&self) -> PathBuf {
@@ -241,19 +241,22 @@ impl Autosave {
         Some(res)
     }
 
-    pub fn take_start(&mut self, rate: u32) -> Result<(), String> {
+    /// Abre la copia de seguridad de `n` tomas que se graban a la vez.
+    pub fn take_start(&mut self, rate: u32, n: usize) -> Result<(), String> {
         self.take_end();
-        self.takes += 1;
-        let path = self.dir.join(format!("{}.{}.toma", self.id, self.takes));
-        let mut w = BufWriter::new(File::create(&path).map_err(|e| e.to_string())?);
-        w.write_all(TAKE_MAGIC).and_then(|_| w.write_all(&rate.to_le_bytes())).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
-        self.take = Some(Take { w, path, flushed: Instant::now() });
+        for _ in 0..n {
+            self.takes += 1;
+            let path = self.dir.join(format!("{}.{}.toma", self.id, self.takes));
+            let mut w = BufWriter::new(File::create(&path).map_err(|e| e.to_string())?);
+            w.write_all(TAKE_MAGIC).and_then(|_| w.write_all(&rate.to_le_bytes())).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
+            self.live.push(Take { w, path, flushed: Instant::now() });
+        }
         Ok(())
     }
 
-    /// Añade audio a la toma en curso. Se vacía al sistema cada segundo.
-    pub fn take_push(&mut self, l: &[f32], r: &[f32]) -> Result<(), String> {
-        let Some(t) = &mut self.take else { return Ok(()) };
+    /// Añade audio a la toma `i` en curso. Se vacía al sistema cada segundo.
+    pub fn take_push(&mut self, i: usize, l: &[f32], r: &[f32]) -> Result<(), String> {
+        let Some(t) = self.live.get_mut(i) else { return Ok(()) };
         let mut res = Ok(());
         for (a, b) in l.iter().zip(r) {
             res = res.and_then(|_| t.w.write_all(&a.to_le_bytes())).and_then(|_| t.w.write_all(&b.to_le_bytes()));
@@ -270,7 +273,7 @@ impl Autosave {
     }
 
     pub fn take_end(&mut self) {
-        if let Some(mut t) = self.take.take() {
+        for mut t in self.live.drain(..) {
             let _ = t.w.flush();
             self.done.push(t.path);
         }
@@ -420,7 +423,7 @@ mod tests {
     /// Simula un cierre forzado: se suelta el candado sin recoger nada.
     fn crash(mut a: Autosave) {
         a.join();
-        if let Some(mut t) = a.take.take() {
+        if let Some(mut t) = a.live.pop() {
             t.w.flush().unwrap();
         }
     }
@@ -431,8 +434,8 @@ mod tests {
         let mut a = Autosave::start(d.clone()).unwrap();
         assert!(a.request(project()));
         wait(&mut a);
-        a.take_start(44_100).unwrap();
-        a.take_push(&[0.1, 0.2, 0.3], &[-0.1, -0.2, -0.3]).unwrap();
+        a.take_start(44_100, 1).unwrap();
+        a.take_push(0, &[0.1, 0.2, 0.3], &[-0.1, -0.2, -0.3]).unwrap();
         // Con el programa vivo no se ofrece recuperar.
         assert!(orphans(&d).is_empty());
         crash(a);
@@ -453,9 +456,9 @@ mod tests {
     fn una_toma_cortada_a_media_escritura_se_recupera() {
         let d = dir("corte");
         let mut a = Autosave::start(d.clone()).unwrap();
-        a.take_start(48_000).unwrap();
-        a.take_push(&[0.5], &[0.5]).unwrap();
-        let path = a.take.as_ref().unwrap().path.clone();
+        a.take_start(48_000, 1).unwrap();
+        a.take_push(0, &[0.5], &[0.5]).unwrap();
+        let path = a.live[0].path.clone();
         crash(a);
         OpenOptions::new().append(true).open(path).unwrap().write_all(&[1, 2, 3]).unwrap();
         let p = load_orphan(&orphans(&d)[0]).unwrap();
@@ -475,8 +478,8 @@ mod tests {
     fn la_toma_se_retira_cuando_la_copia_de_la_sesion_la_cubre() {
         let d = dir("cubre");
         let mut a = Autosave::start(d.clone()).unwrap();
-        a.take_start(48_000).unwrap();
-        a.take_push(&[0.5], &[0.5]).unwrap();
+        a.take_start(48_000, 1).unwrap();
+        a.take_push(0, &[0.5], &[0.5]).unwrap();
         a.take_end();
         a.request(project());
         wait(&mut a);
