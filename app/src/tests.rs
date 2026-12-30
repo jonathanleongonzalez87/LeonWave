@@ -336,7 +336,7 @@ fn envolventes_motor_sesion_dividir_y_fader_enlazado() {
     let sine: Vec<f32> = (0..48_000 * 4).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
     let fid = p.alloc_id();
     p.files.push(crate::core::project::AudioFile::new(fid, "seno.wav", [200, 120, 40], 48_000, sine.clone(), Some(sine)));
-    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] }];
+    p.tracks[0].clips = vec![crate::core::project::Clip { id: cid, title: "s".into(), file: fid, start: 1.0, offset: 0.0, len: 4.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None }];
     let (start, len) = (1.0, 4.0);
     let peak = |p: &Project, from: f64, to: f64| {
         let (l, r) = crate::core::dsp::mixdown(p);
@@ -1236,7 +1236,7 @@ fn punch_reemplaza_solo_el_rango_y_recorta_la_toma() {
     c.selection = (0.0, 0.0);
     assert!(call(&reg, &mut p, &mut c, "core.transport.record", json!({})).is_err());
     // Un clip de 0 a 10 s; punch de 4 a 6 s: queda partido en dos y entra la toma en medio.
-    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default(), fx_slots: vec![] }];
+    p.tracks[0].clips = vec![Clip { id: 900, title: "base".into(), file: fid, start: 0.0, offset: 0.0, len: 10.0, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Env::default(), pan_env: Env::default(), fx_slots: vec![], takes: None }];
     c.selection = (4.0, 6.0);
     call(&reg, &mut p, &mut c, "core.transport.record", json!({})).unwrap();
     c.recording = false;
@@ -2800,7 +2800,7 @@ mod spatial {
             let id = k as u32 + 1;
             p.files.push(AudioFile::new(id, &format!("s{id}.wav"), [200, 100, 50], SESSION_RATE, sig.clone(), Some(sig.clone())));
             let len = sig.len() as f64 / SR;
-            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] };
+            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None };
             p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![clip] });
         }
         p
@@ -3622,7 +3622,7 @@ mod buses {
         for (k, sig) in signals.iter().enumerate() {
             let id = k as u32 + 1;
             p.files.push(AudioFile::new(id, &format!("s{id}.wav"), [200, 100, 50], SESSION_RATE, sig.clone(), Some(sig.clone())));
-            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len: sig.len() as f64 / SR, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] };
+            let clip = Clip { id: 100 + id, title: format!("c{id}"), file: id, start: 0.0, offset: 0.0, len: sig.len() as f64 / SR, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None };
             p.tracks.push(Track { id, name: format!("P{id}"), color: [200, 100, 50], mute: false, solo: false, arm: false, fx: false, phase: false, input: 0, pan: 0.0, vol: 0.8, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], spatial: None, route: Default::default(), clips: vec![clip] });
         }
         p.next_id = 1000;
@@ -3944,6 +3944,42 @@ fn cada_pista_armada_recibe_su_toma_en_su_propio_archivo() {
     let clip = p.tracks[1].clips.last().unwrap();
     let file = p.file(clip.file).unwrap();
     assert!(!file.stereo && file.l[0] == 0.2);
+}
+
+#[test]
+fn grabar_en_bucle_deja_una_toma_por_vuelta() {
+    use crate::core::record::Take;
+    let (reg, _h, _l) = setup();
+    let mut p = small_project();
+    let mut c = AppContext::default();
+    c.mode = crate::core::context::EditMode::NonDestructive;
+    let tid = p.tracks[0].id;
+    call(&reg, &mut p, &mut c, "core.mt.set_track", json!({"track": tid, "field": "arm", "value": true})).unwrap();
+    // Bucle de 2 s a 4–6 s, arrancando en 3 s; se para a media tercera vuelta (3 + 1 + 2 + 2 + 1 = 6 s + 0 de cola).
+    (c.rec_start, c.rec_loop) = (3.0, Some((4.0, 6.0)));
+    let l: Vec<f32> = (0..48_000 * 6).map(|i| (i / 48_000) as f32 / 10.0).collect();
+    c.takes = vec![Take { rate: 48_000, l: l.clone().into(), r: l.into(), truncated: false, name: None, track: Some(tid), stereo: false }];
+    let msg = call(&reg, &mut p, &mut c, "core.mt.add_take", json!({})).unwrap();
+    assert!(msg.contains("3 tomas"), "{msg}");
+    assert!(c.rec_loop.is_none());
+    let clip = p.tracks[0].clips.last().unwrap().clone();
+    // Queda la última vuelta completa (la segunda), en el sitio de la selección.
+    assert_eq!((clip.start, clip.offset, clip.len), (4.0, 3.0, 2.0));
+    assert_eq!(clip.take_index(6.0), Some((1, 3)));
+    let at = json!({"track": tid, "clip": clip.id, "take": 1});
+    call(&reg, &mut p, &mut c, "core.mt.set_clip_take", at).unwrap();
+    assert_eq!(p.tracks[0].clips.last().unwrap().offset, 1.0);
+    for offset in [3.0, 5.0, 1.0] {
+        call(&reg, &mut p, &mut c, "core.mt.set_clip_take", json!({"track": tid, "clip": clip.id})).unwrap();
+        assert_eq!(p.tracks[0].clips.last().unwrap().offset, offset);
+    }
+    // Las tomas se guardan con la sesión.
+    let dir = tmp_path("tomas-bucle");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.lwx");
+    crate::core::session::save(&path, &p).unwrap();
+    let back = crate::core::session::load(&path).unwrap();
+    assert_eq!(back.tracks[0].clips.last().unwrap().takes, clip.takes);
 }
 
 #[test]

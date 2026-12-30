@@ -140,7 +140,24 @@ impl Addon for MultitrackModule {
                     return Err("La toma es demasiado corta tras compensar la latencia; se descartó".into());
                 }
             }
-            let (offset, dur) = (cut as f64 / rate as f64, (usable - cut) as f64 / rate as f64);
+            let (mut offset, mut dur) = (cut as f64 / rate as f64, (usable - cut) as f64 / rate as f64);
+            // Grabación en bucle: queda la última vuelta completa; las demás se eligen en el clip.
+            let mut loop_takes = None;
+            if let Some((ls, le)) = cx.ctx.rec_loop.take().filter(|(a, b)| b - a >= 0.05) {
+                let len = le - ls;
+                let first = ls - (cx.ctx.rec_start.clamp(0.0, 86_400.0) - lat);
+                let avail = usable as f64 / rate as f64;
+                // Parada antes de llegar al bucle: se deja como una toma corriente.
+                if avail > first + 0.05 {
+                    let full = ((avail - first) / len).floor().max(0.0);
+                    let at = first + (full - 1.0).max(0.0) * len;
+                    offset = at.max(0.0);
+                    start = ls + (offset - at);
+                    dur = (len - (offset - at)).min(avail - offset);
+                    let t = crate::core::project::Takes { first, len };
+                    loop_takes = (t.count(avail) > 1).then_some(t);
+                }
+            }
             let count = takes.len();
             let mut done = vec![];
             for (take, tid) in takes.into_iter().zip(targets) {
@@ -160,13 +177,17 @@ impl Addon for MultitrackModule {
                 if let Some((s, e)) = punch {
                     punch_cut(tr, start, start + dur.min(e - s), extra);
                 }
-                tr.clips.push(Clip { id: cid, title, file: fid, start, offset, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+                tr.clips.push(Clip { id: cid, title, file: fid, start, offset, len: dur, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: loop_takes });
                 done.push((tid, cid, tr.name.clone()));
             }
             cx.ctx.selected_clip = done.first().map(|d| (d.0, d.1));
             let note = if truncated { " · cortada en el tamaño máximo de un WAV" } else { "" };
             let lost = count - done.len();
             let note = if lost > 0 { format!("{note} · {lost} sin pista: quedaron en la lista de archivos") } else { note.to_string() };
+            let note = match loop_takes {
+                Some(t) => format!("{note} · {} tomas en bucle: clic en «Toma» para elegir", t.count(shortest as f64 / rate as f64)),
+                None => note,
+            };
             Ok(match done.as_slice() {
                 [(_, _, name)] if count == 1 => format!("Toma grabada en «{name}» ({dur:.1} s){note}"),
                 _ => format!("{count} tomas grabadas ({dur:.1} s){note}"),
@@ -250,7 +271,7 @@ impl Addon for MultitrackModule {
                 let len = dur.min(cx.project.session_len() - start).max(0.1);
                 let cid = cx.project.alloc_id();
                 if let Some(t) = cx.project.track_mut(tid) {
-                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+                    t.clips.push(Clip { id: cid, title: stem, file: fid, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None });
                 }
                 if sequence {
                     start += len;
@@ -281,7 +302,7 @@ impl Addon for MultitrackModule {
             if t.route.bus {
                 return Err(format!("{} es un bus: no admite clips", t.name));
             }
-            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+            t.clips.push(Clip { id, title: title.clone(), file: file_id, start, offset: 0.0, len, gain: 1.0, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None });
             let tname = t.name.clone();
             cx.ctx.selected_clip = Some((track, id));
             Ok(format!("Clip «{title}» añadido a {tname} (no destructivo)"))
@@ -531,6 +552,23 @@ impl Addon for MultitrackModule {
                 c.title = v.to_string();
             }
             Ok(format!("Clip «{}» ajustado", c.title))
+        }).category("Clip"))?;
+
+        r.operator(op("set_clip_take", "Elegir toma del clip", |cx, a| {
+            let (t, cid) = sel_clip(cx, a)?;
+            let c = cx.project.clip(t, cid).ok_or("clip inexistente")?;
+            let file = cx.project.file(c.file).ok_or("archivo inexistente")?;
+            let (cur, n) = c.take_index(file.duration()).ok_or("el clip no tiene tomas")?;
+            let takes = c.takes.ok_or("el clip no tiene tomas")?;
+            // `take` empieza en 1; sin él se pasa a la siguiente.
+            let new = match u(a, "take") {
+                Some(k) if k >= 1 && (k as usize) <= n => k as usize - 1,
+                Some(_) => return Err(format!("el clip tiene {n} tomas")),
+                None => (cur + 1) % n,
+            };
+            let offset = (c.offset + (new as f64 - cur as f64) * takes.len).max(0.0);
+            cx.project.clip_mut(t, cid).ok_or("clip inexistente")?.offset = offset;
+            Ok(format!("Toma {} de {n}", new + 1))
         }).category("Clip"))?;
 
         r.operator(op("clip_normalize", "Normalizar clip (no destructivo)", |cx, a| {

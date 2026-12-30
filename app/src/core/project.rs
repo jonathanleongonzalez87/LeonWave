@@ -146,11 +146,37 @@ pub struct Clip {
     pub pan_env: Env,
     /// Cadena de efectos del clip (Issue #110): sobre su audio, antes de su ganancia y fundidos.
     pub fx_slots: Vec<FxSlot>,
+    /// Grabado en bucle: las demás tomas están en el mismo archivo.
+    pub takes: Option<Takes>,
 }
 
 impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.len
+    }
+    /// Toma que suena (desde 0) y cuántas hay, para un clip grabado en bucle.
+    pub fn take_index(&self, file_secs: f64) -> Option<(usize, usize)> {
+        let t = self.takes?;
+        let n = t.count(file_secs);
+        Some((((self.offset - t.first + 1e-6) / t.len).floor().max(0.0).min((n - 1) as f64) as usize, n))
+    }
+}
+
+/// Tomas de una grabación en bucle: todas van seguidas en el mismo archivo, una por vuelta.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Takes {
+    /// Punto del archivo donde la primera vuelta pasa por el inicio del bucle (s).
+    pub first: f64,
+    /// Duración de una vuelta (s).
+    pub len: f64,
+}
+
+/// Una última vuelta incompleta más corta que esto no cuenta como toma.
+const MIN_PARTIAL_TAKE: f64 = 0.5;
+
+impl Takes {
+    pub fn count(&self, file_secs: f64) -> usize {
+        1 + ((file_secs - self.first - MIN_PARTIAL_TAKE) / self.len).floor().clamp(0.0, 100_000.0) as usize
     }
 }
 
@@ -642,7 +668,7 @@ impl Project {
                 let fdur = p.file(file).map(|f| f.duration()).unwrap_or(1.0);
                 let len = (w * s).min(fdur - off).max(0.1);
                 let cid = p.alloc_id();
-                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![] });
+                t.clips.push(Clip { id: cid, title: title.into(), file, start: st * s, offset: off, len, gain, fade_in: 0.0, fade_out: 0.0, group: None, vol_env: Default::default(), pan_env: Default::default(), fx_slots: vec![], takes: None });
             }
             p.tracks.push(t);
         }

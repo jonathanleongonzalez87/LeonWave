@@ -52,6 +52,8 @@ pub struct AppContext {
     /// Punch in/out: graba solo dentro de la selección de tiempo (Multipista). `punch_end` = fin del rango de la toma en curso.
     pub punch: bool,
     pub punch_end: Option<f64>,
+    /// Grabación en bucle en curso: inicio y fin de la selección que se repite.
+    pub rec_loop: Option<(f64, f64)>,
     pub takes: Vec<crate::core::record::Take>,
     pub rec_info: Option<(f64, f32, f32)>,
     /// Onda en vivo de la toma (resumen compartido con la captura).
@@ -174,6 +176,7 @@ impl Default for AppContext {
             counting: 0,
             punch: false,
             punch_end: None,
+            rec_loop: None,
             takes: vec![],
             rec_info: None,
             rec_rate: 48_000,
