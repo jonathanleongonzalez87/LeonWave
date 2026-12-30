@@ -84,9 +84,9 @@ pub struct LeonWaveApp {
     mix_applied: u64,
     /// Última mezcla completa que suena: la base donde se empalma la ventana.
     mix_full: Option<(crate::core::samples::Samples, crate::core::samples::Samples)>,
-    /// Sesión larga: instantes que cubre el tramo que suena, y si ya se pidió otro.
+    /// Sesión larga: instantes que cubre el tramo que suena, y para qué cabezal se pidió otro.
     mix_block: Option<(f64, f64)>,
-    mix_block_pending: bool,
+    mix_block_req: Option<f64>,
     was_playing: bool,
     last_play_file_version: u64,
     /// Cadena del bastidor con la que se armó el último buffer de Edición de Onda.
@@ -242,7 +242,7 @@ impl LeonWaveApp {
             mix_applied: 0,
             mix_full: None,
             mix_block: None,
-            mix_block_pending: false,
+            mix_block_req: None,
             was_playing: false,
             last_play_file_version: 0,
             last_play_fx: vec![],
@@ -1827,9 +1827,10 @@ impl LeonWaveApp {
                 Some(PlayBuf::whole(crate::core::samples::Samples::from_vec(l), crate::core::samples::Samples::from_vec(r), f.sample_rate, 1.0))
             }
             EditMode::NonDestructive => {
-                self.mix_block_pending = false;
+                self.mix_block_req = None;
                 if self.long_session() {
-                    let block = crate::core::mix_worker::block(&self.project, self.ctx.playhead);
+                    // Solo unos segundos: el tramo entero lo pide `sync_background_mix`.
+                    let block = crate::core::mix_worker::quick_block(&self.project, self.ctx.playhead);
                     self.mix_dirty = false;
                     self.mix_applied = self.mix_seq;
                     return Some(self.use_block(block));
@@ -1879,18 +1880,22 @@ impl LeonWaveApp {
         let mut wanted = self.mix_dirty;
         if blocks {
             self.mix_full = None;
-            // El cabezal se salió del tramo, o le queda poco.
+            use crate::core::mix_worker::{BLOCK, BLOCK_LEAD, BLOCK_MARGIN};
             let pos = self.ctx.playhead;
             let len = self.project.session_len();
-            let stale = self.mix_block.is_none_or(|(a, b)| pos < a || (pos > b - crate::core::mix_worker::BLOCK_MARGIN && b < len));
-            wanted |= stale && !self.mix_block_pending;
+            wanted |= match self.mix_block_req {
+                // Con un pedido en camino, solo se pide otro si el cabezal saltó fuera de lo que traerá.
+                Some(req) => pos < req - BLOCK_LEAD || pos >= req - BLOCK_LEAD + BLOCK,
+                // El cabezal se salió del tramo, o le queda poco.
+                None => self.mix_block.is_none_or(|(a, b)| pos < a || (pos > b - BLOCK_MARGIN && b < len)),
+            };
         } else {
             self.mix_block = None;
         }
         if wanted {
             self.mix_dirty = false;
             self.mix_seq += 1;
-            self.mix_block_pending = blocks;
+            self.mix_block_req = blocks.then_some(self.ctx.playhead);
             self.mix_worker.request(MixJob { seq: self.mix_seq, project: self.project.clone(), playhead: self.ctx.playhead, base: self.mix_full.clone(), blocks });
         }
         for res in self.mix_worker.poll() {
@@ -1907,9 +1912,16 @@ impl LeonWaveApp {
                     self.mix_full = Some((l.clone(), r.clone()));
                     self.audio.swap_buffer(PlayBuf::whole(l, r, SESSION_RATE, 1.0));
                 }
-                MixResult::Block { seq, block } if seq > self.mix_applied => {
+                MixResult::BlockPartial { seq, block } if seq > self.mix_applied => {
                     self.mix_applied = seq;
-                    self.mix_block_pending &= seq != self.mix_seq;
+                    let buf = self.use_block(block);
+                    self.audio.swap_buffer(buf);
+                }
+                MixResult::Block { seq, block } if seq >= self.mix_applied => {
+                    self.mix_applied = seq;
+                    if seq == self.mix_seq {
+                        self.mix_block_req = None;
+                    }
                     let buf = self.use_block(block);
                     self.audio.swap_buffer(buf);
                 }

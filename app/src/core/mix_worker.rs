@@ -11,7 +11,8 @@
 //! Si llega un pedido nuevo mientras tanto, gana el último: un arrastre no encola mezclas viejas.
 //!
 //! En una sesión larga (más de `LONG_MIX`) no se mezcla entera: solo un tramo de `BLOCK` segundos
-//! desde el cabezal (Issue #1), y se pide el siguiente antes de que se acabe.
+//! alrededor del cabezal (Issue #1), y se pide el siguiente antes de que se acabe. Tras un cambio,
+//! primero se empalma una ventana corta en el tramo que ya suena.
 
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
@@ -28,7 +29,11 @@ const SPLICE_FADE: f64 = 0.02;
 /// Desde este largo (muestras a 48 kHz, 10 min) se reproduce por tramos.
 pub const LONG_MIX: usize = 10 * 60 * SESSION_RATE as usize;
 /// Largo de cada tramo (s).
-pub const BLOCK: f64 = 30.0;
+pub const BLOCK: f64 = 40.0;
+/// Cuánto empieza antes del cabezal: retroceder unos segundos no corta el audio (s).
+pub const BLOCK_LEAD: f64 = 8.0;
+/// Tramo corto que se mezcla al dar a Play, para no hacer esperar a la interfaz (s).
+const QUICK: f64 = 6.0;
 /// Cuánto antes del final del tramo se pide el siguiente (s).
 pub const BLOCK_MARGIN: f64 = 15.0;
 /// Comienzo de la sesión que acompaña a cada tramo, para el bucle (s).
@@ -56,13 +61,21 @@ impl Block {
     }
 }
 
-/// Mezcla el tramo que empieza un segundo antes de `playhead`.
+/// El tramo alrededor de `playhead`.
 pub fn block(p: &Project, playhead: f64) -> Block {
+    block_from(p, (playhead - BLOCK_LEAD).max(0.0), BLOCK)
+}
+
+/// Unos segundos desde `playhead`, para empezar a sonar mientras llega el tramo entero.
+pub fn quick_block(p: &Project, playhead: f64) -> Block {
+    block_from(p, playhead.max(0.0), QUICK)
+}
+
+fn block_from(p: &Project, from: f64, dur: f64) -> Block {
     let sr = SESSION_RATE as f64;
     let total = session_samples(p);
-    let from = (playhead - 1.0).max(0.0);
     let t0 = (from - preroll(p).max(BLOCK_PREROLL)).max(0.0);
-    let (mut l, mut r, report) = mixdown_window(p, t0, from - t0 + BLOCK);
+    let (mut l, mut r, report) = mixdown_window(p, t0, from - t0 + dur);
     let w0 = ((t0 * sr) as usize / 32 * 32).min(total);
     let start = ((from * sr) as usize).clamp(w0, w0 + l.len());
     l.drain(..start - w0);
@@ -92,7 +105,9 @@ pub enum MixResult {
     Partial { seq: u64, l: Vec<f32>, r: Vec<f32> },
     /// La sesión completa.
     Full { seq: u64, l: Vec<f32>, r: Vec<f32>, report: FxReport },
-    /// Un tramo de una sesión larga.
+    /// El tramo anterior de una sesión larga con la ventana del cabezal ya actualizada.
+    BlockPartial { seq: u64, block: Block },
+    /// Un tramo nuevo de una sesión larga.
     Block { seq: u64, block: Block },
 }
 
@@ -133,6 +148,8 @@ fn latest(first: MixJob, jobs: &Receiver<MixJob>) -> Result<MixJob, ()> {
 
 fn run(jobs: Receiver<MixJob>, out: Sender<MixResult>) {
     let mut pending: Option<MixJob> = None;
+    // Último tramo entregado de una sesión larga.
+    let mut last: Option<Block> = None;
     loop {
         let first = match pending.take() {
             Some(j) => j,
@@ -143,11 +160,32 @@ fn run(jobs: Receiver<MixJob>, out: Sender<MixResult>) {
         };
         let Ok(job) = latest(first, &jobs) else { return };
         if job.blocks {
-            if out.send(MixResult::Block { seq: job.seq, block: block(&job.project, job.playhead) }).is_err() {
+            let partial = last.as_ref().filter(|b| b.total == session_samples(&job.project)).and_then(|b| {
+                let (l, r, report) = splice(&job.project, job.playhead, &b.l, &b.r, b.start)?;
+                Some(Block { l, r, start: b.start, total: b.total, head: b.head.clone(), report })
+            });
+            if let Some(block) = partial {
+                if out.send(MixResult::BlockPartial { seq: job.seq, block }).is_err() {
+                    return;
+                }
+                // Si ya hay otro pedido, el tramo entero de este quedaría viejo: se salta.
+                match jobs.try_recv() {
+                    Ok(j) => {
+                        pending = Some(j);
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            let b = block(&job.project, job.playhead);
+            last = Some(Block { l: b.l.clone(), r: b.r.clone(), start: b.start, total: b.total, head: b.head.clone(), report: FxReport::default() });
+            if out.send(MixResult::Block { seq: job.seq, block: b }).is_err() {
                 return;
             }
             continue;
         }
+        last = None;
         if let Some((l, r)) = window(&job) {
             if out.send(MixResult::Partial { seq: job.seq, l, r }).is_err() {
                 return;
@@ -177,21 +215,32 @@ pub fn window(job: &MixJob) -> Option<(Vec<f32>, Vec<f32>)> {
     if bl.len() != n || br.len() != n {
         return None;
     }
+    let (l, r, _) = splice(&job.project, job.playhead, bl, br, 0)?;
+    Some((l, r))
+}
+
+/// Vuelve a mezclar `[playhead, playhead + AHEAD]` y lo empalma en `bl`/`br`, que empiezan en la
+/// muestra `start` de la sesión. `None` si el cabezal no cae ahí.
+fn splice(p: &Project, playhead: f64, bl: &[f32], br: &[f32], start: usize) -> Option<(Vec<f32>, Vec<f32>, FxReport)> {
     let sr = SESSION_RATE as f64;
-    let pre = preroll(&job.project);
-    let t0 = (job.playhead - pre).max(0.0);
-    let (wl, wr, _) = mixdown_window(&job.project, t0, job.playhead - t0 + AHEAD);
+    let at = (playhead * sr) as usize;
+    if at < start || at >= start + bl.len() {
+        return None;
+    }
+    let t0 = (playhead - preroll(p)).max(0.0);
+    let (wl, wr, report) = mixdown_window(p, t0, playhead - t0 + AHEAD);
     // Mismo inicio que `mixdown_window` (alineado a 32 muestras).
     let w0 = (t0 * sr) as usize / 32 * 32;
-    let from = ((job.playhead * sr) as usize).max(w0).min(n);
-    let end = (w0 + wl.len()).min(n);
+    let from = at.max(w0);
+    let end = (w0 + wl.len()).min(start + bl.len());
     let (mut l, mut r) = (bl.to_vec(), br.to_vec());
     let fade = ((SPLICE_FADE * sr) as usize).min(end.saturating_sub(from));
     for o in from..end {
         // Al final de la ventana, fundido hacia la mezcla anterior (sin clic).
         let k = if o + fade >= end && fade > 0 { (end - o) as f32 / fade as f32 } else { 1.0 };
-        l[o] = wl[o - w0] * k + l[o] * (1.0 - k);
-        r[o] = wr[o - w0] * k + r[o] * (1.0 - k);
+        let i = o - start;
+        l[i] = wl[o - w0] * k + l[i] * (1.0 - k);
+        r[i] = wr[o - w0] * k + r[i] * (1.0 - k);
     }
-    Some((l, r))
+    Some((l, r, report))
 }

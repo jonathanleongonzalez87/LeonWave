@@ -3385,7 +3385,18 @@ mod mezcla_ventana {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let Some(MixResult::Block { seq: 7, block }) = got else { panic!("debía llegar un tramo") };
-        assert_eq!(block.start, 99 * 48_000);
+        assert_eq!(block.start, 92 * 48_000);
+        // Un cambio en plena reproducción: primero la ventana empalmada en el tramo que suena.
+        let mut p = larga();
+        p.master_vol = -0.5;
+        w.request(MixJob { seq: 8, project: p, playhead: 101.0, base: None, blocks: true });
+        let t = std::time::Instant::now();
+        let mut got = vec![];
+        while got.len() < 2 && t.elapsed().as_secs() < 30 {
+            got.extend(w.poll());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(&got[..], [MixResult::BlockPartial { seq: 8, block: a }, MixResult::Block { seq: 8, .. }] if a.start == 92 * 48_000));
     }
 
     /// `cargo test --release tramo_de_tres_horas -- --ignored --nocapture`
