@@ -47,4 +47,7 @@ jobs:
         # (zbus_xml), que se compila únicamente en Linux/BSD; LeonWave se distribuye
         # para Windows. Lo fija eframe 0.31; se resuelve al subir eframe (quick-xml >= 0.41.0).
         # Anotado 2026-12-02.
-        run: cargo audit --file app/Cargo.lock --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+        # RUSTSEC-2026-0724 (zbus): solo Linux/BSD. zbus 5.x ya está en 5.19.1 (corregido);
+        # queda zbus 4.4.0, que llega por accesskit_unix y lo fija eframe 0.31; se resuelve
+        # al subir eframe (zbus >= 5.19.1 o >= 6.9.0). Anotado 2026-12-29.
+        run: cargo audit --file app/Cargo.lock --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0724
