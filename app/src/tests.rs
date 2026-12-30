@@ -3924,7 +3924,8 @@ fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
     let r: Vec<f32> = l.iter().map(|v| -v).collect();
     let mut a = TakeFile::create(&dir, 48_000).unwrap();
     a.push(&l, &r).unwrap();
-    let (al, ar, path) = a.finish().unwrap();
+    let crate::core::take_file::Finished { l: al, r: ar, path, warning } = a.finish().unwrap();
+    assert!(warning.is_none());
     assert_eq!(path.file_name().unwrap(), "Toma 1.wav");
     let back = crate::core::audio_io::read(&path).unwrap();
     assert_eq!((back.sample_rate, &back.l[..], &back.r.as_ref().unwrap()[..]), (48_000, &l[..], &r[..]));

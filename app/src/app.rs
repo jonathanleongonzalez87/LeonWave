@@ -121,6 +121,9 @@ pub struct LeonWaveApp {
     title: String,
 }
 
+/// Largo máximo de una toma en Edición de Onda.
+const ONDA_MAX_SECS: f64 = 1800.0;
+
 /// Acción que espera la respuesta del aviso "cambios sin guardar".
 enum Pending {
     Close,
@@ -578,6 +581,7 @@ impl LeonWaveApp {
                 }
                 Request::Export => self.export(now),
                 Request::NewSession => {
+                    self.end_take(now);
                     if self.unsaved() {
                         self.pending = Some(Pending::New);
                     } else {
@@ -611,6 +615,7 @@ impl LeonWaveApp {
                 Request::RelinkFiles => self.relink_files(now),
                 Request::OpenSession => {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Sesión de LeonWave", &["lwx"]).pick_file() {
+                        self.end_take(now);
                         if self.unsaved() {
                             self.pending = Some(Pending::Open(path));
                         } else {
@@ -1106,6 +1111,11 @@ impl LeonWaveApp {
                     }
                 }
             }
+            // La vista en vivo de Edición de Onda tiene la toma entera en memoria.
+            if self.rec_file.is_some() && r.seconds() >= ONDA_MAX_SECS && self.ctx.recording {
+                self.ctx.recording = false;
+                self.log.push(LogKind::Warn, "En Edición de Onda cada toma llega hasta 30 minutos; para más, graba en la Multipista");
+            }
             if self.punch_state == 2 && self.ctx.punch_end.map(|e| self.ctx.playhead >= e).unwrap_or(false) {
                 self.ctx.recording = false;
             }
@@ -1131,6 +1141,14 @@ impl LeonWaveApp {
         }
     }
 
+    /// Detiene y guarda la toma en curso antes de cambiar o cerrar la sesión: si no, acabaría en otra.
+    fn end_take(&mut self, now: f64) {
+        if let Some(r) = self.recorder.take() {
+            self.ctx.recording = false;
+            self.finish_take(r, now);
+        }
+    }
+
     /// Cierra la toma: completa el WAV y la pone en la sesión.
     fn finish_take(&mut self, r: crate::core::record::Recorder, now: f64) {
         let (rate, truncated) = (r.rate, r.is_full());
@@ -1148,7 +1166,13 @@ impl LeonWaveApp {
             self.log.push(LogKind::Warn, e);
         }
         let (l_all, r_all, path) = match file.finish() {
-            Ok(x) => x,
+            Ok(x) => {
+                if let Some(w) = x.warning {
+                    self.log.push(LogKind::Warn, w.clone());
+                    self.toast(w, now);
+                }
+                (x.l, x.r, x.path)
+            }
             Err(e) => {
                 self.log.push(LogKind::Warn, e.clone());
                 self.toast(e, now);
@@ -1161,6 +1185,7 @@ impl LeonWaveApp {
             if let Some(f) = self.project.file_mut(id) {
                 f.set_take(l_all, r_all);
                 f.name = name;
+                self.edits += 1;
                 self.ctx.playhead = f.duration();
                 self.ctx.selection = (0.0, 0.0);
                 let msg = format!("Grabación lista: «{}» ({:.1} s){}", f.name, f.duration(), if truncated { " · cortada en el tamaño máximo de un WAV" } else { "" });
@@ -2845,6 +2870,9 @@ impl eframe::App for LeonWaveApp {
             ctx.request_repaint();
         }
 
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.end_take(now);
+        }
         // Con cambios sin guardar, cerrar la ventana nunca cierra directo: solo la respuesta del aviso.
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_close && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

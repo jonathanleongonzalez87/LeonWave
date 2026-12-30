@@ -41,6 +41,32 @@ fn documents() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents"))
 }
 
+/// Espacio libre que se exige para empezar a grabar y con el que se detiene la toma.
+const START_FREE: u64 = 1 << 30;
+const STOP_FREE: u64 = 1 << 29;
+
+/// Bytes libres en el disco de `dir` (`None` si no se puede saber).
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: cadena terminada en cero y un solo dato de salida; los demás no se piden.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// ¿Queda menos de `min` en el disco de la toma o en el de la copia de trabajo?
+fn short_of_space(dir: &Path, min: u64) -> bool {
+    [dir, &std::env::temp_dir()].iter().any(|d| free_space(d).is_some_and(|f| f < min))
+}
+
 pub struct TakeFile {
     file: BufWriter<File>,
     pub path: PathBuf,
@@ -73,6 +99,9 @@ impl TakeFile {
     pub fn create(dir: &Path, rate: u32) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("no se pudo crear el archivo de la toma en {}: {e}", dir.display());
         std::fs::create_dir_all(dir).map_err(io)?;
+        if short_of_space(dir, START_FREE) {
+            return Err("hay menos de 1 GB libre en el disco: libera espacio antes de grabar".into());
+        }
         for n in 1..10_000 {
             let path = dir.join(format!("Toma {n}.wav"));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -111,25 +140,52 @@ impl TakeFile {
         if self.patched.elapsed() >= Duration::from_secs(1) {
             self.patched = Instant::now();
             self.patch().map_err(io)?;
+            if self.path.parent().is_some_and(|d| short_of_space(d, STOP_FREE)) {
+                return Err("queda poco espacio en el disco: se detiene la grabación".into());
+            }
         }
         self.l.check()?;
         self.r.check()
     }
 
-    /// Cierra el archivo y entrega sus muestras, enlazadas a él (la sesión lo referencia).
-    pub fn finish(mut self) -> Result<(Samples, Samples, PathBuf), String> {
+    /// Cierra el archivo y entrega sus muestras, enlazadas a él (la sesión lo referencia). Si algo
+    /// falla pero el audio sigue disponible, se entrega igual con un aviso: la toma no se pierde.
+    pub fn finish(mut self) -> Result<Finished, String> {
         let path = self.path.clone();
-        let saved = |e: String| format!("{e}. Lo grabado está en {}", path.display());
-        self.patch().map_err(|e| saved(format!("no se pudo cerrar la toma: {e}")))?;
+        let closed = self.patch();
         drop(self.file);
-        let mut l = self.l.finish(usize::MAX).map_err(saved)?;
-        let mut r = self.r.finish(usize::MAX).map_err(saved)?;
-        if let Some(mut o) = Origin::of(&path) {
-            o.stereo = true;
-            l.set_origin(o.clone());
-            o.channel = 1;
-            r.set_origin(o);
+        let copy = self.l.finish(usize::MAX).and_then(|l| self.r.finish(usize::MAX).map(|r| (l, r)));
+        match (copy, closed) {
+            (Ok((mut l, mut r)), Ok(())) => {
+                if let Some(mut o) = Origin::of(&path) {
+                    o.stereo = true;
+                    l.set_origin(o.clone());
+                    o.channel = 1;
+                    r.set_origin(o);
+                }
+                Ok(Finished { l, r, path, warning: None })
+            }
+            // Sin enlace: la sesión llevará el audio dentro.
+            (Ok((l, r)), Err(e)) => {
+                let warning = Some(format!("No se pudo cerrar {}: {e}. La toma queda dentro de la sesión: guárdala.", path.display()));
+                Ok(Finished { l, r, path, warning })
+            }
+            // Falló la copia de trabajo, pero el WAV está completo: se lee de él.
+            (Err(e), Ok(())) => {
+                let saved = |x: String| format!("{e}; {x}. Lo grabado está en {}", path.display());
+                let d = super::audio_io::read(&path).map_err(saved)?;
+                let r = d.r.unwrap_or_else(|| d.l.clone());
+                Ok(Finished { l: d.l, r, path, warning: None })
+            }
+            (Err(e), Err(x)) => Err(format!("{e}; {x}. Lo grabado está en {}", path.display())),
         }
-        Ok((l, r, path))
     }
+}
+
+/// Una toma cerrada.
+pub struct Finished {
+    pub l: Samples,
+    pub r: Samples,
+    pub path: PathBuf,
+    pub warning: Option<String>,
 }
