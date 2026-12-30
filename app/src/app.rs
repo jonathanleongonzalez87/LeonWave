@@ -791,7 +791,7 @@ impl LeonWaveApp {
             });
             if block > 0 {
                 let ms = crate::core::audio::block_ms(block, rate);
-                ui.label(RichText::new(format!("En uso: bloques de {block} muestras a {rate} Hz. Latencia estimada: {ms:.1} ms de salida, {:.1} ms ida y vuelta (sin contar la del dispositivo)", ms * 2.0)).size(10.5).color(theme::GRAY300));
+                ui.label(RichText::new(format!("En uso: bloque de {block} muestras a {rate} Hz. Latencia de salida estimada: {ms:.1} ms; la entrada suma unos 10 ms más (sin contar la del dispositivo)")).size(10.5).color(theme::GRAY300));
             }
             ui.label(RichText::new("La frecuencia la fija Windows en las propiedades del dispositivo.").size(10.5).color(theme::GRAY300));
             ui.add_space(6.0);
@@ -853,6 +853,8 @@ impl LeonWaveApp {
             return;
         }
         self.audio_retry = now;
+        // Sin salida no hay acompañamiento ni avanza el cabezal (el punch no llegaría): se cierra la toma.
+        self.end_take(now);
         self.ctx.playing = false;
         self.was_playing = false;
         self.audio.stop();

@@ -157,7 +157,7 @@ struct Shared {
     looping: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
-    /// Muestras del último bloque que pidió el dispositivo, y si la salida dejó de funcionar.
+    /// Muestras del mayor bloque que ha pedido el dispositivo, y si la salida dejó de funcionar.
     block: AtomicU32,
     failed: AtomicBool,
     /// Metrónomo (sigue la posición de reproducción) y clics sueltos (cuenta previa).
@@ -209,11 +209,12 @@ pub struct AudioEngine {
     shared: Arc<Shared>,
     pub device_name: String,
     pub device_rate: u32,
+    sources: Mutex<[Option<super::voice::VoiceSrc>; 9]>,
 }
 
 impl AudioEngine {
     pub fn disabled() -> Self {
-        Self { _stream: None, shared: Arc::new(Shared::default()), device_name: "sin salida de audio".into(), device_rate: 48_000 }
+        Self { _stream: None, shared: Arc::new(Shared::default()), device_name: "sin salida de audio".into(), device_rate: 48_000, sources: Default::default() }
     }
 
     pub fn new() -> Self {
@@ -227,7 +228,35 @@ impl AudioEngine {
 
     /// Vuelve a abrir la salida conservando el puente de monitoreo (la grabación sigue oyéndose).
     pub fn reopen(&self, prefs: &AudioPrefs) -> (Self, Option<String>) {
-        Self::open(prefs, self.monitor_tap())
+        // Lo que quedó en la cola ya llega tarde: conservarlo retrasaría el monitoreo para siempre.
+        if let Ok(mut q) = self.shared.mon.q.lock() {
+            q.clear();
+        }
+        let (engine, err) = Self::open(prefs, self.monitor_tap());
+        // Las muestras de las voces solo se entregan una vez: se reenvían al motor nuevo.
+        if let Ok(v) = self.sources.lock() {
+            for (slot, src) in v.iter().enumerate() {
+                if let Some(src) = src.clone() {
+                    engine.set_source(slot, src);
+                }
+            }
+        }
+        (engine, err)
+    }
+
+    /// Ranuras 0..8: motor y morphing; 8: la voz del pad.
+    fn set_source(&self, slot: usize, src: super::voice::VoiceSrc) {
+        if slot < 8 {
+            self.engine_source(slot, src);
+        } else {
+            self.voice_source(src);
+        }
+    }
+
+    fn remember(&self, slot: usize, src: &super::voice::VoiceSrc) {
+        if let Ok(mut v) = self.sources.lock() {
+            v[slot] = Some(src.clone());
+        }
     }
 
     fn open(prefs: &AudioPrefs, mon: MonitorTap) -> (Self, Option<String>) {
@@ -246,7 +275,7 @@ impl AudioEngine {
         self.shared.failed.load(Ordering::Relaxed)
     }
 
-    /// Muestras por bloque que está usando la salida (0 hasta que suena el primero).
+    /// Muestras que la salida llena por adelantado (0 hasta que suena el primero).
     pub fn block_frames(&self) -> u32 {
         self.shared.block.load(Ordering::Relaxed)
     }
@@ -274,7 +303,7 @@ impl AudioEngine {
             _ => return Err("formato de muestra no soportado".into()),
         };
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: Some(stream), shared, device_name: device.name().unwrap_or_default(), device_rate: rate })
+        Ok(Self { _stream: Some(stream), shared, device_name: device.name().unwrap_or_default(), device_rate: rate, sources: Default::default() })
     }
 
     pub fn available(&self) -> bool {
@@ -325,6 +354,7 @@ impl AudioEngine {
     }
     /// Muestra para la voz de Kratos (la toma el hilo de audio en el siguiente bloque).
     pub fn voice_source(&self, src: super::voice::VoiceSrc) {
+        self.remember(8, &src);
         if let Ok(mut s) = self.shared.voice_src.lock() {
             *s = Some(src);
             self.shared.voice_new.store(true, Ordering::Relaxed);
@@ -332,6 +362,7 @@ impl AudioEngine {
     }
     pub fn engine_source(&self, i: usize, src: super::voice::VoiceSrc) {
         if i < 8 {
+            self.remember(i, &src);
             if let Ok(mut s) = self.shared.eng_src.lock() {
                 s[i] = Some(src);
                 self.shared.eng_new.fetch_or(1 << i, Ordering::Relaxed);
@@ -418,7 +449,7 @@ where
         .build_output_stream(
             cfg,
             move |data: &mut [T], _| {
-                shared.block.store((data.len() / channels.max(1)) as u32, Ordering::Relaxed);
+                shared.block.fetch_max((data.len() / channels.max(1)) as u32, Ordering::Relaxed);
                 let playing = shared.playing.load(Ordering::Relaxed);
                 let guard = if playing { shared.buf.try_lock().ok() } else { None };
                 let buf = guard.as_ref().and_then(|g| g.as_ref());
@@ -571,12 +602,8 @@ where
                     shared.playing.store(false, Ordering::Relaxed);
                 }
             },
-            move |e| {
-                // Un corte suelto no es motivo para reabrir; que el dispositivo ya no esté, sí.
-                if matches!(e, cpal::StreamError::DeviceNotAvailable) {
-                    err.failed.store(true, Ordering::Relaxed);
-                }
-            },
+            // Con cualquier error el hilo de audio se detiene: hay que abrir otra salida.
+            move |_e| err.failed.store(true, Ordering::Relaxed),
             None,
         )
         .map_err(|e| e.to_string())
