@@ -75,6 +75,8 @@ pub struct LeonWaveApp {
     punch_state: u8,
     count_next: f64,
     rec_flush: f64,
+    /// La entrada llegó al máximo durante la toma en curso.
+    rec_clipped: bool,
     /// Preferencias de audio y ventana que las edita (lista de dispositivos, borrador, mensaje).
     audio_prefs: AudioPrefs,
     /// Último intento de reabrir una salida desconectada.
@@ -143,6 +145,8 @@ struct Splash {
 }
 
 
+/// Pico de entrada desde el que se avisa de saturación (-0,01 dBFS).
+const CLIP_LEVEL: f32 = 0.999;
 /// Segundos que suena antes de la selección al grabar en bucle: así la primera vuelta entra entera.
 const LOOP_PREROLL: f64 = 1.0;
 /// Segundos que suena la sesión antes del punto de entrada del punch.
@@ -244,6 +248,7 @@ impl LeonWaveApp {
             punch_state: 0,
             count_next: 0.0,
             rec_flush: 0.0,
+            rec_clipped: false,
             audio_prefs,
             audio_retry: f64::NEG_INFINITY,
             audio_win: None,
@@ -426,14 +431,23 @@ impl LeonWaveApp {
     }
 
     fn undo(&mut self, now: f64) {
+        // Barato: clonar el proyecto comparte el audio.
+        let before = self.project.clone();
         match self.history.undo(&mut self.project) {
             Some(l) => {
+                let kept = crate::core::take_file::removed_takes(&before, &self.project);
+                for p in &kept {
+                    self.log.push(LogKind::Info, format!("La grabación no se borró: {}", p.display()));
+                }
                 if self.ctx.mode == EditMode::NonDestructive {
                     self.edits += 1;
                 }
                 self.mix_dirty = true;
                 self.log.push(LogKind::Op, format!("Deshacer: {l}"));
-                self.toast(format!("Deshacer: {l}"), now);
+                match kept.first().and_then(|p| p.parent()) {
+                    Some(dir) => self.toast(format!("Deshacer: {l} · el audio grabado sigue en «{}»", dir.display()), now),
+                    None => self.toast(format!("Deshacer: {l}"), now),
+                }
                 self.emit(Event::Undo(l));
                 self.fix_context();
             }
@@ -1148,6 +1162,7 @@ impl LeonWaveApp {
                     }
                     self.ctx.rec_waves = self.take_tracks.iter().zip(r.waves()).filter_map(|(t, w)| t.map(|t| (t, w))).collect();
                     self.ctx.rec_rate = r.rate;
+                    self.rec_clipped = false;
                     self.recorder = Some(r);
                 }
                 Err(e) => {
@@ -1163,6 +1178,7 @@ impl LeonWaveApp {
         if let Some(r) = self.recorder.take() {
             let (pl, pr) = r.take_peaks();
             self.ctx.rec_info = Some((r.seconds(), pl, pr));
+            self.rec_clipped |= pl.max(pr) >= CLIP_LEVEL;
             // Lo capturado se escribe cada pocos cuadros en el WAV y en la copia de seguridad.
             if now - self.rec_flush > 0.015 {
                 self.rec_flush = now;
@@ -1253,6 +1269,11 @@ impl LeonWaveApp {
         self.ctx.rec_info = None;
         self.ctx.rec_waves.clear();
         let rec_loop = self.ctx.rec_loop.take();
+        if std::mem::take(&mut self.rec_clipped) {
+            let msg = "La entrada saturó durante la toma: baja la ganancia de la interfaz".to_string();
+            self.log.push(LogKind::Warn, msg.clone());
+            self.toast(msg, now);
+        }
         let wave_file = self.rec_file.take();
         let mut takes = vec![];
         let tracks = std::mem::take(&mut self.take_tracks);
@@ -2718,6 +2739,9 @@ impl LeonWaveApp {
             if let Some((secs, pl, pr)) = self.ctx.rec_info {
                 let db = |v: f32| if v > 1e-5 { 20.0 * v.log10() } else { -99.0 };
                 ui.label(RichText::new(format!("● REC {}  {:.0}/{:.0} dB", crate::core::dsp::fmt_time(secs), db(pl), db(pr))).size(11.0).color(theme::RED));
+                if self.rec_clipped {
+                    ui.label(RichText::new(" SATURÓ ").size(11.0).strong().background_color(theme::RED).color(egui::Color32::WHITE)).on_hover_text("La entrada llegó al máximo: baja la ganancia y repite la toma");
+                }
             }
             ui.add_space(12.0);
             // Código de tiempo
