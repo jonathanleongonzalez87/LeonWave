@@ -3915,6 +3915,13 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
 }
 
 #[test]
+fn la_latencia_de_un_bloque_se_calcula_con_la_frecuencia() {
+    use crate::core::audio::block_ms;
+    assert!((block_ms(480, 48_000) - 10.0).abs() < 1e-4);
+    assert!((block_ms(256, 44_100) - 5.805).abs() < 1e-3);
+}
+
+#[test]
 fn la_toma_se_escribe_en_un_wav_que_no_pisa_y_queda_enlazado() {
     use crate::core::take_file::{folder, TakeFile};
     let ses = std::path::Path::new("C:/peli/Escena 1.lwx");

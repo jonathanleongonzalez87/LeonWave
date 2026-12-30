@@ -58,7 +58,11 @@ impl Recorder {
         let rate = config.sample_rate().0;
         let channels = config.channels();
         let fmt = config.sample_format();
-        let cfg: cpal::StreamConfig = config.into();
+        let mut cfg: cpal::StreamConfig = config.into();
+        // El buffer elegido vale también para grabar.
+        if let Some(b) = prefs.buffer {
+            cfg.buffer_size = cpal::BufferSize::Fixed(b);
+        }
         let shared = Arc::new(Shared::default());
         if let Ok(mut d) = shared.data.lock() {
             d.0.reserve(rate as usize);
