@@ -3915,6 +3915,37 @@ fn un_archivo_que_cambio_no_reemplaza_al_original_y_el_conservado_se_encuentra()
 }
 
 #[test]
+fn los_picos_de_un_audio_largo_se_guardan_y_se_vuelven_a_leer() {
+    use crate::core::caches::Caches;
+    use crate::core::samples::{Origin, SampleWriter};
+    let dir = tmp_path("picos");
+    let src = tmp_path("origen.bin");
+    std::fs::write(&src, b"audio").unwrap();
+    let canal = || {
+        let mut w = SampleWriter::with_limit(100);
+        (0..5000).for_each(|i| w.push((i as f32 * 0.01).sin() * 0.5));
+        let mut s = w.finish(usize::MAX).unwrap();
+        s.set_origin(Origin::of(&src).unwrap());
+        s
+    };
+    let f = crate::core::project::AudioFile::new(1, "a.wav", [0, 0, 0], 48_000, canal(), Some(canal()));
+    let mut a = Caches::default();
+    a.peak_dir = Some(dir.clone());
+    let first = a.peaks(&f).max_l.clone();
+    let pk = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    // Se altera un valor guardado: si la segunda lectura lo trae, salió del disco.
+    let mut data = std::fs::read(&pk).unwrap();
+    let at = data.len() - 4;
+    data[at..].copy_from_slice(&0.9f32.to_le_bytes());
+    std::fs::write(&pk, data).unwrap();
+    let mut b = Caches::default();
+    b.peak_dir = Some(dir);
+    let again = b.peaks(&f);
+    assert_eq!(again.max_l, first);
+    assert_eq!(*again.max_r.last().unwrap(), 0.9);
+}
+
+#[test]
 fn en_una_sesion_de_horas_el_iman_sigue_siendo_fino() {
     let mut p = Project::empty();
     p.tempo = 120.0;

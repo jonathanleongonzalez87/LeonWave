@@ -208,7 +208,7 @@ impl LeonWaveApp {
             host,
             history: History::default(),
             log,
-            caches: Caches::default(),
+            caches: Caches::with_disk(),
             meters: Meters::default(),
             workspaces,
             active_ws,
@@ -1279,7 +1279,7 @@ impl LeonWaveApp {
         if found > 0 {
             // Deshacer no debe devolver el silencio de relleno.
             self.history = History::default();
-            self.caches = Caches::default();
+            self.caches = Caches::with_disk();
             self.mix_dirty = true;
             self.edits += 1;
         }
@@ -1457,7 +1457,7 @@ impl LeonWaveApp {
         self.ctx.selected_clip = None;
         self.project = project;
         self.history = History::default();
-        self.caches = Caches::default();
+        self.caches = Caches::with_disk();
         self.mix_dirty = true;
         self.edits = 0;
         self.saved_edits = 0;

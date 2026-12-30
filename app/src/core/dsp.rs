@@ -186,7 +186,7 @@ pub struct Peaks {
 }
 
 impl Peaks {
-    fn top(&self) -> f32 {
+    pub(super) fn top(&self) -> f32 {
         self.max_l.iter().chain(&self.max_r).chain(&self.min_l).chain(&self.min_r).fold(0.0f32, |a, v| a.max(v.abs()))
     }
 
