@@ -352,6 +352,27 @@ impl Editor for EffectsEditor {
                         }
                     });
                 }
+                if destructive {
+                    ui.add_space(4.0);
+                    theme::section(ui, "Reducción de ruido");
+                    card(ui, |ui| {
+                        let captured = cx.ctx.noise_print.is_some();
+                        let txt = if captured { "Huella capturada. Selecciona qué limpiar (o nada: todo el archivo)." } else { "1. Selecciona un trozo que solo tenga ruido y captura su huella." };
+                        ui.label(RichText::new(txt).size(10.0).color(theme::GRAY300));
+                        ui.add(egui::Slider::new(&mut cx.ctx.noise_db, 3.0..=40.0).suffix(" dB").fixed_decimals(0).text("Reducir"));
+                        ui.horizontal(|ui| {
+                            let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
+                            if quick(ui, "Capturar huella", "De la selección", w).clicked() {
+                                cx.invoke("core.wave.noise_capture", json!({}));
+                            }
+                            ui.add_enabled_ui(captured, |ui| {
+                                if quick(ui, "Reducir ruido", "Escribe en el archivo", w).clicked() {
+                                    cx.invoke("core.wave.noise_reduce", json!({}));
+                                }
+                            });
+                        });
+                    });
+                }
                 ui.add_space(4.0);
                 theme::section(ui, "Loudness (LUFS)");
                 card(ui, |ui| {

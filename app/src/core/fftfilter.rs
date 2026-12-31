@@ -55,7 +55,7 @@ const TAPS: usize = 8_192;
 const SIZE: usize = 32_768;
 
 /// FFT radix-2 en f64, en sitio. `tw` son los giros e^(−2πik/n), k < n/2.
-fn fft(x: &mut [(f64, f64)], tw: &[(f64, f64)]) {
+pub(super) fn fft(x: &mut [(f64, f64)], tw: &[(f64, f64)]) {
     let n = x.len();
     let mut j = 0;
     for i in 1..n {
@@ -85,7 +85,7 @@ fn fft(x: &mut [(f64, f64)], tw: &[(f64, f64)]) {
     }
 }
 
-fn twiddles(n: usize) -> Vec<(f64, f64)> {
+pub(super) fn twiddles(n: usize) -> Vec<(f64, f64)> {
     (0..n / 2).map(|k| {
         let (s, c) = (-2.0 * PI * k as f64 / n as f64).sin_cos();
         (c, s)

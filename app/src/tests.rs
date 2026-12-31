@@ -4273,3 +4273,69 @@ fn las_miniaturas_salen_completas_y_de_instantes_distintos() {
     assert_eq!(t.len(), 8);
     assert!(t[0].rgba != t[7].rgba, "la última miniatura es de otro instante");
 }
+
+#[cfg(test)]
+mod reduccion_de_ruido {
+    use crate::core::denoise;
+
+    const SR: u32 = 48_000;
+
+    fn noise(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        (0..n).map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((x >> 8) as f32 / 8_388_608.0 - 1.0) * 0.02
+        }).collect()
+    }
+    fn db(a: &[f32], b: &[f32]) -> f64 {
+        let e = |x: &[f32]| x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+        10.0 * (e(a) / e(b)).log10()
+    }
+
+    #[test]
+    fn quita_el_ruido_y_deja_la_senal() {
+        let n = SR as usize * 3;
+        let tone: Vec<f32> = (0..n).map(|i| if i >= n / 2 { 0.25 * (std::f64::consts::TAU * 1_000.0 * i as f64 / SR as f64).sin() as f32 } else { 0.0 }).collect();
+        let dirty: Vec<f32> = tone.iter().zip(noise(n, 7)).map(|(a, b)| a + b).collect();
+        let print = denoise::capture(&dirty[..SR as usize / 2], &dirty[..SR as usize / 2], SR).unwrap();
+        let (mut l, mut r) = (dirty.clone(), dirty.clone());
+        denoise::reduce(&print, 20.0, 2.0, &mut l, &mut r);
+        assert_eq!(l.len(), n);
+        assert_eq!(l, r);
+        // Donde solo había ruido baja al menos 15 dB.
+        let quiet = SR as usize / 2..n / 2 - 4_800;
+        let removed = db(&dirty[quiet.clone()], &l[quiet]);
+        assert!(removed > 15.0, "quitado {removed} dB");
+        // Donde hay señal, su nivel cambia menos de 0,3 dB y queda más parecida a la limpia.
+        let on = n / 2 + 4_800..n - 4_800;
+        assert!(db(&l[on.clone()], &tone[on.clone()]).abs() < 0.3);
+        let error = |x: &[f32]| x[on.clone()].iter().zip(&tone[on.clone()]).map(|(a, b)| a - b).collect::<Vec<f32>>();
+        let better = db(&error(&dirty), &error(&l));
+        assert!(better > 8.0, "mejora {better} dB");
+        // Con 0 dB de reducción no cambia nada.
+        let (mut a, mut b) = (dirty.clone(), dirty.clone());
+        denoise::reduce(&print, 0.0, 2.0, &mut a, &mut b);
+        assert!(a.iter().zip(&dirty).all(|(x, y)| (x - y).abs() < 1e-5));
+        assert!(denoise::capture(&dirty[..1_000], &dirty[..1_000], SR).is_err());
+    }
+
+    #[test]
+    fn el_proceso_solo_toca_la_seleccion() {
+        use super::{call, setup};
+        use crate::core::{context::AppContext, project::Project};
+        use serde_json::json;
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let id = c.active_file;
+        assert!(call(&reg, &mut p, &mut c, "core.wave.noise_reduce", json!({"start": 1.0, "end": 2.0})).unwrap_err().contains("huella"));
+        call(&reg, &mut p, &mut c, "core.wave.noise_capture", json!({"start": 0.0, "end": 0.5})).unwrap();
+        let before = p.file_mut(id).unwrap().l.to_vec();
+        call(&reg, &mut p, &mut c, "core.wave.noise_reduce", json!({"start": 1.0, "end": 2.0, "reduction_db": 30.0})).unwrap();
+        let f = p.file_mut(id).unwrap();
+        let (a, b) = (f.sample_rate as usize, f.sample_rate as usize * 2);
+        assert_eq!(f.l[..a], before[..a]);
+        assert_eq!(f.l[b..], before[b..]);
+        assert_ne!(f.l[a..b], before[a..b]);
+    }
+}
