@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -2239,6 +2239,38 @@ mod fx_rack {
         // Se guarda y se vuelve a leer igual.
         let json = serde_json::to_string(&p.fx_slots[i].params).unwrap();
         assert_eq!(serde_json::from_str::<FxParams>(&json).unwrap(), p.fx_slots[i].params);
+    }
+
+    #[test]
+    fn ecualizador_grafico_sube_solo_su_banda() {
+        let gain = |p: &fx::GraphicParams, f: f64| {
+            let x = sine(f, 1.0, 0.1);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            fx::graphic_process(p, SR, &mut l, &mut r);
+            assert_eq!(l, r);
+            let skip = (0.3 * SR) as usize;
+            20.0 * (rms(&l[skip..]) / rms(&x[skip..])).log10()
+        };
+        // (bandas, banda de 1 kHz, primera y última frecuencia)
+        for (n, mid, lo, hi) in [(10, 5, 31.25, 16_000.0), (20, 11, 22.1, 16_000.0), (30, 16, 24.8, 20_159.0)] {
+            let mut p = fx::GraphicParams { gains: vec![0.0; n] };
+            assert!((p.freq(mid) - 1_000.0).abs() < 0.1);
+            assert!((p.freq(0) - lo).abs() < 0.1 && (p.freq(n - 1) - hi).abs() < 1.0, "{n}: {} {}", p.freq(0), p.freq(n - 1));
+            p.gains[mid] = 12.0;
+            assert!((gain(&p, 1_000.0) - 12.0).abs() < 0.2, "{n}: {}", gain(&p, 1_000.0));
+            assert!(gain(&p, 100.0).abs() < 0.5 && gain(&p, 10_000.0).abs() < 0.5);
+        }
+        // Operador: cambiar de resolución deja plano; la ganancia se recorta al rango.
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        p.fx_slots.clear();
+        let i = add_to(&reg, &mut p, &mut c, fx::FxTarget::Master, "geq");
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "bands": 30})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "band": 29, "gain_db": 99})).unwrap();
+        let FxParams::Graphic(g) = &p.fx_slots[i].params else { panic!("es el gráfico") };
+        assert_eq!((g.gains.len(), g.gains[29]), (30, 18.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "bands": 12})).is_err());
     }
 
     /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.

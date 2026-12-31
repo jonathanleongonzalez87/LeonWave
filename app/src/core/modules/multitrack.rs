@@ -627,6 +627,7 @@ impl Addon for MultitrackModule {
         // Limitador: {"slot", "ceiling_db"?, "lookahead_ms"?, "release_ms"?}.
         // Puerta: {"slot", "mode"? ("gate" | "expander"), "threshold_db"?, "hysteresis_db"?, "range_db"?,
         //          "ratio"?, "attack_ms"?, "release_ms"?, "hold_ms"?}.
+        // EQ gráfico: {"slot", "bands" (10 | 20 | 30: empieza plano)} o {"slot", "band", "gain_db"}.
         // Rechazo de banda: {"slot", "hum"? (Hz: pone la fundamental y sus armónicos)} o
         //          {"slot", "band", "on"?, "freq"?, "q"?, "depth_db"?}.
         // De-esser: {"slot", "mode"? ("split" | "wide"), "freq"?, "threshold_db"?, "ratio"?, "range_db"?,
@@ -651,6 +652,23 @@ impl Addon for MultitrackModule {
                     }
                     if let Some(v) = num("q") {
                         band.q = v;
+                    }
+                }
+                FxParams::Graphic(p) => {
+                    if let Some(n) = u(a, "bands") {
+                        let n = n as usize;
+                        if !crate::core::fx::GRAPHIC_SIZES.contains(&n) {
+                            return Err("las bandas son 10, 20 o 30".into());
+                        }
+                        if n != p.gains.len() {
+                            p.gains = vec![0.0; n];
+                        }
+                    } else {
+                        let bi = u(a, "band").ok_or("falta la banda")? as usize;
+                        let g = p.gains.get_mut(bi).ok_or("banda inexistente")?;
+                        if let Some(v) = num("gain_db") {
+                            *g = v;
+                        }
                     }
                 }
                 FxParams::Notch(p) => {
