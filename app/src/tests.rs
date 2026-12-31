@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum", "dereverb", "echo"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum", "dereverb", "echo", "delay"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -4432,6 +4432,29 @@ mod reduccion_de_ruido {
         let from = at - (SR as f64 * (1.2 - tail.min(1.2))) as usize / 32 * 32;
         let worst = (0..4_800).map(|i| (win[from + i] - wet[at + i]).abs()).fold(0.0f32, f32::max);
         assert!(worst < 1e-3, "la ventana difiere {worst}");
+    }
+
+    #[test]
+    fn el_retardo_repite_lo_justo_y_sigue_el_tempo() {
+        use super::{call, setup};
+        use crate::core::{context::AppContext, fx, project::Project};
+        use serde_json::json;
+        let p = fx::DelayParams { time_ms: 100.0, repeats: 2, decay: 0.5, mix: 0.8 };
+        let mut l = vec![0.0f32; SR as usize];
+        l[0] = 1.0;
+        let mut r = l.clone();
+        fx::delay_process(&p, SR as f64, &mut l, &mut r);
+        let d = SR as usize / 10;
+        assert_eq!((l[0], l[d], l[2 * d], l[3 * d]), (1.0, 0.8, 0.4, 0.0));
+        let (reg, _h, _l) = setup();
+        let mut s = Project::demo();
+        let mut c = AppContext::default();
+        call(&reg, &mut s, &mut c, "core.mt.fx_add", json!({"kind": "delay"})).unwrap();
+        let i = s.fx_slots.len() - 1;
+        call(&reg, &mut s, &mut c, "core.mt.fx_set", json!({"slot": i, "beats": 0.5, "repeats": 40})).unwrap();
+        let fx::FxParams::Delay(q) = &s.fx_slots.last().unwrap().params else { panic!() };
+        assert!((q.time_ms - 60_000.0 / s.tempo * 0.5).abs() < 0.1, "{}", q.time_ms);
+        assert_eq!(q.repeats, 16);
     }
 
     #[test]

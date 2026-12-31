@@ -280,6 +280,18 @@ impl Editor for EffectsEditor {
                                     ui.label(RichText::new("Ajusta «Cola» a lo que dura el eco de la sala.").size(10.0).color(theme::GRAY300));
                                     param_rows(ui, cx, sl, &[("Cola", "t60_s", p.t60_s, fx::DEREVERB_T60_RANGE, " s", false), ("Reducir", "reduction_db", p.reduction_db, fx::DEREVERB_REDUCTION_RANGE, " dB", false)]);
                                 }
+                                FxParams::Delay(p) => {
+                                    let tempo = cx.project.tempo;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(format!("A {tempo:.0} BPM:")).size(10.0).color(theme::GRAY300));
+                                        for (name, beats) in [("Blanca", 2.0f32), ("Negra", 1.0), ("Corchea", 0.5), ("Corchea con puntillo", 0.75), ("Semicorchea", 0.25)] {
+                                            if ui.small_button(name).on_hover_text(format!("{:.0} ms", 60_000.0 / tempo * beats)).clicked() {
+                                                cx.invoke("core.mt.fx_set", sl.a(json!({"beats": beats})));
+                                            }
+                                        }
+                                    });
+                                    param_rows(ui, cx, sl, &[("Tiempo", "time_ms", p.time_ms, fx::ECHO_TIME_RANGE, " ms", true), ("Repeticiones", "repeats", p.repeats as f32, fx::DELAY_REPEATS_RANGE, "", false), ("Caída", "decay", p.decay, fx::ECHO_MIX_RANGE, "", false), ("Nivel", "mix", p.mix, fx::ECHO_MIX_RANGE, "", false)]);
+                                }
                                 FxParams::Echo(p) => param_rows(ui, cx, sl, &[("Tiempo", "time_ms", p.time_ms, fx::ECHO_TIME_RANGE, " ms", true), ("Repetición", "feedback", p.feedback, fx::ECHO_FEEDBACK_RANGE, "", false), ("Nivel", "mix", p.mix, fx::ECHO_MIX_RANGE, "", false)]),
                                 FxParams::Fft(p) => fft_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Scientific(p) => sci_ui(ui, cx, sl, p, s.enabled),

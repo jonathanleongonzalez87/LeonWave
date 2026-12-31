@@ -641,6 +641,7 @@ impl Addon for MultitrackModule {
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
             use crate::core::fx::{DeessMode, FxParams, GateMode};
             let i = u(a, "slot").ok_or("falta el slot")? as usize;
+            let tempo = cx.project.tempo.max(20.0);
             let slot = fx_chain(cx, a)?.get_mut(i).ok_or("slot inexistente")?;
             let num = |k: &str| f(a, k).filter(|v| v.is_finite()).map(|v| v as f32);
             match &mut slot.params {
@@ -682,6 +683,21 @@ impl Addon for MultitrackModule {
                         p.harmonics = v.round().clamp(0.0, 255.0) as u8;
                     }
                     for (k, dst) in [("freq", &mut p.freq), ("depth_db", &mut p.depth_db), ("width_hz", &mut p.width_hz)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
+                // Retardo: {"slot", "time_ms"? | "beats"?, "repeats"?, "decay"?, "mix"?}; "beats" son
+                // tiempos al tempo de la sesión (1 = negra).
+                FxParams::Delay(p) => {
+                    if let Some(v) = num("beats") {
+                        p.time_ms = 60_000.0 / tempo * v;
+                    }
+                    if let Some(v) = num("repeats") {
+                        p.repeats = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    for (k, dst) in [("time_ms", &mut p.time_ms), ("decay", &mut p.decay), ("mix", &mut p.mix)] {
                         if let Some(v) = num(k) {
                             *dst = v;
                         }
