@@ -384,6 +384,43 @@ impl Default for AdaptiveParams {
     }
 }
 
+/// DeHummer: muescas del mismo ancho en la frecuencia de red y sus armónicos.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DehumParams {
+    /// Fundamental (Hz): 60 en Colombia y América, 50 en Europa; ajustable si la grabación derivó.
+    pub freq: f32,
+    /// Cuántas muescas, contando la fundamental.
+    pub harmonics: u8,
+    pub depth_db: f32,
+    /// Ancho de cada muesca (Hz).
+    pub width_hz: f32,
+}
+
+pub const HUM_FREQ_RANGE: (f32, f32) = (40.0, 70.0);
+pub const HUM_HARMONICS_RANGE: (f32, f32) = (1.0, 32.0);
+pub const HUM_WIDTH_RANGE: (f32, f32) = (0.5, 12.0);
+
+impl Default for DehumParams {
+    fn default() -> Self {
+        DehumParams { freq: 60.0, harmonics: 8, depth_db: 40.0, width_hz: 2.0 }
+    }
+}
+
+impl DehumParams {
+    pub fn notches(&self) -> impl Iterator<Item = Notch> {
+        let p = *self;
+        (1..=p.harmonics).map(move |k| {
+            let freq = p.freq * k as f32;
+            Notch { on: p.depth_db >= 1e-3, freq, q: freq / p.width_hz, depth_db: p.depth_db }
+        }).filter(|n| n.on)
+    }
+    /// Respuesta en frecuencia (dB); diseña una vez y sirve para muchos puntos.
+    pub fn response(&self, sr: f64) -> impl Fn(f64) -> f64 {
+        let s: Vec<Biquad> = self.notches().map(|n| Biquad::notch(&n, sr)).collect();
+        move |f| s.iter().map(|q| q.response_db(f, sr)).sum()
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -406,6 +443,8 @@ pub enum FxParams {
     Fft(FftParams),
     /// Reducción de ruido adaptativa.
     Adaptive(AdaptiveParams),
+    /// Quita el zumbido de la red y sus armónicos.
+    Dehum(DehumParams),
 }
 
 
@@ -431,6 +470,7 @@ impl FxParams {
             "sci" => FxParams::Scientific(SciParams::default()),
             "fft" => FxParams::Fft(FftParams::default()),
             "adaptive_nr" => FxParams::Adaptive(AdaptiveParams::default()),
+            "dehum" => FxParams::Dehum(DehumParams::default()),
             _ => return None,
         })
     }
@@ -447,6 +487,7 @@ impl FxParams {
             FxParams::Scientific(_) => "sci",
             FxParams::Fft(_) => "fft",
             FxParams::Adaptive(_) => "adaptive_nr",
+            FxParams::Dehum(_) => "dehum",
         }
     }
     /// Nombre del efecto en la lista.
@@ -521,6 +562,13 @@ impl FxParams {
                 lp.ceiling_db = clampf(lp.ceiling_db, LIM_CEILING_RANGE, -1.0);
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
+            }
+            FxParams::Dehum(p) => {
+                let d = DehumParams::default();
+                p.freq = clampf(p.freq, HUM_FREQ_RANGE, d.freq);
+                p.harmonics = p.harmonics.clamp(HUM_HARMONICS_RANGE.0 as u8, HUM_HARMONICS_RANGE.1 as u8);
+                p.depth_db = clampf(p.depth_db, NOTCH_DEPTH_RANGE, d.depth_db);
+                p.width_hz = clampf(p.width_hz, HUM_WIDTH_RANGE, d.width_hz);
             }
             FxParams::Adaptive(p) => {
                 p.reduction_db = clampf(p.reduction_db, ADAPT_REDUCTION_RANGE, 12.0);
@@ -603,6 +651,7 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Dehum(p) => format!("{:.1} Hz · {} armónicos · −{:.0} dB", p.freq, p.harmonics, p.depth_db),
             FxParams::Adaptive(p) => format!("Reduce hasta {:.0} dB · Sensibilidad {:.1}", p.reduction_db, p.sensitivity),
             FxParams::Fft(p) => {
                 if p.is_neutral() {
@@ -834,6 +883,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Scientific(_) => true,
                 FxParams::Fft(p) => !p.is_neutral(),
                 FxParams::Adaptive(p) => p.reduction_db > 0.0,
+                FxParams::Dehum(p) => p.depth_db > 0.0,
             }
     })
 }
@@ -865,6 +915,14 @@ pub fn sci_process(p: &SciParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
         for v in x.iter_mut() {
             *v = s.iter().zip(&mut st).fold(*v as f64, |acc, (q, st)| st.tick(q, acc)) as f32;
         }
+    }
+}
+
+pub fn dehum_process(p: &DehumParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    for n in p.notches() {
+        let bq = Biquad::notch(&n, sr);
+        bq.run(l);
+        bq.run(r);
     }
 }
 
@@ -1100,6 +1158,10 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Scientific(p) => {
             sci_process(p, sr, l, r);
+            None
+        }
+        FxParams::Dehum(p) => {
+            dehum_process(p, sr, l, r);
             None
         }
         FxParams::Adaptive(p) => {

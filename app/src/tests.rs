@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -2367,6 +2367,35 @@ mod fx_rack {
         let FxParams::Fft(f) = &pr.fx_slots[i].params else { panic!("es el FFT") };
         assert_eq!(f.points, vec![pt(200.0, 3.0), pt(5_000.0, -60.0)]);
         assert!(call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "points": [[1]]})).is_err());
+    }
+
+    #[test]
+    fn dehummer_quita_la_red_y_sus_armonicos() {
+        let p = fx::DehumParams::default();
+        let gain = |p: &fx::DehumParams, f: f64| {
+            let x = sine(f, 4.0, 0.25);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            fx::dehum_process(p, SR, &mut l, &mut r);
+            assert_eq!(l, r);
+            let skip = (3.0 * SR) as usize;
+            20.0 * (rms(&l[skip..]) / rms(&x[skip..])).log10()
+        };
+        for k in 1..=8 {
+            let f = 60.0 * k as f64;
+            assert!(gain(&p, f) < -38.0, "{f} Hz: {}", gain(&p, f));
+        }
+        // La novena queda (se pidieron 8) y entre armónicos casi no cambia.
+        for f in [90.0, 210.0, 540.0, 1_000.0, 5_000.0] {
+            assert!(gain(&p, f).abs() < 0.4, "{f} Hz: {}", gain(&p, f));
+        }
+        let (reg, _h, _l) = setup();
+        let mut pr = Project::demo();
+        let mut c = AppContext::default();
+        pr.fx_slots.clear();
+        let i = add_to(&reg, &mut pr, &mut c, fx::FxTarget::Master, "dehum");
+        call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "freq": 500, "harmonics": 99, "width_hz": 0})).unwrap();
+        let FxParams::Dehum(d) = &pr.fx_slots[i].params else { panic!("es el DeHummer") };
+        assert_eq!((d.freq, d.harmonics, d.width_hz), (70.0, 32, 0.5));
     }
 
     /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.
