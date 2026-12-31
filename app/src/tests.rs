@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -2271,6 +2271,66 @@ mod fx_rack {
         let FxParams::Graphic(g) = &p.fx_slots[i].params else { panic!("es el gráfico") };
         assert_eq!((g.gains.len(), g.gains[29]), (30, 18.0));
         assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "bands": 12})).is_err());
+    }
+
+    #[test]
+    fn filtro_cientifico_cumple_la_teoria_en_cada_tipo() {
+        use crate::core::scifilter::{self, SciDesign, SciKind, SciParams};
+        let base = SciParams { freq: 1_000.0, freq_hi: 2_000.0, ripple_db: 1.0, atten_db: 60.0, ..SciParams::default() };
+        let db = |p: &SciParams, f: f64| fx::sci_response(p, SR)(f);
+        for design in SciDesign::ALL {
+            for kind in SciKind::ALL {
+                for order in 1..=12u8 {
+                    let p = SciParams { design, kind, order, ..base };
+                    // Estable: cada sección con sus polos dentro del círculo unidad.
+                    for [_, _, _, a1, a2] in scifilter::design(&p, SR) {
+                        assert!(a2.abs() < 1.0 && a1.abs() < 1.0 + a2, "{design:?} {kind:?} {order}");
+                    }
+                    // El borde queda a −3 dB (Butterworth y Bessel) o a −rizado (Chebyshev y elíptico).
+                    let edge = if matches!(design, SciDesign::Butterworth | SciDesign::Bessel) { -3.01 } else { -1.0 };
+                    assert!((db(&p, 1_000.0) - edge).abs() < 0.05, "{design:?} {kind:?} {order}: {}", db(&p, 1_000.0));
+                    if kind.is_band() {
+                        assert!((db(&p, 2_000.0) - edge).abs() < 0.05, "{design:?} {kind:?} {order}: {}", db(&p, 2_000.0));
+                    }
+                    // La banda de paso nunca supera 0 dB.
+                    for f in (1..400).map(|i| 20.0 * 1_000f64.powf(i as f64 / 400.0)) {
+                        assert!(db(&p, f) < 0.01, "{design:?} {kind:?} {order} en {f}: {}", db(&p, f));
+                    }
+                }
+            }
+        }
+        let low = |design, order| SciParams { design, order, kind: SciKind::LowPass, ..base };
+        assert!(db(&low(SciDesign::Butterworth, 8), 2_000.0) < -48.0);
+        assert!(db(&low(SciDesign::Chebyshev, 8), 2_000.0) < -75.0);
+        // Elíptico: toda la banda rechazada queda bajo la atenuación pedida.
+        for f in (0..200).map(|i| 3_000.0 + i as f64 * 100.0) {
+            assert!(db(&low(SciDesign::Elliptic, 6), f) < -59.9, "{f}: {}", db(&low(SciDesign::Elliptic, 6), f));
+        }
+        // Pasa banda y rechazo, en el centro.
+        let band = |kind| SciParams { kind, order: 4, ..base };
+        assert!(db(&band(SciKind::BandPass), 1_416.0).abs() < 0.1);
+        assert!(db(&band(SciKind::BandStop), 1_416.0) < -60.0);
+        // Procesando audio: el pasa altos de orden 12 a 80 Hz quita 40 Hz y deja 1 kHz.
+        let p = SciParams { order: 12, ..SciParams::default() };
+        for (f, lo, hi) in [(40.0, -80.0, -65.0), (1_000.0, -0.1, 0.1)] {
+            let x = sine(f, 3.0, 0.5);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            fx::sci_process(&p, SR, &mut l, &mut r);
+            let skip = (2.0 * SR) as usize;
+            let g = 20.0 * (rms(&l[skip..]) / rms(&x[skip..])).log10();
+            assert!(g > lo && g < hi, "{f} Hz: {g}");
+        }
+        // Operador: tipo y aproximación por nombre, orden recortado.
+        let (reg, _h, _l) = setup();
+        let mut pr = Project::demo();
+        let mut c = AppContext::default();
+        pr.fx_slots.clear();
+        let i = add_to(&reg, &mut pr, &mut c, fx::FxTarget::Master, "sci");
+        call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "mode": "band_stop", "design": "elliptic", "order": 40, "freq": 9000, "freq_hi": 100})).unwrap();
+        let FxParams::Scientific(s) = &pr.fx_slots[i].params else { panic!("es el científico") };
+        assert_eq!((s.kind, s.design, s.order), (SciKind::BandStop, SciDesign::Elliptic, 12));
+        assert!(s.freq_hi > s.freq);
+        assert!(call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "design": "gauss"})).is_err());
     }
 
     /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.

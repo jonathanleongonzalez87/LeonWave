@@ -8,6 +8,7 @@ use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
 use crate::core::context::FxScope;
+use crate::core::scifilter::{self, SciDesign, SciKind, SciParams};
 use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams, NotchParams, GraphicParams};
 use crate::theme;
 
@@ -269,6 +270,7 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Scientific(p) => sci_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Graphic(p) => graphic_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Notch(p) => notch_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, sl, c, s.enabled),
@@ -449,11 +451,10 @@ fn freq_x(rect: egui::Rect, f: f64) -> f32 {
 }
 
 /// Curva de respuesta del EQ (±18 dB) con las frecuencias de cada banda marcadas.
-fn eq_curve(ui: &mut egui::Ui, enabled: bool, response: impl Fn(f64, f64) -> f64, dots: impl Iterator<Item = (f64, f64)>) {
+fn eq_curve(ui: &mut egui::Ui, (lo, hi): (f32, f32), enabled: bool, response: impl Fn(f64, f64) -> f64, dots: impl Iterator<Item = (f64, f64)>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 90.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(6), theme::GRAPHITE900);
-    let (lo, hi) = fx::EQ_GAIN_RANGE;
     let y_of = |db: f64| rect.bottom() - ((db as f32 - lo) / (hi - lo)).clamp(0.0, 1.0) * rect.height();
     for f in [100.0, 1_000.0, 10_000.0] {
         let x = freq_x(rect, f);
@@ -481,7 +482,7 @@ fn eq_curve(ui: &mut egui::Ui, enabled: bool, response: impl Fn(f64, f64) -> f64
 
 fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enabled: bool) {
     let dots = eq.bands.iter().filter(|b| b.on).map(|b| (b.freq as f64, if b.kind.has_gain() { b.gain_db as f64 } else { 0.0 }));
-    eq_curve(ui, enabled, |f, sr| eq.response_db(f, sr), dots);
+    eq_curve(ui, fx::EQ_GAIN_RANGE, enabled, |f, sr| eq.response_db(f, sr), dots);
     ui.add_space(4.0);
     egui::Grid::new(("eq-bands", cx.area_id, slot)).num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
         for h in ["", "", "Hz", "dB", "Q"] {
@@ -532,7 +533,7 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enable
 }
 
 fn graphic_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &GraphicParams, enabled: bool) {
-    eq_curve(ui, enabled, |f, sr| p.response_db(f, sr), std::iter::empty());
+    eq_curve(ui, fx::EQ_GAIN_RANGE, enabled, |f, sr| p.response_db(f, sr), std::iter::empty());
     ui.horizontal(|ui| {
         ui.label(RichText::new("Bandas").size(10.5).color(theme::GRAY300));
         for n in fx::GRAPHIC_SIZES {
@@ -563,6 +564,37 @@ fn graphic_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &GraphicParam
             }
         });
     });
+}
+
+fn sci_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &SciParams, enabled: bool) {
+    let response = fx::sci_response(p, crate::core::project::SESSION_RATE as f64);
+    eq_curve(ui, (-96.0, 6.0), enabled, |f, _| response(f), std::iter::empty());
+    ui.horizontal_wrapped(|ui| {
+        for k in SciKind::ALL {
+            if ui.selectable_label(p.kind == k, k.label()).clicked() && p.kind != k {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"mode": k.key()})));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for d in SciDesign::ALL {
+            if ui.selectable_label(p.design == d, d.label()).clicked() && p.design != d {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"design": d.key()})));
+            }
+        }
+    });
+    let mut rows: Vec<ParamRow> = vec![(if p.kind.is_band() { "Desde" } else { "Corte" }, "freq", p.freq, fx::EQ_FREQ_RANGE, " Hz", true)];
+    if p.kind.is_band() {
+        rows.push(("Hasta", "freq_hi", p.freq_hi, fx::EQ_FREQ_RANGE, " Hz", true));
+    }
+    rows.push(("Orden", "order", p.order as f32, scifilter::SCI_ORDER_RANGE, "", false));
+    if matches!(p.design, SciDesign::Chebyshev | SciDesign::Elliptic) {
+        rows.push(("Rizado", "ripple_db", p.ripple_db, scifilter::SCI_RIPPLE_RANGE, " dB", true));
+    }
+    if p.design == SciDesign::Elliptic {
+        rows.push(("Atenuación", "atten_db", p.atten_db, scifilter::SCI_ATTEN_RANGE, " dB", false));
+    }
+    param_rows(ui, cx, slot, &rows);
 }
 
 /// Curva de las muescas (0 a −60 dB). Las frecuencias centrales se muestrean aparte: son tan

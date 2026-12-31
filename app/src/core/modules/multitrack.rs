@@ -628,6 +628,9 @@ impl Addon for MultitrackModule {
         // Puerta: {"slot", "mode"? ("gate" | "expander"), "threshold_db"?, "hysteresis_db"?, "range_db"?,
         //          "ratio"?, "attack_ms"?, "release_ms"?, "hold_ms"?}.
         // EQ gráfico: {"slot", "bands" (10 | 20 | 30: empieza plano)} o {"slot", "band", "gain_db"}.
+        // Filtro científico: {"slot", "mode"? ("low_pass" | "high_pass" | "band_pass" | "band_stop"),
+        //          "design"? ("butterworth" | "chebyshev" | "bessel" | "elliptic"), "freq"?, "freq_hi"?,
+        //          "order"?, "ripple_db"?, "atten_db"?}.
         // Rechazo de banda: {"slot", "hum"? (Hz: pone la fundamental y sus armónicos)} o
         //          {"slot", "band", "on"?, "freq"?, "q"?, "depth_db"?}.
         // De-esser: {"slot", "mode"? ("split" | "wide"), "freq"?, "threshold_db"?, "ratio"?, "range_db"?,
@@ -668,6 +671,23 @@ impl Addon for MultitrackModule {
                         let g = p.gains.get_mut(bi).ok_or("banda inexistente")?;
                         if let Some(v) = num("gain_db") {
                             *g = v;
+                        }
+                    }
+                }
+                FxParams::Scientific(p) => {
+                    use crate::core::scifilter::{SciDesign, SciKind};
+                    if let Some(m) = s(a, "mode") {
+                        p.kind = SciKind::ALL.into_iter().find(|k| k.key() == m).ok_or_else(|| format!("tipo de filtro desconocido: {m}"))?;
+                    }
+                    if let Some(m) = s(a, "design") {
+                        p.design = SciDesign::ALL.into_iter().find(|d| d.key() == m).ok_or_else(|| format!("aproximación desconocida: {m}"))?;
+                    }
+                    if let Some(v) = num("order") {
+                        p.order = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    for (k, dst) in [("freq", &mut p.freq), ("freq_hi", &mut p.freq_hi), ("ripple_db", &mut p.ripple_db), ("atten_db", &mut p.atten_db)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
                         }
                     }
                 }
