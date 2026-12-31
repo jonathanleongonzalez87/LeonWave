@@ -92,6 +92,9 @@ pub struct AppContext {
     pub src: HashMap<u32, SrcInfo>,
     /// Última medición de loudness (material medido, resultado) y objetivo elegido.
     pub loudness: Option<(String, super::loudness::Loudness)>,
+    /// Huella de ruido capturada (no se guarda en la sesión) y cuánto reducir (dB).
+    pub noise_print: Option<super::denoise::NoisePrint>,
+    pub noise_db: f32,
     pub loudness_preset: usize,
     /// Lo que midió la cadena del bastidor en el último buffer de reproducción (y su frecuencia).
     pub fx_report: Option<(std::sync::Arc<super::fx::FxReport>, f64)>,
@@ -200,6 +203,8 @@ impl Default for AppContext {
             saved: HashMap::new(),
             src: HashMap::new(),
             loudness: None,
+            noise_print: None,
+            noise_db: 12.0,
             loudness_preset: 0,
             fx_report: None,
             fx_scope: FxScope::Auto,

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
+use crate::core::denoise;
 use crate::core::dsp;
 use crate::core::loudness;
 use crate::core::project::{AudioFile, Marker, PALETTE};
@@ -132,6 +133,49 @@ impl Addon for WaveModule {
             let aviso = if after_others { " · atención: no era el primero de la pila, así que puede sonar distinto de lo que se oía" } else { "" };
             Ok(format!("{} aplicado a {} y quitado del bastidor{aviso}", slot.name, where_(has)))
         }).category("Efectos").desc("Escribe un efecto del bastidor en el archivo (selección o todo) y lo quita de la pila."))?;
+
+        r.operator(op("noise_capture", "Capturar huella de ruido", |cx, a| {
+            let (file, s0, e0, has) = target(cx, a)?;
+            if !has {
+                return Err("Selecciona un trozo que solo tenga ruido".into());
+            }
+            let print = denoise::capture(&file.l[s0..e0], &file.r[s0..e0], file.sample_rate)?;
+            cx.ctx.noise_print = Some(print);
+            Ok("Huella de ruido capturada: elige qué limpiar y usa «Reducir ruido»".into())
+        }).category("Efectos").desc("Mide el ruido de la selección, para reducirlo después. No modifica el audio."))?;
+
+        r.operator(op("noise_reduce", "Reducir ruido (huella)", |cx, a| {
+            let print = cx.ctx.noise_print.clone().ok_or("primero captura la huella en un trozo que solo tenga ruido")?;
+            let db = f(a, "reduction_db").unwrap_or(cx.ctx.noise_db as f64);
+            let sens = f(a, "sensitivity").unwrap_or(2.0);
+            let (file, s0, e0, has) = target(cx, a)?;
+            if print.sample_rate != file.sample_rate {
+                return Err("la huella es de un archivo con otra frecuencia de muestreo: captúrala de nuevo".into());
+            }
+            if e0 <= s0 {
+                return Err("No hay audio que procesar".into());
+            }
+            // Se analiza con audio a los lados y en los bordes de la selección se funde, sin clic.
+            let (a0, a1) = (s0.saturating_sub(denoise::FRAME * 4), (e0 + denoise::FRAME).min(file.l.len()));
+            let (mut l, mut r) = (file.l[a0..a1].to_vec(), file.r[a0..a1].to_vec());
+            denoise::reduce(&print, db, sens, &mut l, &mut r);
+            let fade = (file.sample_rate as usize / 100).min((e0 - s0) / 2);
+            let total = file.l.len();
+            let (fl, fr) = file.channels_mut();
+            for i in s0..e0 {
+                let mut k = 1.0f32;
+                if s0 > 0 && i - s0 < fade {
+                    k = (i - s0) as f32 / fade as f32;
+                }
+                if e0 < total && e0 - i <= fade {
+                    k = k.min((e0 - i) as f32 / fade as f32);
+                }
+                fl[i] += (l[i - a0] - fl[i]) * k;
+                fr[i] += (r[i - a0] - fr[i]) * k;
+            }
+            file.relink_mono();
+            Ok(format!("Ruido reducido hasta {db:.0} dB en {}", where_(has)))
+        }).category("Efectos").desc("Atenúa lo que no sobresale de la huella de ruido capturada."))?;
 
         r.operator(op("amplify", "Amplificar", |cx, a| {
             let db = f(a, "gain_db").unwrap_or(3.0);
