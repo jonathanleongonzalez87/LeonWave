@@ -354,7 +354,7 @@ impl Editor for EffectsEditor {
                 }
                 if destructive {
                     ui.add_space(4.0);
-                    theme::section(ui, "Reducción de ruido");
+                    theme::section(ui, "Restauración");
                     card(ui, |ui| {
                         let captured = cx.ctx.noise_print.is_some();
                         let txt = if captured { "Huella capturada. Selecciona qué limpiar (o nada: todo el archivo)." } else { "1. Selecciona un trozo que solo tenga ruido y captura su huella." };
@@ -371,6 +371,9 @@ impl Editor for EffectsEditor {
                                 }
                             });
                         });
+                        if quick(ui, "Quitar clics", "Selección o todo el archivo", ui.available_width()).clicked() {
+                            cx.invoke("core.wave.declick", json!({}));
+                        }
                     });
                 }
                 ui.add_space(4.0);

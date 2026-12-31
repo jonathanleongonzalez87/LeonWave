@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod context;
 pub mod dsp;
 pub mod events;
+pub mod declick;
 pub mod denoise;
 pub mod fftfilter;
 pub mod fx;

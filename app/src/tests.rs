@@ -4339,3 +4339,46 @@ mod reduccion_de_ruido {
         assert_ne!(f.l[a..b], before[a..b]);
     }
 }
+
+#[cfg(test)]
+mod eliminacion_de_clics {
+    use crate::core::declick;
+
+    fn clean(n: usize) -> Vec<f32> {
+        let mut x = 3u32;
+        (0..n).map(|i| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let t = i as f64 / 48_000.0;
+            let tono = 0.3 * (std::f64::consts::TAU * 220.0 * t).sin() + 0.15 * (std::f64::consts::TAU * 1_500.0 * t).sin();
+            tono as f32 + ((x >> 8) as f32 / 8_388_608.0 - 1.0) * 0.002
+        }).collect()
+    }
+
+    #[test]
+    fn repara_los_clics_y_no_toca_el_resto() {
+        let good = clean(48_000);
+        let mut x = good.clone();
+        assert_eq!(declick::process(&mut x, 1.0), 0, "en audio sano no hay clics");
+        assert_eq!(x, good);
+        // Un pico de una muestra, un chasquido de 20 y otro pegado al límite de un tramo.
+        let clicks = [(5_000usize, 1usize), (20_000, 20), (2_047 * 8, 3)];
+        for &(at, len) in &clicks {
+            for i in at..at + len {
+                x[i] += if i % 2 == 0 { 0.7 } else { -0.6 };
+            }
+        }
+        let dirty = x.clone();
+        assert_eq!(declick::process(&mut x, 1.0), clicks.len());
+        for i in 0..x.len() {
+            let near = clicks.iter().any(|&(at, len)| i + 8 >= at && i < at + len + 8);
+            if near {
+                assert!((x[i] - good[i]).abs() < 0.03, "muestra {i}: {} (limpia {})", x[i], good[i]);
+            } else {
+                assert_eq!(x[i], dirty[i], "muestra {i} no era parte de un clic");
+            }
+        }
+        // Silencio y archivos cortísimos no rompen nada.
+        assert_eq!(declick::process(&mut vec![0.0; 5_000], 1.0), 0);
+        assert_eq!(declick::process(&mut vec![0.5; 10], 1.0), 0);
+    }
+}
