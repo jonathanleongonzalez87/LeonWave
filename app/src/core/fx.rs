@@ -1,5 +1,5 @@
 //! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser,
-//! limitador, rechazo de banda y ecualizador gráfico.
+//! limitador, rechazo de banda, ecualizador gráfico y filtro científico (`scifilter`).
 //!
 //! El bastidor es una pila (como los modificadores de Blender): empieza vacía, se le agregan efectos
 //! y se procesan en orden sobre la mezcla ya hecha (después de las pistas y antes del fader master),
@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::project::FxSlot;
+use super::scifilter::{self, SciParams, SCI_ATTEN_RANGE, SCI_ORDER_RANGE, SCI_RIPPLE_RANGE};
 
 /// Tipo de banda del EQ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +381,8 @@ pub enum FxParams {
     Notch(NotchParams),
     /// Ecualizador gráfico.
     Graphic(GraphicParams),
+    /// Filtro científico (orden alto).
+    Scientific(SciParams),
 }
 
 
@@ -402,6 +405,7 @@ impl FxParams {
             "limiter" => FxParams::Limiter(LimiterParams::default()),
             "notch" => FxParams::Notch(NotchParams::default()),
             "geq" => FxParams::Graphic(GraphicParams::default()),
+            "sci" => FxParams::Scientific(SciParams::default()),
             _ => return None,
         })
     }
@@ -415,6 +419,7 @@ impl FxParams {
             FxParams::Limiter(_) => "limiter",
             FxParams::Notch(_) => "notch",
             FxParams::Graphic(_) => "geq",
+            FxParams::Scientific(_) => "sci",
         }
     }
     /// Nombre del efecto en la lista.
@@ -490,6 +495,18 @@ impl FxParams {
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
+            FxParams::Scientific(p) => {
+                let d = SciParams::default();
+                p.freq = clampf(p.freq, EQ_FREQ_RANGE, d.freq);
+                p.freq_hi = clampf(p.freq_hi, EQ_FREQ_RANGE, d.freq_hi);
+                if p.kind.is_band() {
+                    p.freq = p.freq.min(EQ_FREQ_RANGE.1 / 1.05);
+                    p.freq_hi = p.freq_hi.max(p.freq * 1.05);
+                }
+                p.order = p.order.clamp(SCI_ORDER_RANGE.0 as u8, SCI_ORDER_RANGE.1 as u8);
+                p.ripple_db = clampf(p.ripple_db, SCI_RIPPLE_RANGE, d.ripple_db);
+                p.atten_db = clampf(p.atten_db, SCI_ATTEN_RANGE, d.atten_db);
+            }
             FxParams::Graphic(p) => {
                 if !GRAPHIC_SIZES.contains(&p.gains.len()) {
                     p.gains = GraphicParams::default().gains;
@@ -547,6 +564,10 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Scientific(p) => {
+                let f = if p.kind.is_band() { format!("{:.0}–{:.0} Hz", p.freq, p.freq_hi) } else { format!("{:.0} Hz", p.freq) };
+                format!("{} {} · {f} · orden {}", p.kind.label(), p.design.label(), p.order)
+            }
             FxParams::Graphic(p) => match p.active().count() {
                 0 => format!("{} bandas · plano (sin cambios)", p.gains.len()),
                 n => format!("{} bandas · {n} ajustadas", p.gains.len()),
@@ -763,6 +784,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Deesser(d) => d.range_db > 0.0,
                 FxParams::Notch(p) => p.active().next().is_some(),
                 FxParams::Graphic(p) => p.active().next().is_some(),
+                FxParams::Scientific(_) => true,
             }
     })
 }
@@ -772,6 +794,28 @@ pub fn notch_process(p: &NotchParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
         let bq = Biquad::notch(n, sr);
         bq.run(l);
         bq.run(r);
+    }
+}
+
+fn sci_sections(p: &SciParams, sr: f64) -> impl Iterator<Item = Biquad> {
+    scifilter::design(p, sr).into_iter().map(|[b0, b1, b2, a1, a2]| Biquad { b0, b1, b2, a1, a2 })
+}
+
+/// Respuesta en frecuencia del filtro científico (dB). Diseña una vez y sirve para muchos puntos:
+/// la curva pide cientos por cuadro.
+pub fn sci_response(p: &SciParams, sr: f64) -> impl Fn(f64) -> f64 {
+    let s: Vec<Biquad> = sci_sections(p, sr).collect();
+    move |f| s.iter().map(|q| q.response_db(f, sr)).sum()
+}
+
+pub fn sci_process(p: &SciParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    // En una sola pasada y en f64: redondear entre secciones ensucia los órdenes altos.
+    let s: Vec<Biquad> = sci_sections(p, sr).collect();
+    for x in [l, r] {
+        let mut st = vec![BqState::default(); s.len()];
+        for v in x.iter_mut() {
+            *v = s.iter().zip(&mut st).fold(*v as f64, |acc, (q, st)| st.tick(q, acc)) as f32;
+        }
     }
 }
 
@@ -1003,6 +1047,10 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Graphic(p) => {
             graphic_process(p, sr, l, r);
+            None
+        }
+        FxParams::Scientific(p) => {
+            sci_process(p, sr, l, r);
             None
         }
     }
