@@ -4417,6 +4417,38 @@ mod reduccion_de_ruido {
     }
 
     #[test]
+    fn la_restauracion_automatica_quita_clics_y_ruido_solo_en_la_seleccion() {
+        use super::{call, setup};
+        use crate::core::{context::AppContext, project::Project};
+        use serde_json::json;
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        let id = c.active_file;
+        // Ruido parejo y, encima, un clic cada décima de segundo entre 3 y 4 s.
+        let f = p.file_mut(id).unwrap();
+        let sr = f.sample_rate as usize;
+        let mut x = noise(sr * 6, 3);
+        for k in 0..10 {
+            x[sr * 3 + k * sr / 10 + 100] += 0.8;
+        }
+        let (fl, fr) = f.channels_mut();
+        *fl = x.clone().into();
+        *fr = x.clone().into();
+        f.relink_mono();
+        call(&reg, &mut p, &mut c, "core.wave.restore", json!({"start": 2.0, "end": 5.0, "reduction_db": 20.0})).unwrap();
+        let f = p.file_mut(id).unwrap();
+        assert_eq!(f.l[..sr * 2], x[..sr * 2]);
+        assert_eq!(f.l[sr * 5..], x[sr * 5..]);
+        for k in 0..10 {
+            let at = sr * 3 + k * sr / 10 + 100;
+            assert!(f.l[at].abs() < 0.2, "queda el clic {k}: {}", f.l[at]);
+        }
+        let removed = db(&x[sr * 4..sr * 5 - 1_000], &f.l[sr * 4..sr * 5 - 1_000]);
+        assert!(removed > 10.0, "quitado {removed} dB");
+    }
+
+    #[test]
     fn el_proceso_solo_toca_la_seleccion() {
         use super::{call, setup};
         use crate::core::{context::AppContext, project::Project};

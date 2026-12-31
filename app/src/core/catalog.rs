@@ -107,7 +107,7 @@ const fn pr(key: &'static str, name: &'static str, category: Category, desc: &'s
 
 /// Todo el catálogo del núcleo. Los addons suman procesos registrando operadores con la categoría
 /// por nombre (ver `Category::from_label`).
-pub const ENTRIES: [Entry; 24] = [
+pub const ENTRIES: [Entry; 25] = [
     // Amplitud y compresión
     fx("gate", "Puerta de Ruido", Category::Amplitude, "Puerta o expansor: baja lo que queda bajo el umbral"),
     fx("comp", "Compresor", Category::Amplitude, "Compresor de una banda con rodilla y compensación"),
@@ -134,6 +134,7 @@ pub const ENTRIES: [Entry; 24] = [
     pr("core.wave.noise_reduce", "Reducir ruido (huella)", Category::Restoration, "Resta el ruido capturado"),
     pr("core.wave.dehiss", "Reducir siseo", Category::Restoration, "Ruido de cinta o de micrófono"),
     pr("core.wave.declick", "Quitar clics", Category::Restoration, "Repara clics y chasquidos"),
+    pr("core.wave.restore", "Restauración automática", Category::Restoration, "Clics, crepitaciones y ruido en un solo paso"),
     // Tiempo y tono
     pr("core.wave.reverse", "Invertir en el tiempo", Category::TimePitch, "Reproduce al revés"),
 ];

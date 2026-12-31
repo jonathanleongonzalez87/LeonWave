@@ -224,6 +224,34 @@ impl Addon for WaveModule {
             Ok(format!("Clics reparados en {}: {n}", where_(has)))
         }).category("Efectos").desc("Detecta clics y chasquidos y reconstruye solo esas muestras."))?;
 
+        r.operator(op("restore", "Restauración automática", |cx, a| {
+            let db = f(a, "reduction_db").unwrap_or(cx.ctx.noise_db as f64);
+            let print = cx.ctx.noise_print.clone();
+            let (file, s0, e0, has) = target(cx, a)?;
+            if e0 <= s0 {
+                return Err("No hay audio que procesar".into());
+            }
+            let sr = file.sample_rate as f64;
+            // Con audio a los lados: el estimador de ruido llega asentado y los bordes se reparan.
+            let pre = ((denoise::ADAPT_WINDOW_S + 0.5) * sr) as usize;
+            let (a0, a1) = (s0.saturating_sub(pre), (e0 + denoise::FRAME).min(file.l.len()));
+            let (mut l, mut r) = (file.l[a0..a1].to_vec(), file.r[a0..a1].to_vec());
+            // Primero los clics; la segunda pasada, más sensible, recoge la crepitación que tapaban.
+            // El ruido va al final, para que los impulsos no ensucien su estimación.
+            let mut clicks = 0;
+            for sens in [1.0, 1.5] {
+                clicks += declick::process(&mut l, sens).max(declick::process(&mut r, sens));
+            }
+            match print.filter(|p| p.sample_rate == file.sample_rate) {
+                Some(p) => denoise::reduce(&p, db, 2.0, &mut l, &mut r),
+                None => denoise::adaptive(db, 1.0, sr, &mut l, &mut r),
+            }
+            let fade = (file.sample_rate as usize / 100).min((e0 - s0) / 2);
+            let total = file.l.len();
+            write_faded(file, (s0, e0, total, fade), a0, &l, &r);
+            Ok(format!("Restaurado {}: {clicks} clics reparados y ruido reducido hasta {db:.0} dB", where_(has)))
+        }).category("Efectos").desc("Quita clics, crepitaciones y ruido de una vez. Usa la huella si la capturaste."))?;
+
         r.operator(op("amplify", "Amplificar", |cx, a| {
             let db = f(a, "gain_db").unwrap_or(3.0);
             let (file, s0, e0, has) = target(cx, a)?;

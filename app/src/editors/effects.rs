@@ -389,6 +389,10 @@ impl Editor for EffectsEditor {
                                 cx.invoke("core.wave.declick", json!({}));
                             }
                         });
+                        let w = ui.available_width();
+                        if quick(ui, "Restauración automática", "Clics, crepitaciones y ruido", w).clicked() {
+                            cx.invoke("core.wave.restore", json!({}));
+                        }
                     });
                 }
                 ui.add_space(4.0);
