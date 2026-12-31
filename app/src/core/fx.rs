@@ -451,8 +451,52 @@ pub fn echo_process(p: &EchoParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
 pub fn tail_secs(slots: &[FxSlot]) -> f64 {
     slots.iter().filter(|s| s.enabled).map(|s| match &s.params {
         FxParams::Echo(p) => p.tail_secs(),
+        FxParams::Delay(p) => p.tail_secs(),
         _ => 0.0,
     }).sum::<f64>().min(MAX_TAIL_S)
+}
+
+/// Retardo: un número exacto de repeticiones, fijado en milisegundos o a una figura del tempo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DelayParams {
+    pub time_ms: f32,
+    pub repeats: u8,
+    /// Nivel de cada repetición frente a la anterior (0–1).
+    pub decay: f32,
+    /// Nivel de la primera repetición frente al sonido directo (0–1).
+    pub mix: f32,
+}
+
+pub const DELAY_REPEATS_RANGE: (f32, f32) = (1.0, 16.0);
+
+impl Default for DelayParams {
+    fn default() -> Self {
+        DelayParams { time_ms: 500.0, repeats: 3, decay: 0.6, mix: 0.4 }
+    }
+}
+
+impl DelayParams {
+    pub fn tail_secs(&self) -> f64 {
+        if self.mix <= 0.0 {
+            return 0.0;
+        }
+        (self.time_ms as f64 / 1000.0 * self.repeats as f64).min(MAX_TAIL_S)
+    }
+}
+
+pub fn delay_process(p: &DelayParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let d = ((p.time_ms as f64 / 1000.0 * sr).round() as usize).max(1);
+    for x in [l, r] {
+        // De atrás hacia adelante: cada muestra lee las anteriores todavía sin tocar.
+        for i in (d..x.len()).rev() {
+            let (mut sum, mut g) = (0.0f32, p.mix);
+            for k in 1..=(p.repeats as usize).min(i / d) {
+                sum += x[i - k * d] * g;
+                g *= p.decay;
+            }
+            x[i] += sum;
+        }
+    }
 }
 
 /// DeHummer: muescas del mismo ancho en la frecuencia de red y sus armónicos.
@@ -520,6 +564,8 @@ pub enum FxParams {
     Dereverb(DereverbParams),
     /// Repeticiones que se apagan.
     Echo(EchoParams),
+    /// Repeticiones contadas, por tiempo o tempo.
+    Delay(DelayParams),
 }
 
 
@@ -548,6 +594,7 @@ impl FxParams {
             "dehum" => FxParams::Dehum(DehumParams::default()),
             "dereverb" => FxParams::Dereverb(DereverbParams::default()),
             "echo" => FxParams::Echo(EchoParams::default()),
+            "delay" => FxParams::Delay(DelayParams::default()),
             _ => return None,
         })
     }
@@ -567,6 +614,7 @@ impl FxParams {
             FxParams::Dehum(_) => "dehum",
             FxParams::Dereverb(_) => "dereverb",
             FxParams::Echo(_) => "echo",
+            FxParams::Delay(_) => "delay",
         }
     }
     /// Nombre del efecto en la lista.
@@ -648,6 +696,13 @@ impl FxParams {
                 p.harmonics = p.harmonics.clamp(HUM_HARMONICS_RANGE.0 as u8, HUM_HARMONICS_RANGE.1 as u8);
                 p.depth_db = clampf(p.depth_db, NOTCH_DEPTH_RANGE, d.depth_db);
                 p.width_hz = clampf(p.width_hz, HUM_WIDTH_RANGE, d.width_hz);
+            }
+            FxParams::Delay(p) => {
+                let d = DelayParams::default();
+                p.time_ms = clampf(p.time_ms, ECHO_TIME_RANGE, d.time_ms);
+                p.repeats = p.repeats.clamp(DELAY_REPEATS_RANGE.0 as u8, DELAY_REPEATS_RANGE.1 as u8);
+                p.decay = clampf(p.decay, ECHO_MIX_RANGE, d.decay);
+                p.mix = clampf(p.mix, ECHO_MIX_RANGE, d.mix);
             }
             FxParams::Echo(p) => {
                 let d = EchoParams::default();
@@ -742,6 +797,7 @@ impl FxParams {
                 d.range_db
             ),
             FxParams::Dehum(p) => format!("{:.1} Hz · {} armónicos · −{:.0} dB", p.freq, p.harmonics, p.depth_db),
+            FxParams::Delay(p) => format!("{:.0} ms × {} · Nivel {:.0} %", p.time_ms, p.repeats, p.mix * 100.0),
             FxParams::Echo(p) => format!("{:.0} ms · Repite {:.0} % · Nivel {:.0} %", p.time_ms, p.feedback * 100.0, p.mix * 100.0),
             FxParams::Dereverb(p) => format!("Cola de {:.1} s · Reduce hasta {:.0} dB", p.t60_s, p.reduction_db),
             FxParams::Adaptive(p) => format!("Reduce hasta {:.0} dB · Sensibilidad {:.1}", p.reduction_db, p.sensitivity),
@@ -977,6 +1033,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Adaptive(p) => p.reduction_db > 0.0,
                 FxParams::Dereverb(p) => p.reduction_db > 0.0,
                 FxParams::Echo(p) => p.mix > 0.0,
+                FxParams::Delay(p) => p.mix > 0.0,
                 FxParams::Dehum(p) => p.depth_db > 0.0,
             }
     })
@@ -1256,6 +1313,12 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Dehum(p) => {
             dehum_process(p, sr, l, r);
+            None
+        }
+        FxParams::Delay(p) => {
+            if p.mix > 0.0 {
+                delay_process(p, sr, l, r);
+            }
             None
         }
         FxParams::Echo(p) => {

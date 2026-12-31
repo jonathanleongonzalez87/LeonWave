@@ -107,13 +107,14 @@ const fn pr(key: &'static str, name: &'static str, category: Category, desc: &'s
 
 /// Todo el catálogo del núcleo. Los addons suman procesos registrando operadores con la categoría
 /// por nombre (ver `Category::from_label`).
-pub const ENTRIES: [Entry; 26] = [
+pub const ENTRIES: [Entry; 27] = [
     // Amplitud y compresión
     fx("gate", "Puerta de Ruido", Category::Amplitude, "Puerta o expansor: baja lo que queda bajo el umbral"),
     fx("comp", "Compresor", Category::Amplitude, "Compresor de una banda con rodilla y compensación"),
     fx("deesser", "De-esser", Category::Amplitude, "Reduce las sibilancias («s», «t»)"),
     fx("limiter", "Limitador", Category::Amplitude, "Limitador con lookahead: nada pasa del techo"),
     fx("echo", "Eco", Category::Delay, "Repeticiones que se van apagando"),
+    fx("delay", "Retardo", Category::Delay, "Repeticiones por tiempo o por tempo de la sesión"),
     pr("core.wave.amplify", "Amplificar", Category::Amplitude, "Ganancia constante (+3 dB)"),
     pr("core.wave.normalize", "Normalizar", Category::Amplitude, "Lleva el pico a −1.0 dBFS"),
     pr("core.wave.loudness_normalize", "Normalizar a LUFS", Category::Amplitude, "Lleva el loudness integrado al objetivo del preset"),
