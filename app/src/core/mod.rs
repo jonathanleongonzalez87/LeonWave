@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod context;
 pub mod dsp;
 pub mod events;
+pub mod fftfilter;
 pub mod fx;
 pub mod history;
 pub mod loudness;

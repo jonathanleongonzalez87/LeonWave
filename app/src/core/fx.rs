@@ -1,5 +1,6 @@
 //! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser,
-//! limitador, rechazo de banda, ecualizador gráfico y filtro científico (`scifilter`).
+//! limitador, rechazo de banda, ecualizador gráfico filtro científico (`scifilter`) y filtro
+//! FFT (`fftfilter`).
 //!
 //! El bastidor es una pila (como los modificadores de Blender): empieza vacía, se le agregan efectos
 //! y se procesan en orden sobre la mezcla ya hecha (después de las pistas y antes del fader master),
@@ -21,6 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::fftfilter::{self, FftParams, FFT_DB_RANGE, FFT_MAX_POINTS};
 use super::project::FxSlot;
 use super::scifilter::{self, SciParams, SCI_ATTEN_RANGE, SCI_ORDER_RANGE, SCI_RIPPLE_RANGE};
 
@@ -383,6 +385,8 @@ pub enum FxParams {
     Graphic(GraphicParams),
     /// Filtro científico (orden alto).
     Scientific(SciParams),
+    /// Filtro FFT (curva dibujada).
+    Fft(FftParams),
 }
 
 
@@ -406,6 +410,7 @@ impl FxParams {
             "notch" => FxParams::Notch(NotchParams::default()),
             "geq" => FxParams::Graphic(GraphicParams::default()),
             "sci" => FxParams::Scientific(SciParams::default()),
+            "fft" => FxParams::Fft(FftParams::default()),
             _ => return None,
         })
     }
@@ -420,6 +425,7 @@ impl FxParams {
             FxParams::Notch(_) => "notch",
             FxParams::Graphic(_) => "geq",
             FxParams::Scientific(_) => "sci",
+            FxParams::Fft(_) => "fft",
         }
     }
     /// Nombre del efecto en la lista.
@@ -495,6 +501,14 @@ impl FxParams {
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
+            FxParams::Fft(p) => {
+                for x in &mut p.points {
+                    x.freq = clampf(x.freq, EQ_FREQ_RANGE, 1_000.0);
+                    x.db = clampf(x.db, FFT_DB_RANGE, 0.0);
+                }
+                p.points.sort_by(|a, b| a.freq.total_cmp(&b.freq));
+                p.points.truncate(FFT_MAX_POINTS);
+            }
             FxParams::Scientific(p) => {
                 let d = SciParams::default();
                 p.freq = clampf(p.freq, EQ_FREQ_RANGE, d.freq);
@@ -564,6 +578,13 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Fft(p) => {
+                if p.is_neutral() {
+                    format!("Curva plana ({} puntos)", p.points.len())
+                } else {
+                    format!("Curva de {} puntos", p.points.len())
+                }
+            }
             FxParams::Scientific(p) => {
                 let f = if p.kind.is_band() { format!("{:.0}–{:.0} Hz", p.freq, p.freq_hi) } else { format!("{:.0} Hz", p.freq) };
                 format!("{} {} · {f} · orden {}", p.kind.label(), p.design.label(), p.order)
@@ -785,6 +806,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Notch(p) => p.active().next().is_some(),
                 FxParams::Graphic(p) => p.active().next().is_some(),
                 FxParams::Scientific(_) => true,
+                FxParams::Fft(p) => !p.is_neutral(),
             }
     })
 }
@@ -1051,6 +1073,12 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Scientific(p) => {
             sci_process(p, sr, l, r);
+            None
+        }
+        FxParams::Fft(p) => {
+            if !p.is_neutral() {
+                fftfilter::process(p, sr, l, r);
+            }
             None
         }
     }
