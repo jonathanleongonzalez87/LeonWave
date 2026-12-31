@@ -276,6 +276,10 @@ impl Editor for EffectsEditor {
                                     ui.label(RichText::new("Para diálogo: lo que suena parejo más de un segundo y medio se toma por ruido.").size(10.0).color(theme::GRAY300));
                                     param_rows(ui, cx, sl, &[("Reducir", "reduction_db", p.reduction_db, fx::ADAPT_REDUCTION_RANGE, " dB", false), ("Sensibilidad", "sensitivity", p.sensitivity, fx::ADAPT_SENSITIVITY_RANGE, "", false)]);
                                 }
+                                FxParams::Dereverb(p) => {
+                                    ui.label(RichText::new("Ajusta «Cola» a lo que dura el eco de la sala.").size(10.0).color(theme::GRAY300));
+                                    param_rows(ui, cx, sl, &[("Cola", "t60_s", p.t60_s, fx::DEREVERB_T60_RANGE, " s", false), ("Reducir", "reduction_db", p.reduction_db, fx::DEREVERB_REDUCTION_RANGE, " dB", false)]);
+                                }
                                 FxParams::Fft(p) => fft_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Scientific(p) => sci_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Graphic(p) => graphic_ui(ui, cx, sl, p, s.enabled),

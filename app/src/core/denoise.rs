@@ -149,15 +149,58 @@ fn track(reduction_db: f64, sensitivity: f64, from_hz: f64, sr: f64, l: &mut [f3
     });
 }
 
-/// El motor común: `noise` recibe la potencia de cada ventana y escribe el ruido que hay que quitar.
-fn suppress(reduction_db: f64, l: &mut [f32], r: &mut [f32], mut noise: impl FnMut(&[f64], &mut [f64])) {
-    let n = l.len().min(r.len());
-    let (w, tw) = (window(), twiddles(FRAME));
+/// Separación entre el sonido y la parte de él que se toma como su cola (s).
+const LATE_S: f64 = 0.05;
+
+/// Reducción de reverberación (método de Lebart): la cola de la sala cae a un ritmo conocido (`t60`,
+/// lo que tarda en bajar 60 dB), así que lo que sonó hace `LATE_S` predice cuánto queda ahora, y eso
+/// se resta. No necesita huella. Quita la cola tardía, no las primeras reflexiones.
+pub fn dereverb(t60: f64, reduction_db: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let delay = ((LATE_S * sr / HOP as f64).round() as usize).max(1);
+    let decay = (-6.0 * std::f64::consts::LN_10 * (delay * HOP) as f64 / sr / t60.max(0.1)).exp();
     let floor = 10f64.powf(-reduction_db.clamp(0.0, 60.0) / 20.0);
-    let mut x = vec![(0.0, 0.0); FRAME];
-    let mut pw = vec![0.0f64; BINS];
+    let mut smooth = vec![0.0f64; BINS];
+    let mut past = std::collections::VecDeque::with_capacity(delay + 1);
+    let mut prev = vec![1.0f64; BINS];
+    stft(l, r, |power, gain| {
+        smooth.iter_mut().zip(power).for_each(|(s, p)| *s = 0.6 * *s + 0.4 * p);
+        past.push_back(smooth.clone());
+        let old = if past.len() > delay { past.pop_front() } else { None };
+        for k in 0..BINS {
+            // Se resta de más (×1,4) porque la cola real fluctúa alrededor de su caída media.
+            let late = old.as_ref().map_or(0.0, |o| o[k] * decay * 1.4);
+            let g = (1.0 - late / smooth[k].max(1e-30)).max(0.0).sqrt().max(floor);
+            // Los ataques pasan enteros; la bajada se suaviza para que no «burbujee».
+            prev[k] = if g > prev[k] { g } else { 0.6 * prev[k] + 0.4 * g };
+            gain[k] = prev[k];
+        }
+    });
+}
+
+/// Motor de las reducciones de ruido: `noise` recibe la potencia de cada ventana y escribe el ruido
+/// que hay que quitar.
+fn suppress(reduction_db: f64, l: &mut [f32], r: &mut [f32], mut noise: impl FnMut(&[f64], &mut [f64])) {
+    let floor = 10f64.powf(-reduction_db.clamp(0.0, 60.0) / 20.0);
     let mut floor_power = vec![0.0f64; BINS];
     let mut prev = vec![0.0f64; BINS];
+    stft(l, r, |pw, gain| {
+        noise(pw, &mut floor_power);
+        for k in 0..BINS {
+            let snr = pw[k] / floor_power[k].max(1e-30);
+            let prior = 0.98 * prev[k] + 0.02 * (snr - 1.0).max(0.0);
+            let g = prior / (1.0 + prior);
+            prev[k] = g * g * snr;
+            gain[k] = g.max(floor);
+        }
+    });
+}
+
+/// Aplica por ventanas la ganancia por banda que decide `rule` a partir de la potencia de cada una.
+fn stft(l: &mut [f32], r: &mut [f32], mut rule: impl FnMut(&[f64], &mut [f64])) {
+    let n = l.len().min(r.len());
+    let (w, tw) = (window(), twiddles(FRAME));
+    let mut x = vec![(0.0, 0.0); FRAME];
+    let mut pw = vec![0.0f64; BINS];
     let mut gain = vec![0.0f64; BINS];
     // Suma de la ventana al cuadrado con este solape.
     let norm = 1.5;
@@ -166,14 +209,7 @@ fn suppress(reduction_db: f64, l: &mut [f32], r: &mut [f32], mut noise: impl FnM
     while at < n as isize {
         frame(&mut x, &w, &tw, &l[..n], &r[..n], at);
         pw.iter_mut().enumerate().for_each(|(k, p)| *p = power(&x, k));
-        noise(&pw, &mut floor_power);
-        for k in 0..BINS {
-            let snr = pw[k] / floor_power[k].max(1e-30);
-            let prior = 0.98 * prev[k] + 0.02 * (snr - 1.0).max(0.0);
-            let g = prior / (1.0 + prior);
-            prev[k] = g * g * snr;
-            gain[k] = g.max(floor);
-        }
+        rule(&pw, &mut gain);
         // Producto conjugado: la misma transformada directa sirve de inversa.
         for (k, v) in x.iter_mut().enumerate() {
             let g = gain[k.min(FRAME - k)];
