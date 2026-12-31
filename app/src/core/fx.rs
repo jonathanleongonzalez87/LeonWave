@@ -1,5 +1,5 @@
-//! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser y
-//! limitador.
+//! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser,
+//! limitador y rechazo de banda.
 //!
 //! El bastidor es una pila (como los modificadores de Blender): empieza vacía, se le agregan efectos
 //! y se procesan en orden sobre la mezcla ya hecha (después de las pistas y antes del fader master),
@@ -269,6 +269,56 @@ impl DeesserParams {
     }
 }
 
+/// Una muesca del filtro de rechazo de banda.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notch {
+    pub on: bool,
+    pub freq: f32,
+    pub q: f32,
+    /// Cuánto baja en la frecuencia central (dB, ≥ 0).
+    pub depth_db: f32,
+}
+
+/// Rechazo de banda: muescas estrechas, para un zumbido y sus armónicos.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotchParams {
+    pub notches: Vec<Notch>,
+}
+
+pub const NOTCH_COUNT: usize = 8;
+pub const NOTCH_Q_RANGE: (f32, f32) = (1.0, 100.0);
+pub const NOTCH_DEPTH_RANGE: (f32, f32) = (0.0, 60.0);
+
+impl Default for NotchParams {
+    /// Zumbido de red de 60 Hz (Colombia): la fundamental y tres armónicos.
+    fn default() -> Self {
+        let mut p = NotchParams { notches: vec![Notch { on: false, freq: 60.0, q: 30.0, depth_db: 30.0 }; NOTCH_COUNT] };
+        p.set_hum(60.0);
+        for n in &mut p.notches[4..] {
+            n.on = false;
+        }
+        p
+    }
+}
+
+impl NotchParams {
+    /// Pone las muescas en `base` y sus armónicos, todas encendidas.
+    pub fn set_hum(&mut self, base: f32) {
+        for (k, n) in self.notches.iter_mut().enumerate() {
+            n.freq = (base * (k + 1) as f32).clamp(EQ_FREQ_RANGE.0, EQ_FREQ_RANGE.1);
+            n.on = true;
+        }
+    }
+    /// Muescas que cambian el sonido.
+    pub fn active(&self) -> impl Iterator<Item = &Notch> {
+        self.notches.iter().filter(|n| n.on && n.depth_db >= 1e-3)
+    }
+    /// Respuesta en frecuencia de todas las muescas en `freq` Hz (dB).
+    pub fn response_db(&self, freq: f64, sr: f64) -> f64 {
+        self.active().map(|n| Biquad::notch(n, sr).response_db(freq, sr)).sum()
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -281,6 +331,8 @@ pub enum FxParams {
     Deesser(DeesserParams),
     /// Limitador con lookahead.
     Limiter(LimiterParams),
+    /// Rechazo de banda (muescas).
+    Notch(NotchParams),
 }
 
 
@@ -301,6 +353,7 @@ impl FxParams {
             "comp" => FxParams::Comp(CompParams::default()),
             "deesser" => FxParams::Deesser(DeesserParams::default()),
             "limiter" => FxParams::Limiter(LimiterParams::default()),
+            "notch" => FxParams::Notch(NotchParams::default()),
             _ => return None,
         })
     }
@@ -312,6 +365,7 @@ impl FxParams {
             FxParams::Comp(_) => "comp",
             FxParams::Deesser(_) => "deesser",
             FxParams::Limiter(_) => "limiter",
+            FxParams::Notch(_) => "notch",
         }
     }
     /// Nombre del efecto en la lista.
@@ -387,6 +441,18 @@ impl FxParams {
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
+            FxParams::Notch(p) => {
+                let def = NotchParams::default();
+                p.notches.truncate(NOTCH_COUNT);
+                while p.notches.len() < NOTCH_COUNT {
+                    p.notches.push(def.notches[p.notches.len()]);
+                }
+                for n in &mut p.notches {
+                    n.freq = clampf(n.freq, EQ_FREQ_RANGE, 60.0);
+                    n.q = clampf(n.q, NOTCH_Q_RANGE, 30.0);
+                    n.depth_db = clampf(n.depth_db, NOTCH_DEPTH_RANGE, 30.0);
+                }
+            }
         }
     }
     /// Resumen de una línea para el bastidor.
@@ -424,6 +490,14 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Notch(p) => {
+                let active: Vec<String> = p.active().map(|n| format!("{:.0}", n.freq)).collect();
+                if active.is_empty() {
+                    "Sin muescas (sin cambios)".into()
+                } else {
+                    format!("Muescas: {} Hz", active.join(" · "))
+                }
+            }
             FxParams::Limiter(lp) => format!("Techo {:.1} dBFS · {:.1}/{:.0} ms", lp.ceiling_db, lp.lookahead_ms, lp.release_ms),
         }
     }
@@ -475,6 +549,17 @@ impl Biquad {
             BandKind::HighPass => ((1.0 + cs) / 2.0, -(1.0 + cs), (1.0 + cs) / 2.0, 1.0 + alpha, -2.0 * cs, 1.0 - alpha),
         };
         Biquad { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+    }
+
+    /// Muesca que baja exactamente `depth_db` en su frecuencia: la mezcla de la señal (atenuada a
+    /// esa profundidad) con un rechazo de banda total, resuelta en un solo biquad.
+    fn notch(n: &Notch, sr: f64) -> Biquad {
+        let f = (n.freq as f64).clamp(10.0, sr * 0.45);
+        let g = 10f64.powf(-(n.depth_db as f64) / 20.0);
+        let (sn, cs) = (std::f64::consts::TAU * f / sr).sin_cos();
+        let alpha = sn / (2.0 * (n.q as f64).max(0.05));
+        let a0 = 1.0 + alpha;
+        Biquad { b0: (1.0 + g * alpha) / a0, b1: -2.0 * cs / a0, b2: (1.0 - g * alpha) / a0, a1: -2.0 * cs / a0, a2: (1.0 - alpha) / a0 }
     }
 
     /// Magnitud de la respuesta en `freq` Hz, en dB.
@@ -615,8 +700,17 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Comp(_) | FxParams::Limiter(_) => true,
                 FxParams::Gate(g) => g.range_db > 0.0,
                 FxParams::Deesser(d) => d.range_db > 0.0,
+                FxParams::Notch(p) => p.active().next().is_some(),
             }
     })
+}
+
+pub fn notch_process(p: &NotchParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    for n in p.active() {
+        let bq = Biquad::notch(n, sr);
+        bq.run(l);
+        bq.run(r);
+    }
 }
 
 pub fn eq_process(eq: &EqParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
@@ -833,6 +927,10 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         FxParams::Comp(c) => Some(comp_process(c, sr, l, r)),
         FxParams::Deesser(d) => Some(deesser_process(d, sr, l, r)),
         FxParams::Limiter(lp) => Some(limiter_process(lp, sr, l, r)),
+        FxParams::Notch(p) => {
+            notch_process(p, sr, l, r);
+            None
+        }
     }
 }
 

@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -2200,6 +2200,45 @@ mod fx_rack {
         let err = call(&reg, &mut p, &mut c, "core.mt.fx_add", json!({"kind": "core.wave.normalize"})).unwrap_err();
         assert!(err.contains("proceso"), "{err}");
         assert_eq!(p.fx_slots.len(), 2);
+    }
+
+    #[test]
+    fn rechazo_de_banda_quita_el_zumbido_y_deja_el_resto() {
+        let gain = |p: &fx::NotchParams, f: f64| {
+            let x = sine(f, 3.0, 0.25);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            fx::notch_process(p, SR, &mut l, &mut r);
+            assert_eq!(l, r);
+            let skip = (2.0 * SR) as usize;
+            20.0 * (rms(&l[skip..]) / rms(&x[skip..])).log10()
+        };
+        let p = fx::NotchParams::default();
+        for f in [60.0, 120.0, 180.0, 240.0] {
+            assert!((gain(&p, f) + 30.0).abs() < 0.5, "{f} Hz: {}", gain(&p, f));
+        }
+        // La quinta muesca viene apagada; las frecuencias de la voz casi no cambian.
+        for f in [300.0, 1_000.0, 3_000.0] {
+            assert!(gain(&p, f).abs() < 0.2, "{f} Hz: {}", gain(&p, f));
+        }
+        assert!(gain(&p, 90.0).abs() < 0.2, "entre dos muescas: {}", gain(&p, 90.0));
+    }
+
+    #[test]
+    fn rechazo_de_banda_se_ajusta_con_el_operador() {
+        let (reg, _h, _l) = setup();
+        let mut p = Project::demo();
+        let mut c = AppContext::default();
+        p.fx_slots.clear();
+        let i = add_to(&reg, &mut p, &mut c, fx::FxTarget::Master, "notch");
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "hum": 50})).unwrap();
+        call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "band": 7, "on": false, "depth_db": 999})).unwrap();
+        let FxParams::Notch(n) = &p.fx_slots[i].params else { panic!("es el rechazo de banda") };
+        assert_eq!(n.notches.iter().map(|n| n.freq).collect::<Vec<_>>(), [50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0]);
+        assert_eq!((n.notches[7].on, n.notches[7].depth_db), (false, 60.0));
+        assert!(call(&reg, &mut p, &mut c, "core.mt.fx_set", json!({"slot": i, "band": 8, "on": true})).is_err());
+        // Se guarda y se vuelve a leer igual.
+        let json = serde_json::to_string(&p.fx_slots[i].params).unwrap();
+        assert_eq!(serde_json::from_str::<FxParams>(&json).unwrap(), p.fx_slots[i].params);
     }
 
     /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.

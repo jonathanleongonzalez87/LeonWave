@@ -107,7 +107,7 @@ const fn pr(key: &'static str, name: &'static str, category: Category, desc: &'s
 
 /// Todo el catálogo del núcleo. Los addons suman procesos registrando operadores con la categoría
 /// por nombre (ver `Category::from_label`).
-pub const ENTRIES: [Entry; 13] = [
+pub const ENTRIES: [Entry; 14] = [
     // Amplitud y compresión
     fx("gate", "Puerta de Ruido", Category::Amplitude, "Puerta o expansor: baja lo que queda bajo el umbral"),
     fx("comp", "Compresor", Category::Amplitude, "Compresor de una banda con rodilla y compensación"),
@@ -122,6 +122,7 @@ pub const ENTRIES: [Entry; 13] = [
     pr("core.wave.invert", "Invertir fase", Category::Amplitude, "Invierte la polaridad"),
     // Filtro y ecualizador
     fx("eq", "EQ Paramétrico", Category::Filter, "7 bandas: pasa altos y bajos, estantes y campanas"),
+    fx("notch", "Rechazo de Banda", Category::Filter, "8 muescas estrechas: zumbido de red y sus armónicos"),
     // Tiempo y tono
     pr("core.wave.reverse", "Invertir en el tiempo", Category::TimePitch, "Reproduce al revés"),
 ];
