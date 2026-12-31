@@ -627,6 +627,8 @@ impl Addon for MultitrackModule {
         // Limitador: {"slot", "ceiling_db"?, "lookahead_ms"?, "release_ms"?}.
         // Puerta: {"slot", "mode"? ("gate" | "expander"), "threshold_db"?, "hysteresis_db"?, "range_db"?,
         //          "ratio"?, "attack_ms"?, "release_ms"?, "hold_ms"?}.
+        // Rechazo de banda: {"slot", "hum"? (Hz: pone la fundamental y sus armónicos)} o
+        //          {"slot", "band", "on"?, "freq"?, "q"?, "depth_db"?}.
         // De-esser: {"slot", "mode"? ("split" | "wide"), "freq"?, "threshold_db"?, "ratio"?, "range_db"?,
         //            "attack_ms"?, "release_ms"?}.
         r.operator(op("fx_set", "Ajustar efecto del bastidor", |cx, a| {
@@ -649,6 +651,22 @@ impl Addon for MultitrackModule {
                     }
                     if let Some(v) = num("q") {
                         band.q = v;
+                    }
+                }
+                FxParams::Notch(p) => {
+                    if let Some(v) = num("hum") {
+                        p.set_hum(v);
+                    } else {
+                        let bi = u(a, "band").ok_or("falta la banda")? as usize;
+                        let n = p.notches.get_mut(bi).ok_or("banda inexistente")?;
+                        if let Some(v) = b(a, "on") {
+                            n.on = v;
+                        }
+                        for (k, dst) in [("freq", &mut n.freq), ("q", &mut n.q), ("depth_db", &mut n.depth_db)] {
+                            if let Some(v) = num(k) {
+                                *dst = v;
+                            }
+                        }
                     }
                 }
                 FxParams::Comp(c) => {

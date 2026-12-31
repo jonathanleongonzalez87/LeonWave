@@ -8,7 +8,7 @@ use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
 use crate::core::context::FxScope;
-use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams};
+use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams, NotchParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -269,6 +269,7 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Notch(p) => notch_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, sl, c, s.enabled),
                                 FxParams::Limiter(lp) => limiter_ui(ui, cx, sl, lp, s.enabled),
                                 FxParams::Gate(g) => gate_ui(ui, cx, sl, g, s.enabled),
@@ -520,6 +521,71 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enable
             }
             let mut q = b.q;
             let r = ui.add(egui::DragValue::new(&mut q).range(fx::EQ_Q_RANGE.0..=fx::EQ_Q_RANGE.1).speed(0.02).fixed_decimals(2)).on_hover_text("Q (ancho de banda)");
+            if r.changed() {
+                let key = gesture_key(ui, &r, &format!("{base}-q"));
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "q": q})), key);
+            }
+            ui.end_row();
+        }
+    });
+}
+
+/// Curva de las muescas (0 a −60 dB). Las frecuencias centrales se muestrean aparte: son tan
+/// angostas que entre dos píxeles se perderían.
+fn notch_curve(ui: &mut egui::Ui, p: &NotchParams, enabled: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 70.0), egui::Sense::hover());
+    let paint = ui.painter_at(rect);
+    paint.rect_filled(rect, CornerRadius::same(6), theme::GRAPHITE900);
+    let floor = fx::NOTCH_DEPTH_RANGE.1 as f64;
+    let y_of = |db: f64| rect.top() + 4.0 + (-db / floor).clamp(0.0, 1.0) as f32 * (rect.height() - 8.0);
+    for f in [100.0, 1_000.0, 10_000.0] {
+        let x = freq_x(rect, f);
+        paint.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0_f32, theme::cream_a(0.06)));
+    }
+    let n = (rect.width() as usize).clamp(32, 400);
+    let mut freqs: Vec<f64> = (0..=n).map(|k| 20.0 * 10f64.powf(3.0 * k as f64 / n as f64)).chain(p.active().map(|x| x.freq as f64)).collect();
+    freqs.sort_by(f64::total_cmp);
+    let sr = crate::core::project::SESSION_RATE as f64;
+    let pts: Vec<egui::Pos2> = freqs.iter().map(|&f| egui::pos2(freq_x(rect, f), y_of(p.response_db(f, sr)))).collect();
+    paint.add(egui::Shape::line(pts, Stroke::new(1.8_f32, if enabled { theme::ORANGE } else { theme::GRAY500 })));
+}
+
+fn notch_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &NotchParams, enabled: bool) {
+    notch_curve(ui, p, enabled);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Zumbido").size(10.5).color(theme::GRAY300));
+        for hz in [60.0_f32, 50.0] {
+            if ui.button(format!("{hz:.0} Hz")).on_hover_text("Pone las 8 muescas en esa frecuencia y sus armónicos").clicked() {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"hum": hz})));
+            }
+        }
+    });
+    egui::Grid::new(("notches", cx.area_id, slot)).num_columns(4).spacing([4.0, 3.0]).show(ui, |ui| {
+        for h in ["", "Hz", "Baja dB", "Q"] {
+            ui.label(RichText::new(h).size(9.5).color(theme::GRAY500));
+        }
+        ui.end_row();
+        for (bi, n) in p.notches.iter().enumerate() {
+            let base = format!("{}-n{bi}", slot.key());
+            let mut on = n.on;
+            if ui.checkbox(&mut on, "").changed() {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"band": bi, "on": on})));
+            }
+            let mut f = n.freq;
+            let speed = f.max(20.0) * 0.005;
+            let r = ui.add(egui::DragValue::new(&mut f).range(fx::EQ_FREQ_RANGE.0..=fx::EQ_FREQ_RANGE.1).speed(speed).fixed_decimals(0).custom_parser(parse_hz)).on_hover_text("Frecuencia (Hz)");
+            if r.changed() {
+                let key = gesture_key(ui, &r, &format!("{base}-f"));
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "freq": f})), key);
+            }
+            let mut d = n.depth_db;
+            let r = ui.add(egui::DragValue::new(&mut d).range(fx::NOTCH_DEPTH_RANGE.0..=fx::NOTCH_DEPTH_RANGE.1).speed(0.2).fixed_decimals(0)).on_hover_text("Cuánto baja en esa frecuencia (dB)");
+            if r.changed() {
+                let key = gesture_key(ui, &r, &format!("{base}-d"));
+                cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "depth_db": d})), key);
+            }
+            let mut q = n.q;
+            let r = ui.add(egui::DragValue::new(&mut q).range(fx::NOTCH_Q_RANGE.0..=fx::NOTCH_Q_RANGE.1).speed(0.2).fixed_decimals(0)).on_hover_text("Q: más alto, más angosta");
             if r.changed() {
                 let key = gesture_key(ui, &r, &format!("{base}-q"));
                 cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": bi, "q": q})), key);
