@@ -376,9 +376,15 @@ impl Editor for EffectsEditor {
                                 }
                             });
                         });
-                        if quick(ui, "Quitar clics", "Selección o todo el archivo", ui.available_width()).clicked() {
-                            cx.invoke("core.wave.declick", json!({}));
-                        }
+                        ui.horizontal(|ui| {
+                            let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
+                            if quick(ui, "Reducir siseo", "Desde 4 kHz", w).clicked() {
+                                cx.invoke("core.wave.dehiss", json!({}));
+                            }
+                            if quick(ui, "Quitar clics", "Selección o todo", w).clicked() {
+                                cx.invoke("core.wave.declick", json!({}));
+                            }
+                        });
                     });
                 }
                 ui.add_space(4.0);

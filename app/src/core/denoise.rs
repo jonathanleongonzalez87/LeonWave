@@ -116,6 +116,16 @@ impl Tracker {
 /// Reducción adaptativa: sin huella. `sensitivity` (0,5–2) escala el ruido estimado. Lo que suena
 /// parejo durante más de `ADAPT_WINDOW_S` se toma por ruido: es para diálogo, no para notas largas.
 pub fn adaptive(reduction_db: f64, sensitivity: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    track(reduction_db, sensitivity, 0.0, sr, l, r);
+}
+
+/// Siseo (ruido de cinta o de micrófono): como la adaptativa, pero solo desde `from_hz` hacia
+/// arriba, con media octava de transición. Por debajo el audio queda igual.
+pub fn dehiss(reduction_db: f64, from_hz: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    track(reduction_db, 1.0, from_hz.max(500.0), sr, l, r);
+}
+
+fn track(reduction_db: f64, sensitivity: f64, from_hz: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
     let n = l.len().min(r.len());
     let mut tracker = Tracker::new(sr);
     // Arranque: el estimador se asienta con el primer tramo del propio audio.
@@ -131,7 +141,11 @@ pub fn adaptive(reduction_db: f64, sensitivity: f64, sr: f64, l: &mut [f32], r: 
     let sens = sensitivity.clamp(0.5, 2.0) * MIN_BIAS;
     suppress(reduction_db, l, r, |power, out| {
         tracker.push(power);
-        out.iter_mut().enumerate().for_each(|(k, o)| *o = tracker.noise(k) * sens);
+        for (k, o) in out.iter_mut().enumerate() {
+            // Cuánto de la banda cuenta como ruido: 0 por debajo del corte, 1 desde él.
+            let weight = if from_hz <= 0.0 { 1.0 } else { ((k as f64 * sr / FRAME as f64 / from_hz).log2() * 2.0 + 1.0).clamp(0.0, 1.0) };
+            *o = tracker.noise(k) * sens * weight;
+        }
     });
 }
 

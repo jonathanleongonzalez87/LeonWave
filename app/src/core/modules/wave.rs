@@ -47,6 +47,24 @@ fn loudness_source(cx: &mut OpCx, a: &Value) -> Result<(String, u32, Vec<f32>, V
     }
 }
 
+/// Escribe en [s0, e0) lo procesado (que empieza en la muestra `a0`), fundiendo en los bordes de la
+/// selección que no sean los del archivo, para que no haya clic.
+fn write_faded(file: &mut AudioFile, (s0, e0, total, fade): (usize, usize, usize, usize), a0: usize, l: &[f32], r: &[f32]) {
+    let (fl, fr) = file.channels_mut();
+    for i in s0..e0 {
+        let mut k = 1.0f32;
+        if s0 > 0 && i - s0 < fade {
+            k = (i - s0) as f32 / fade as f32;
+        }
+        if e0 < total && e0 - i <= fade {
+            k = k.min((e0 - i) as f32 / fade as f32);
+        }
+        fl[i] += (l[i - a0] - fl[i]) * k;
+        fr[i] += (r[i - a0] - fr[i]) * k;
+    }
+    file.relink_mono();
+}
+
 fn where_(has: bool) -> &'static str {
     if has {
         "la selección"
@@ -163,21 +181,28 @@ impl Addon for WaveModule {
             denoise::reduce(&print, db, sens, &mut l, &mut r);
             let fade = (file.sample_rate as usize / 100).min((e0 - s0) / 2);
             let total = file.l.len();
-            let (fl, fr) = file.channels_mut();
-            for i in s0..e0 {
-                let mut k = 1.0f32;
-                if s0 > 0 && i - s0 < fade {
-                    k = (i - s0) as f32 / fade as f32;
-                }
-                if e0 < total && e0 - i <= fade {
-                    k = k.min((e0 - i) as f32 / fade as f32);
-                }
-                fl[i] += (l[i - a0] - fl[i]) * k;
-                fr[i] += (r[i - a0] - fr[i]) * k;
-            }
-            file.relink_mono();
+            write_faded(file, (s0, e0, total, fade), a0, &l, &r);
             Ok(format!("Ruido reducido hasta {db:.0} dB en {}", where_(has)))
         }).category("Efectos").desc("Atenúa lo que no sobresale de la huella de ruido capturada."))?;
+
+        r.operator(op("dehiss", "Reducir siseo", |cx, a| {
+            let db = f(a, "reduction_db").unwrap_or(cx.ctx.noise_db as f64);
+            let from = f(a, "from_hz").unwrap_or(4_000.0);
+            let (file, s0, e0, has) = target(cx, a)?;
+            if e0 <= s0 {
+                return Err("No hay audio que procesar".into());
+            }
+            let sr = file.sample_rate as f64;
+            // Con audio a los lados, para que el estimador llegue asentado.
+            let pre = ((denoise::ADAPT_WINDOW_S + 0.5) * sr) as usize;
+            let (a0, a1) = (s0.saturating_sub(pre), (e0 + denoise::FRAME).min(file.l.len()));
+            let (mut l, mut r) = (file.l[a0..a1].to_vec(), file.r[a0..a1].to_vec());
+            denoise::dehiss(db, from, sr, &mut l, &mut r);
+            let fade = (file.sample_rate as usize / 100).min((e0 - s0) / 2);
+            let total = file.l.len();
+            write_faded(file, (s0, e0, total, fade), a0, &l, &r);
+            Ok(format!("Siseo reducido hasta {db:.0} dB en {}", where_(has)))
+        }).category("Efectos").desc("Baja el siseo desde 4 kHz hacia arriba, sin huella."))?;
 
         r.operator(op("declick", "Quitar clics", |cx, a| {
             let sens = f(a, "sensitivity").unwrap_or(1.0);
