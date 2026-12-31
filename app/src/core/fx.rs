@@ -22,6 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::denoise;
 use super::fftfilter::{self, FftParams, FFT_DB_RANGE, FFT_MAX_POINTS};
 use super::project::FxSlot;
 use super::scifilter::{self, SciParams, SCI_ATTEN_RANGE, SCI_ORDER_RANGE, SCI_RIPPLE_RANGE};
@@ -367,6 +368,22 @@ impl GraphicParams {
     }
 }
 
+/// Reducción de ruido adaptativa.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveParams {
+    pub reduction_db: f32,
+    pub sensitivity: f32,
+}
+
+pub const ADAPT_REDUCTION_RANGE: (f32, f32) = (0.0, 40.0);
+pub const ADAPT_SENSITIVITY_RANGE: (f32, f32) = (0.5, 2.0);
+
+impl Default for AdaptiveParams {
+    fn default() -> Self {
+        AdaptiveParams { reduction_db: 12.0, sensitivity: 1.0 }
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -387,6 +404,8 @@ pub enum FxParams {
     Scientific(SciParams),
     /// Filtro FFT (curva dibujada).
     Fft(FftParams),
+    /// Reducción de ruido adaptativa.
+    Adaptive(AdaptiveParams),
 }
 
 
@@ -411,6 +430,7 @@ impl FxParams {
             "geq" => FxParams::Graphic(GraphicParams::default()),
             "sci" => FxParams::Scientific(SciParams::default()),
             "fft" => FxParams::Fft(FftParams::default()),
+            "adaptive_nr" => FxParams::Adaptive(AdaptiveParams::default()),
             _ => return None,
         })
     }
@@ -426,6 +446,7 @@ impl FxParams {
             FxParams::Graphic(_) => "geq",
             FxParams::Scientific(_) => "sci",
             FxParams::Fft(_) => "fft",
+            FxParams::Adaptive(_) => "adaptive_nr",
         }
     }
     /// Nombre del efecto en la lista.
@@ -500,6 +521,10 @@ impl FxParams {
                 lp.ceiling_db = clampf(lp.ceiling_db, LIM_CEILING_RANGE, -1.0);
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
+            }
+            FxParams::Adaptive(p) => {
+                p.reduction_db = clampf(p.reduction_db, ADAPT_REDUCTION_RANGE, 12.0);
+                p.sensitivity = clampf(p.sensitivity, ADAPT_SENSITIVITY_RANGE, 1.0);
             }
             FxParams::Fft(p) => {
                 for x in &mut p.points {
@@ -578,6 +603,7 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Adaptive(p) => format!("Reduce hasta {:.0} dB · Sensibilidad {:.1}", p.reduction_db, p.sensitivity),
             FxParams::Fft(p) => {
                 if p.is_neutral() {
                     format!("Curva plana ({} puntos)", p.points.len())
@@ -807,6 +833,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Graphic(p) => p.active().next().is_some(),
                 FxParams::Scientific(_) => true,
                 FxParams::Fft(p) => !p.is_neutral(),
+                FxParams::Adaptive(p) => p.reduction_db > 0.0,
             }
     })
 }
@@ -1073,6 +1100,12 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Scientific(p) => {
             sci_process(p, sr, l, r);
+            None
+        }
+        FxParams::Adaptive(p) => {
+            if p.reduction_db > 0.0 {
+                denoise::adaptive(p.reduction_db as f64, p.sensitivity as f64, sr, l, r);
+            }
             None
         }
         FxParams::Fft(p) => {

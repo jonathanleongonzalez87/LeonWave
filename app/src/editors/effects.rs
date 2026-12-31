@@ -271,6 +271,10 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Adaptive(p) => {
+                                    ui.label(RichText::new("Para diálogo: lo que suena parejo más de un segundo y medio se toma por ruido.").size(10.0).color(theme::GRAY300));
+                                    param_rows(ui, cx, sl, &[("Reducir", "reduction_db", p.reduction_db, fx::ADAPT_REDUCTION_RANGE, " dB", false), ("Sensibilidad", "sensitivity", p.sensitivity, fx::ADAPT_SENSITIVITY_RANGE, "", false)]);
+                                }
                                 FxParams::Fft(p) => fft_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Scientific(p) => sci_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Graphic(p) => graphic_ui(ui, cx, sl, p, s.enabled),

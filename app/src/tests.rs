@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -4317,6 +4317,24 @@ mod reduccion_de_ruido {
         denoise::reduce(&print, 0.0, 2.0, &mut a, &mut b);
         assert!(a.iter().zip(&dirty).all(|(x, y)| (x - y).abs() < 1e-5));
         assert!(denoise::capture(&dirty[..1_000], &dirty[..1_000], SR).is_err());
+    }
+
+    #[test]
+    fn la_adaptativa_baja_el_ruido_sin_huella() {
+        // Ruido todo el tiempo y «sílabas» de un tono (0,3 s sí, 0,3 s no).
+        let n = SR as usize * 6;
+        let on = |i: usize| (i / 14_400) % 2 == 1;
+        let tone: Vec<f32> = (0..n).map(|i| if on(i) { 0.25 * (std::f64::consts::TAU * 1_000.0 * i as f64 / SR as f64).sin() as f32 } else { 0.0 }).collect();
+        let dirty: Vec<f32> = tone.iter().zip(noise(n, 11)).map(|(a, b)| a + b).collect();
+        let (mut l, mut r) = (dirty.clone(), dirty.clone());
+        denoise::adaptive(20.0, 1.0, SR as f64, &mut l, &mut r);
+        assert_eq!(l, r);
+        // En los huecos (sin los bordes de cada sílaba) el ruido baja; en las sílabas el tono queda.
+        let pick = |x: &[f32], want: bool| (SR as usize * 2..n - 4_800).filter(|&i| on(i) == want && (i % 14_400) > 2_400 && (i % 14_400) < 12_000).map(|i| x[i]).collect::<Vec<f32>>();
+        let removed = db(&pick(&dirty, false), &pick(&l, false));
+        assert!(removed > 10.0, "quitado {removed} dB");
+        let kept = db(&pick(&l, true), &pick(&tone, true));
+        assert!(kept.abs() < 1.0, "el tono cambió {kept} dB");
     }
 
     #[test]

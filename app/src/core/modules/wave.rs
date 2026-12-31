@@ -123,7 +123,8 @@ impl Addon for WaveModule {
             }
             let sr = file.sample_rate as f64;
             // Pre-roll: filtros y detectores arrancan antes de la selección; solo se escribe [s0, e0).
-            let pre = if has { s0.min((FX_APPLY_PREROLL_S * sr) as usize) } else { 0 };
+            let secs = if matches!(slot.params, crate::core::fx::FxParams::Adaptive(_)) { denoise::ADAPT_WINDOW_S + 0.5 } else { FX_APPLY_PREROLL_S };
+            let pre = if has { s0.min((secs * sr) as usize) } else { 0 };
             let (mut l, mut r) = (file.l[s0 - pre..e0].to_vec(), file.r[s0 - pre..e0].to_vec());
             crate::core::fx::process_one(&slot.params, sr, &mut l, &mut r);
             let (fl, fr) = file.channels_mut();
