@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum", "dereverb"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum", "dereverb", "echo"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -4393,6 +4393,45 @@ mod reduccion_de_ruido {
         let (mut a, mut b) = (wet.clone(), wet.clone());
         denoise::dereverb(0.8, 0.0, SR as f64, &mut a, &mut b);
         assert!(a.iter().zip(&wet).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+
+    #[test]
+    fn el_eco_repite_y_sigue_sonando_despues_del_clip() {
+        use super::{call, setup};
+        use crate::core::{context::AppContext, dsp, fx, project::Project};
+        use serde_json::json;
+        // Un impulso: repeticiones cada 100 ms, a 0,5 y después a 0,25.
+        let p = fx::EchoParams { time_ms: 100.0, feedback: 0.5, mix: 0.5 };
+        let mut l = vec![0.0f32; SR as usize];
+        l[0] = 1.0;
+        let mut r = l.clone();
+        fx::echo_process(&p, SR as f64, &mut l, &mut r);
+        let d = SR as usize / 10;
+        assert_eq!((l[0], l[d], l[2 * d], l[d / 2]), (1.0, 0.5, 0.25, 0.0));
+        assert!((p.tail_secs() - 1.0).abs() < 1e-6);
+        // En un clip, el eco sigue después de su final, y una ventana suena como la mezcla completa.
+        let (reg, _h, _l) = setup();
+        let mut s = Project::demo();
+        let mut c = AppContext::default();
+        let tid = s.tracks[0].id;
+        s.tracks.retain(|t| t.id == tid);
+        s.tracks[0].clips.truncate(1);
+        let clip = &mut s.tracks[0].clips[0];
+        (clip.start, clip.len, clip.fade_out) = (0.0, 1.0, 0.1);
+        let cid = clip.id;
+        let dry = dsp::mixdown(&s).0;
+        call(&reg, &mut s, &mut c, "core.mt.fx_add", json!({"kind": "echo", "track": tid, "clip": cid})).unwrap();
+        assert_eq!(s.tracks[0].clips[0].fx_slots.len(), 1);
+        let wet = dsp::mixdown(&s).0;
+        let after = |x: &[f32]| x[SR as usize + 100..SR as usize * 2].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(after(&dry) < 1e-6);
+        assert!(after(&wet) > 0.01, "sin cola: {}", after(&wet));
+        let tail = fx::tail_secs(&s.tracks[0].clips[0].fx_slots);
+        let (win, _, _) = dsp::mixdown_window(&s, 1.2 - tail.min(1.2), tail.min(1.2) + 0.5);
+        let at = (SR as f64 * 1.2) as usize;
+        let from = at - (SR as f64 * (1.2 - tail.min(1.2))) as usize / 32 * 32;
+        let worst = (0..4_800).map(|i| (win[from + i] - wet[at + i]).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "la ventana difiere {worst}");
     }
 
     #[test]

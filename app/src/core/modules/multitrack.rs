@@ -687,6 +687,14 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
+                // Eco: {"slot", "time_ms"?, "feedback"?, "mix"?}.
+                FxParams::Echo(p) => {
+                    for (k, dst) in [("time_ms", &mut p.time_ms), ("feedback", &mut p.feedback), ("mix", &mut p.mix)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
                 // Reverberación: {"slot", "t60_s"?, "reduction_db"?}.
                 FxParams::Dereverb(p) => {
                     for (k, dst) in [("t60_s", &mut p.t60_s), ("reduction_db", &mut p.reduction_db)] {
