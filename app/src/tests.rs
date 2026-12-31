@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -2331,6 +2331,42 @@ mod fx_rack {
         assert_eq!((s.kind, s.design, s.order), (SciKind::BandStop, SciDesign::Elliptic, 12));
         assert!(s.freq_hi > s.freq);
         assert!(call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "design": "gauss"})).is_err());
+    }
+
+    #[test]
+    fn filtro_fft_sigue_la_curva_sin_desplazar_el_audio() {
+        use crate::core::fftfilter::{self, CurvePoint, FftParams};
+        let pt = |freq, db| CurvePoint { freq, db };
+        let p = FftParams { points: vec![pt(500.0, 0.0), pt(1_000.0, -40.0), pt(2_000.0, -40.0), pt(4_000.0, 6.0)] };
+        for (f, want) in [(100.0, 0.0), (707.1, -20.0), (1_500.0, -40.0), (8_000.0, 6.0)] {
+            let x = sine(f, 3.0, 0.25);
+            let (mut l, mut r) = (x.clone(), vec![0.0; x.len()]);
+            fftfilter::process(&p, SR, &mut l, &mut r);
+            assert_eq!(l.len(), x.len());
+            // Lejos de los bordes; cubre varios bloques de convolución.
+            let range = (SR as usize)..(2 * SR as usize);
+            let g = 20.0 * (rms(&l[range.clone()]) / rms(&x[range.clone()])).log10();
+            assert!((g - want).abs() < 0.5, "{f} Hz: {g} (curva {want})");
+            assert!(r.iter().all(|v| v.abs() < 1e-6), "los canales no se mezclan");
+        }
+        // Una curva igual en todo el espectro es solo ganancia: el audio no se mueve ni se deforma.
+        let half = FftParams { points: vec![pt(1_000.0, -6.0206)] };
+        let x: Vec<f32> = (0..60_000).map(|i| ((i * 7919 % 1000) as f32 / 1000.0) - 0.5).collect();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        fftfilter::process(&half, SR, &mut l, &mut r);
+        for (i, (a, b)) in l.iter().zip(&x).enumerate() {
+            assert!((a - b * 0.5).abs() < 1e-5, "muestra {i}: {a} vs {b}");
+        }
+        // Operador: reemplaza la curva, la ordena y recorta.
+        let (reg, _h, _l) = setup();
+        let mut pr = Project::demo();
+        let mut c = AppContext::default();
+        pr.fx_slots.clear();
+        let i = add_to(&reg, &mut pr, &mut c, fx::FxTarget::Master, "fft");
+        call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "points": [[5000, -99], [200, 3]]})).unwrap();
+        let FxParams::Fft(f) = &pr.fx_slots[i].params else { panic!("es el FFT") };
+        assert_eq!(f.points, vec![pt(200.0, 3.0), pt(5_000.0, -60.0)]);
+        assert!(call(&reg, &mut pr, &mut c, "core.mt.fx_set", json!({"slot": i, "points": [[1]]})).is_err());
     }
 
     /// Proyecto de la demo sin efectos en el master, con la primera pista con clips y su primer clip.

@@ -9,6 +9,7 @@ use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
 use crate::core::context::FxScope;
 use crate::core::scifilter::{self, SciDesign, SciKind, SciParams};
+use crate::core::fftfilter::{self, FftParams};
 use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams, NotchParams, GraphicParams};
 use crate::theme;
 
@@ -270,6 +271,7 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Fft(p) => fft_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Scientific(p) => sci_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Graphic(p) => graphic_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Notch(p) => notch_ui(ui, cx, sl, p, s.enabled),
@@ -564,6 +566,81 @@ fn graphic_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &GraphicParam
             }
         });
     });
+}
+
+/// Editor de la curva: arrastrar mueve un punto (entre sus vecinos), doble clic agrega uno en el
+/// vacío o lo quita si está encima.
+fn fft_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &FftParams, enabled: bool) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 140.0), egui::Sense::click_and_drag());
+    let paint = ui.painter_at(rect);
+    paint.rect_filled(rect, CornerRadius::same(6), theme::GRAPHITE900);
+    let (lo, hi) = fftfilter::FFT_DB_RANGE;
+    let y_of = |db: f64| rect.bottom() - ((db as f32 - lo) / (hi - lo)).clamp(0.0, 1.0) * rect.height();
+    let freq_at = |x: f32| (20.0 * 10f32.powf(3.0 * ((x - rect.left()) / rect.width()).clamp(0.0, 1.0))).clamp(fx::EQ_FREQ_RANGE.0, fx::EQ_FREQ_RANGE.1);
+    let db_at = |y: f32| (lo + (rect.bottom() - y) / rect.height() * (hi - lo)).clamp(lo, hi);
+    for f in [100.0, 1_000.0, 10_000.0] {
+        let x = freq_x(rect, f);
+        paint.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(1.0_f32, theme::cream_a(0.06)));
+    }
+    for db in [0.0, -24.0, -48.0] {
+        let y = y_of(db);
+        paint.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0_f32, theme::cream_a(if db == 0.0 { 0.18 } else { 0.06 })));
+    }
+    let col = if enabled { theme::ORANGE } else { theme::GRAY500 };
+    let mut line: Vec<egui::Pos2> = vec![egui::pos2(rect.left(), y_of(p.gain_db(20.0)))];
+    let dots: Vec<egui::Pos2> = p.points.iter().map(|q| egui::pos2(freq_x(rect, q.freq as f64), y_of(q.db as f64))).collect();
+    line.extend(&dots);
+    line.push(egui::pos2(rect.right(), y_of(p.gain_db(20_000.0))));
+    paint.add(egui::Shape::line(line, Stroke::new(1.8_f32, col)));
+    for d in &dots {
+        paint.circle_filled(*d, 3.5, col);
+    }
+
+    let under = |pos: egui::Pos2| dots.iter().position(|d| d.distance(pos) <= 9.0);
+    let send = |cx: &mut EditorCx, points: Vec<(f32, f32)>, key: Option<String>| {
+        let args = slot.a(json!({"points": points}));
+        match key {
+            Some(k) => cx.invoke_coalesced("core.mt.fx_set", args, k),
+            None => cx.invoke("core.mt.fx_set", args),
+        }
+    };
+    let mut points: Vec<(f32, f32)> = p.points.iter().map(|q| (q.freq, q.db)).collect();
+    let drag_id = ui.id().with(("fft-drag", slot));
+    if resp.drag_started() {
+        // Donde se apretó, no donde va ya el puntero.
+        let hit = ui.input(|i| i.pointer.press_origin()).and_then(under);
+        ui.data_mut(|d| d.insert_temp(drag_id, hit));
+    }
+    if resp.dragged() {
+        let hit = ui.data(|d| d.get_temp::<Option<usize>>(drag_id)).flatten();
+        if let (Some(i), Some(pos)) = (hit.filter(|&i| i < points.len()), resp.interact_pointer_pos()) {
+            let min = if i > 0 { points[i - 1].0 } else { fx::EQ_FREQ_RANGE.0 };
+            let max = points.get(i + 1).map_or(fx::EQ_FREQ_RANGE.1, |q| q.0);
+            points[i] = (freq_at(pos.x).clamp(min, max), db_at(pos.y));
+            let key = gesture_key(ui, &resp, &format!("{}-fft{i}", slot.key()));
+            send(cx, points, Some(key));
+        }
+    } else if resp.double_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            match under(pos) {
+                Some(i) => {
+                    points.remove(i);
+                    send(cx, points, None);
+                }
+                None if points.len() < fftfilter::FFT_MAX_POINTS => {
+                    points.push((freq_at(pos.x), db_at(pos.y)));
+                    send(cx, points, None);
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some(pos) = resp.hover_pos() {
+        resp.on_hover_text_at_pointer(format!("{:.0} Hz · {:+.1} dB\nArrastra un punto · doble clic: agregar o quitar", freq_at(pos.x), db_at(pos.y)));
+    }
+    if ui.button("Curva plana").clicked() {
+        cx.invoke("core.mt.fx_reset", slot.a(json!({})));
+    }
 }
 
 fn sci_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &SciParams, enabled: bool) {

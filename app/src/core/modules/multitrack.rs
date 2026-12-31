@@ -631,6 +631,7 @@ impl Addon for MultitrackModule {
         // Filtro científico: {"slot", "mode"? ("low_pass" | "high_pass" | "band_pass" | "band_stop"),
         //          "design"? ("butterworth" | "chebyshev" | "bessel" | "elliptic"), "freq"?, "freq_hi"?,
         //          "order"?, "ripple_db"?, "atten_db"?}.
+        // Filtro FFT: {"slot", "points": [[Hz, dB], …]} (reemplaza la curva).
         // Rechazo de banda: {"slot", "hum"? (Hz: pone la fundamental y sus armónicos)} o
         //          {"slot", "band", "on"?, "freq"?, "q"?, "depth_db"?}.
         // De-esser: {"slot", "mode"? ("split" | "wide"), "freq"?, "threshold_db"?, "ratio"?, "range_db"?,
@@ -673,6 +674,14 @@ impl Addon for MultitrackModule {
                             *g = v;
                         }
                     }
+                }
+                FxParams::Fft(p) => {
+                    let list = a.get("points").and_then(|v| v.as_array()).ok_or("faltan los puntos")?;
+                    p.points = list
+                        .iter()
+                        .map(|q| Some(crate::core::fftfilter::CurvePoint { freq: q.get(0)?.as_f64()? as f32, db: q.get(1)?.as_f64()? as f32 }))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("cada punto es [Hz, dB]")?;
                 }
                 FxParams::Scientific(p) => {
                     use crate::core::scifilter::{SciDesign, SciKind};
