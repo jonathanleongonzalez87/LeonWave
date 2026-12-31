@@ -90,7 +90,10 @@ pub fn preroll(p: &Project) -> f64 {
     // La reducción adaptativa necesita oír un rato antes para saber qué es ruido.
     let chains = p.tracks.iter().flat_map(|t| std::iter::once(&t.fx_slots).chain(t.clips.iter().map(|c| &c.fx_slots)));
     let adapts = std::iter::once(&p.fx_slots).chain(chains).flatten().any(|s| s.enabled && matches!(s.params, super::fx::FxParams::Adaptive(_)));
-    rt.clamp(0.5, 4.0).max(if adapts { super::denoise::ADAPT_WINDOW_S + 0.5 } else { 0.0 })
+    // Y las repeticiones de lo que sonó antes tienen que estar ya en el aire.
+    let chains = p.tracks.iter().flat_map(|t| std::iter::once(&t.fx_slots).chain(t.clips.iter().map(|c| &c.fx_slots)));
+    let tail = std::iter::once(&p.fx_slots).chain(chains).map(|c| super::fx::tail_secs(c)).fold(0.0, f64::max);
+    rt.clamp(0.5, 4.0).max(if adapts { super::denoise::ADAPT_WINDOW_S + 0.5 } else { 0.0 }).max(tail)
 }
 
 pub struct MixJob {

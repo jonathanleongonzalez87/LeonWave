@@ -343,7 +343,12 @@ pub fn spectrum_db(data: &[f32], start: usize, n: usize) -> Vec<f32> {
 
 /// Envolvente de fundido de un clip en el instante `t` relativo a su inicio.
 pub fn clip_env(c: &super::project::Clip, t: f64) -> f32 {
-    let mut g = c.gain;
+    c.gain * clip_fade(c, t)
+}
+
+/// Solo los fundidos del clip (0–1).
+fn clip_fade(c: &super::project::Clip, t: f64) -> f32 {
+    let mut g = 1.0;
     if c.fade_in > 0.0 && t < c.fade_in {
         g *= (t / c.fade_in) as f32;
     }
@@ -498,14 +503,16 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             let with_env = t_env || !c.vol_env.is_empty() || !c.pan_env.is_empty();
             let s0 = (c.start * sr) as usize;
             let len = (c.len * sr) as usize;
-            if s0 >= base + n || s0 + len <= base {
+            // Las repeticiones de los efectos del clip siguen sonando después de que termina.
+            let has_fx = fx::chain_active(&c.fx_slots);
+            let tail = if has_fx { (fx::tail_secs(&c.fx_slots) * sr) as usize } else { 0 };
+            if s0 >= base + n || s0 + len + tail <= base {
                 continue;
             }
             let ratio = f.sample_rate as f64 / sr;
             let src_of = |i: usize| ((c.offset * f.sample_rate as f64) + i as f64 * ratio) as usize;
             // Audio del clip preparado aparte (desde la muestra `from` del clip): con cadena de efectos,
             // o con otra frecuencia, que se remuestrea a 48 kHz (Issue #156).
-            let has_fx = fx::chain_active(&c.fx_slots);
             let resampled = f.sample_rate != SESSION_RATE;
             let origin = c.offset * f.sample_rate as f64;
             // Muestras del clip que caben en el archivo (sin recorrerlas una a una).
@@ -535,8 +542,19 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
             let mut prepared = if has_fx {
                 // La cadena procesa desde donde empieza la ventana (el pre-roll la pone en marcha):
                 // así un clip de horas no se copia entero a memoria. En la mezcla completa es todo el clip.
-                from = (base.saturating_sub(s0) / 32 * 32).min(last);
-                let (mut cl, mut cr) = read(from, last);
+                let end = (base + n).saturating_sub(s0).min(len + tail);
+                from = (base.saturating_sub(s0) / 32 * 32).min(if tail > 0 { end } else { last });
+                let (mut cl, mut cr) = read(from.min(last), last);
+                if tail > 0 {
+                    // Con cola, los fundidos van antes de la cadena: así el final se apaga y su eco queda.
+                    for (i, (a, b)) in cl.iter_mut().zip(cr.iter_mut()).enumerate() {
+                        let g = clip_fade(c, (from + i) as f64 / sr);
+                        *a *= g;
+                        *b *= g;
+                    }
+                    cl.resize(end - from, 0.0);
+                    cr.resize(end - from, 0.0);
+                }
                 let cr_rep = fx::process_chain_of(FxTarget::Clip(t.id, c.id), c.start + from as f64 / sr, &c.fx_slots, sr, &mut cl, &mut cr);
                 rep.meters.extend(cr_rep.meters);
                 Some((cl, cr))
@@ -545,7 +563,10 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
                 resampled.then(|| (vec![], vec![]))
             };
             let by_parts = resampled && !has_fx;
-            for i in base.saturating_sub(s0)..len {
+            // Ganancias después de la cadena: si ya se fundió antes, sin fundidos.
+            let unfaded = (tail > 0).then(|| super::project::Clip { fade_in: 0.0, fade_out: 0.0, ..c.clone() });
+            let cg = unfaded.as_ref().unwrap_or(c);
+            for i in base.saturating_sub(s0)..len + tail {
                 let o = s0 + i - base;
                 if o >= n {
                     break;
@@ -571,7 +592,7 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
                     // Al bus de la pista: ganancia, fundidos y envolventes del clip; el paneo del
                     // clip como balance (centro = sin cambio). El de la pista va después.
                     let rel = i as f64 / sr;
-                    let g = clip_gain_at(c, rel);
+                    let g = clip_gain_at(cg, rel);
                     let (ql, qr) = match c.pan_env.value_at(rel) {
                         Some(pan) => {
                             let (a, b) = pan_gains(pan);
@@ -583,11 +604,11 @@ pub fn mixdown_window(p: &Project, t0: f64, dur: f64) -> (Vec<f32>, Vec<f32>, su
                     br[o] += xr * g * qr;
                 } else if with_env {
                     // Con envolventes la ganancia y el paneo cambian muestra a muestra.
-                    let (gl, gr) = clip_gains_at(t, c, c.start + i as f64 / sr);
+                    let (gl, gr) = clip_gains_at(t, cg, c.start + i as f64 / sr);
                     l[o] += xl * gl;
                     r[o] += xr * gr;
                 } else {
-                    let g = clip_env(c, i as f64 / sr) * tg;
+                    let g = clip_env(cg, i as f64 / sr) * tg;
                     l[o] += xl * g * pl;
                     r[o] += xr * g * pr;
                 }
