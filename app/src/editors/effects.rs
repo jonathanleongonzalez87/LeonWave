@@ -271,6 +271,7 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Dehum(p) => dehum_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Adaptive(p) => {
                                     ui.label(RichText::new("Para diálogo: lo que suena parejo más de un segundo y medio se toma por ruido.").size(10.0).color(theme::GRAY300));
                                     param_rows(ui, cx, sl, &[("Reducir", "reduction_db", p.reduction_db, fx::ADAPT_REDUCTION_RANGE, " dB", false), ("Sensibilidad", "sensitivity", p.sensitivity, fx::ADAPT_SENSITIVITY_RANGE, "", false)]);
@@ -669,6 +670,27 @@ fn fft_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &FftParams, enabl
     if ui.button("Curva plana").clicked() {
         cx.invoke("core.mt.fx_reset", slot.a(json!({})));
     }
+}
+
+fn dehum_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &fx::DehumParams, enabled: bool) {
+    let response = p.response(crate::core::project::SESSION_RATE as f64);
+    // Los armónicos se marcan con un punto: las muescas son demasiado angostas para verse en la línea.
+    let dots = p.notches().map(|n| (n.freq as f64, -(n.depth_db as f64).min(60.0)));
+    eq_curve(ui, (-66.0, 6.0), enabled, |f, _| response(f), dots);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Red").size(10.5).color(theme::GRAY300));
+        for hz in [60.0_f32, 50.0] {
+            if ui.selectable_label((p.freq - hz).abs() < 0.05, format!("{hz:.0} Hz")).clicked() {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"freq": hz})));
+            }
+        }
+    });
+    param_rows(ui, cx, slot, &[
+        ("Frecuencia", "freq", p.freq, fx::HUM_FREQ_RANGE, " Hz", false),
+        ("Armónicos", "harmonics", p.harmonics as f32, fx::HUM_HARMONICS_RANGE, "", false),
+        ("Reducir", "depth_db", p.depth_db, fx::NOTCH_DEPTH_RANGE, " dB", false),
+        ("Ancho", "width_hz", p.width_hz, fx::HUM_WIDTH_RANGE, " Hz", false),
+    ]);
 }
 
 fn sci_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &SciParams, enabled: bool) {
