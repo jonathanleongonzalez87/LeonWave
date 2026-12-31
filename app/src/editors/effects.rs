@@ -8,7 +8,7 @@ use super::multitrack::gesture_key;
 use crate::api::{Editor, EditorCx, Owner};
 use crate::core::context::EditMode;
 use crate::core::context::FxScope;
-use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams, NotchParams};
+use crate::core::fx::{self, BandKind, FxTarget, CompParams, DeessMode, DeesserParams, EqParams, FxParams, GateMode, GateParams, LimiterParams, NotchParams, GraphicParams};
 use crate::theme;
 
 pub struct EffectsEditor;
@@ -269,6 +269,7 @@ impl Editor for EffectsEditor {
                         egui::CollapsingHeader::new(RichText::new("Parámetros").size(10.5).color(theme::GRAY300)).id_salt(("fx-params", cx.area_id, tgt, i, s.name.as_str())).show(ui, |ui| {
                             match &s.params {
                                 FxParams::Eq(eq) => eq_ui(ui, cx, sl, eq, s.enabled),
+                                FxParams::Graphic(p) => graphic_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Notch(p) => notch_ui(ui, cx, sl, p, s.enabled),
                                 FxParams::Comp(c) => comp_ui(ui, cx, sl, c, s.enabled),
                                 FxParams::Limiter(lp) => limiter_ui(ui, cx, sl, lp, s.enabled),
@@ -448,7 +449,7 @@ fn freq_x(rect: egui::Rect, f: f64) -> f32 {
 }
 
 /// Curva de respuesta del EQ (±18 dB) con las frecuencias de cada banda marcadas.
-fn eq_curve(ui: &mut egui::Ui, eq: &EqParams, enabled: bool) {
+fn eq_curve(ui: &mut egui::Ui, enabled: bool, response: impl Fn(f64, f64) -> f64, dots: impl Iterator<Item = (f64, f64)>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 90.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(6), theme::GRAPHITE900);
@@ -468,19 +469,19 @@ fn eq_curve(ui: &mut egui::Ui, eq: &EqParams, enabled: bool) {
         .map(|k| {
             let t = k as f64 / n as f64;
             let f = 20.0 * 10f64.powf(3.0 * t);
-            egui::pos2(rect.left() + t as f32 * rect.width(), y_of(eq.response_db(f, sr).clamp(lo as f64 - 6.0, hi as f64 + 6.0)))
+            egui::pos2(rect.left() + t as f32 * rect.width(), y_of(response(f, sr).clamp(lo as f64 - 6.0, hi as f64 + 6.0)))
         })
         .collect();
     let col = if enabled { theme::ORANGE } else { theme::GRAY500 };
     p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, col)));
-    for b in eq.bands.iter().filter(|b| b.on) {
-        let y = if b.kind.has_gain() { y_of(b.gain_db as f64) } else { y_of(0.0) };
-        p.circle_filled(egui::pos2(freq_x(rect, b.freq as f64), y), 3.0, col);
+    for (f, db) in dots {
+        p.circle_filled(egui::pos2(freq_x(rect, f), y_of(db)), 3.0, col);
     }
 }
 
 fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enabled: bool) {
-    eq_curve(ui, eq, enabled);
+    let dots = eq.bands.iter().filter(|b| b.on).map(|b| (b.freq as f64, if b.kind.has_gain() { b.gain_db as f64 } else { 0.0 }));
+    eq_curve(ui, enabled, |f, sr| eq.response_db(f, sr), dots);
     ui.add_space(4.0);
     egui::Grid::new(("eq-bands", cx.area_id, slot)).num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
         for h in ["", "", "Hz", "dB", "Q"] {
@@ -527,6 +528,40 @@ fn eq_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, eq: &EqParams, enable
             }
             ui.end_row();
         }
+    });
+}
+
+fn graphic_ui(ui: &mut egui::Ui, cx: &mut EditorCx, slot: Slot, p: &GraphicParams, enabled: bool) {
+    eq_curve(ui, enabled, |f, sr| p.response_db(f, sr), std::iter::empty());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Bandas").size(10.5).color(theme::GRAY300));
+        for n in fx::GRAPHIC_SIZES {
+            if ui.selectable_label(p.gains.len() == n, n.to_string()).on_hover_text("Cambiar la cantidad deja el ecualizador plano").clicked() && p.gains.len() != n {
+                cx.invoke("core.mt.fx_set", slot.a(json!({"bands": n})));
+            }
+        }
+    });
+    egui::ScrollArea::horizontal().id_salt(("geq", cx.area_id, slot)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (i, &gain) in p.gains.iter().enumerate() {
+                ui.vertical(|ui| {
+                    ui.set_width(24.0);
+                    let mut g = gain;
+                    let f = p.freq(i);
+                    let name = if f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") };
+                    let r = ui.add(egui::Slider::new(&mut g, fx::EQ_GAIN_RANGE.0..=fx::EQ_GAIN_RANGE.1).vertical().show_value(false)).on_hover_text(format!("{f:.0} Hz: {gain:+.1} dB (doble clic: 0 dB)"));
+                    if r.double_clicked() {
+                        cx.invoke("core.mt.fx_set", slot.a(json!({"band": i, "gain_db": 0.0})));
+                    } else if r.changed() {
+                        let key = gesture_key(ui, &r, &format!("{}-g{i}", slot.key()));
+                        cx.invoke_coalesced("core.mt.fx_set", slot.a(json!({"band": i, "gain_db": g})), key);
+                    }
+                    ui.label(RichText::new(name).size(9.0).color(theme::GRAY300));
+                });
+            }
+        });
     });
 }
 

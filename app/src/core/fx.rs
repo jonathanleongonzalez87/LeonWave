@@ -1,5 +1,5 @@
 //! Efectos reales del Bastidor (Issue #4): puerta/expansor, EQ paramétrico, compresor, de-esser,
-//! limitador y rechazo de banda.
+//! limitador, rechazo de banda y ecualizador gráfico.
 //!
 //! El bastidor es una pila (como los modificadores de Blender): empieza vacía, se le agregan efectos
 //! y se procesan en orden sobre la mezcla ya hecha (después de las pistas y antes del fader master),
@@ -319,6 +319,51 @@ impl NotchParams {
     }
 }
 
+/// Ecualizador gráfico: bandas fijas de 1 (10), 1/2 (20) o 1/3 (30) de octava.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphicParams {
+    /// Ganancia (dB) de cada banda; su cantidad (10, 20 o 30) es la resolución.
+    pub gains: Vec<f32>,
+}
+
+pub const GRAPHIC_SIZES: [usize; 3] = [10, 20, 30];
+
+impl Default for GraphicParams {
+    fn default() -> Self {
+        GraphicParams { gains: vec![0.0; GRAPHIC_SIZES[0]] }
+    }
+}
+
+impl GraphicParams {
+    /// Ancho de cada banda en octavas.
+    fn octaves(&self) -> f64 {
+        match self.gains.len() {
+            30 => 1.0 / 3.0,
+            20 => 0.5,
+            _ => 1.0,
+        }
+    }
+    /// Frecuencia central de la banda `i` (31 Hz–16 kHz con 10; 22 Hz–16 kHz con 20; 25 Hz–20 kHz con 30).
+    pub fn freq(&self, i: usize) -> f64 {
+        let (first, from_1k) = match self.gains.len() {
+            30 => (i as f64, 16.0),
+            20 => (i as f64, 11.0),
+            _ => (i as f64, 5.0),
+        };
+        1_000.0 * 2f64.powf((first - from_1k) * self.octaves())
+    }
+    /// Las bandas con ganancia, como campanas del ancho que corresponde.
+    pub fn active(&self) -> impl Iterator<Item = EqBand> + '_ {
+        let w = 2f64.powf(self.octaves());
+        let q = (w.sqrt() / (w - 1.0)) as f32;
+        self.gains.iter().enumerate().filter(|(_, g)| g.abs() >= 1e-3).map(move |(i, &g)| EqBand { kind: BandKind::Peak, on: true, freq: self.freq(i) as f32, gain_db: g, q })
+    }
+    /// Respuesta en frecuencia de todas las bandas en `freq` Hz (dB).
+    pub fn response_db(&self, freq: f64, sr: f64) -> f64 {
+        self.active().map(|b| Biquad::design(&b, sr).response_db(freq, sr)).sum()
+    }
+}
+
 /// Parámetros de un efecto del bastidor.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -333,6 +378,8 @@ pub enum FxParams {
     Limiter(LimiterParams),
     /// Rechazo de banda (muescas).
     Notch(NotchParams),
+    /// Ecualizador gráfico.
+    Graphic(GraphicParams),
 }
 
 
@@ -354,6 +401,7 @@ impl FxParams {
             "deesser" => FxParams::Deesser(DeesserParams::default()),
             "limiter" => FxParams::Limiter(LimiterParams::default()),
             "notch" => FxParams::Notch(NotchParams::default()),
+            "geq" => FxParams::Graphic(GraphicParams::default()),
             _ => return None,
         })
     }
@@ -366,6 +414,7 @@ impl FxParams {
             FxParams::Deesser(_) => "deesser",
             FxParams::Limiter(_) => "limiter",
             FxParams::Notch(_) => "notch",
+            FxParams::Graphic(_) => "geq",
         }
     }
     /// Nombre del efecto en la lista.
@@ -441,6 +490,14 @@ impl FxParams {
                 lp.lookahead_ms = clampf(lp.lookahead_ms, LIM_LOOKAHEAD_RANGE, 5.0);
                 lp.release_ms = clampf(lp.release_ms, LIM_RELEASE_RANGE, 100.0);
             }
+            FxParams::Graphic(p) => {
+                if !GRAPHIC_SIZES.contains(&p.gains.len()) {
+                    p.gains = GraphicParams::default().gains;
+                }
+                for g in &mut p.gains {
+                    *g = clampf(*g, EQ_GAIN_RANGE, 0.0);
+                }
+            }
             FxParams::Notch(p) => {
                 let def = NotchParams::default();
                 p.notches.truncate(NOTCH_COUNT);
@@ -490,6 +547,10 @@ impl FxParams {
                 d.threshold_db,
                 d.range_db
             ),
+            FxParams::Graphic(p) => match p.active().count() {
+                0 => format!("{} bandas · plano (sin cambios)", p.gains.len()),
+                n => format!("{} bandas · {n} ajustadas", p.gains.len()),
+            },
             FxParams::Notch(p) => {
                 let active: Vec<String> = p.active().map(|n| format!("{:.0}", n.freq)).collect();
                 if active.is_empty() {
@@ -701,6 +762,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Gate(g) => g.range_db > 0.0,
                 FxParams::Deesser(d) => d.range_db > 0.0,
                 FxParams::Notch(p) => p.active().next().is_some(),
+                FxParams::Graphic(p) => p.active().next().is_some(),
             }
     })
 }
@@ -708,6 +770,14 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
 pub fn notch_process(p: &NotchParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
     for n in p.active() {
         let bq = Biquad::notch(n, sr);
+        bq.run(l);
+        bq.run(r);
+    }
+}
+
+pub fn graphic_process(p: &GraphicParams, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    for b in p.active() {
+        let bq = Biquad::design(&b, sr);
         bq.run(l);
         bq.run(r);
     }
@@ -929,6 +999,10 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         FxParams::Limiter(lp) => Some(limiter_process(lp, sr, l, r)),
         FxParams::Notch(p) => {
             notch_process(p, sr, l, r);
+            None
+        }
+        FxParams::Graphic(p) => {
+            graphic_process(p, sr, l, r);
             None
         }
     }
