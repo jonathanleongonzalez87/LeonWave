@@ -384,6 +384,23 @@ impl Default for AdaptiveParams {
     }
 }
 
+/// Reducción de reverberación.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DereverbParams {
+    /// Cuánto dura la cola de la sala (s).
+    pub t60_s: f32,
+    pub reduction_db: f32,
+}
+
+pub const DEREVERB_T60_RANGE: (f32, f32) = (0.2, 3.0);
+pub const DEREVERB_REDUCTION_RANGE: (f32, f32) = (0.0, 24.0);
+
+impl Default for DereverbParams {
+    fn default() -> Self {
+        DereverbParams { t60_s: 0.6, reduction_db: 12.0 }
+    }
+}
+
 /// DeHummer: muescas del mismo ancho en la frecuencia de red y sus armónicos.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DehumParams {
@@ -445,6 +462,8 @@ pub enum FxParams {
     Adaptive(AdaptiveParams),
     /// Quita el zumbido de la red y sus armónicos.
     Dehum(DehumParams),
+    /// Atenúa la cola de la sala.
+    Dereverb(DereverbParams),
 }
 
 
@@ -471,6 +490,7 @@ impl FxParams {
             "fft" => FxParams::Fft(FftParams::default()),
             "adaptive_nr" => FxParams::Adaptive(AdaptiveParams::default()),
             "dehum" => FxParams::Dehum(DehumParams::default()),
+            "dereverb" => FxParams::Dereverb(DereverbParams::default()),
             _ => return None,
         })
     }
@@ -488,6 +508,7 @@ impl FxParams {
             FxParams::Fft(_) => "fft",
             FxParams::Adaptive(_) => "adaptive_nr",
             FxParams::Dehum(_) => "dehum",
+            FxParams::Dereverb(_) => "dereverb",
         }
     }
     /// Nombre del efecto en la lista.
@@ -569,6 +590,11 @@ impl FxParams {
                 p.harmonics = p.harmonics.clamp(HUM_HARMONICS_RANGE.0 as u8, HUM_HARMONICS_RANGE.1 as u8);
                 p.depth_db = clampf(p.depth_db, NOTCH_DEPTH_RANGE, d.depth_db);
                 p.width_hz = clampf(p.width_hz, HUM_WIDTH_RANGE, d.width_hz);
+            }
+            FxParams::Dereverb(p) => {
+                let d = DereverbParams::default();
+                p.t60_s = clampf(p.t60_s, DEREVERB_T60_RANGE, d.t60_s);
+                p.reduction_db = clampf(p.reduction_db, DEREVERB_REDUCTION_RANGE, d.reduction_db);
             }
             FxParams::Adaptive(p) => {
                 p.reduction_db = clampf(p.reduction_db, ADAPT_REDUCTION_RANGE, 12.0);
@@ -652,6 +678,7 @@ impl FxParams {
                 d.range_db
             ),
             FxParams::Dehum(p) => format!("{:.1} Hz · {} armónicos · −{:.0} dB", p.freq, p.harmonics, p.depth_db),
+            FxParams::Dereverb(p) => format!("Cola de {:.1} s · Reduce hasta {:.0} dB", p.t60_s, p.reduction_db),
             FxParams::Adaptive(p) => format!("Reduce hasta {:.0} dB · Sensibilidad {:.1}", p.reduction_db, p.sensitivity),
             FxParams::Fft(p) => {
                 if p.is_neutral() {
@@ -883,6 +910,7 @@ pub fn chain_active(slots: &[FxSlot]) -> bool {
                 FxParams::Scientific(_) => true,
                 FxParams::Fft(p) => !p.is_neutral(),
                 FxParams::Adaptive(p) => p.reduction_db > 0.0,
+                FxParams::Dereverb(p) => p.reduction_db > 0.0,
                 FxParams::Dehum(p) => p.depth_db > 0.0,
             }
     })
@@ -1162,6 +1190,12 @@ pub fn process_one(params: &FxParams, sr: f64, l: &mut [f32], r: &mut [f32]) -> 
         }
         FxParams::Dehum(p) => {
             dehum_process(p, sr, l, r);
+            None
+        }
+        FxParams::Dereverb(p) => {
+            if p.reduction_db > 0.0 {
+                denoise::dereverb(p.t60_s as f64, p.reduction_db as f64, sr, l, r);
+            }
             None
         }
         FxParams::Adaptive(p) => {

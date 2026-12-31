@@ -687,6 +687,14 @@ impl Addon for MultitrackModule {
                         }
                     }
                 }
+                // Reverberación: {"slot", "t60_s"?, "reduction_db"?}.
+                FxParams::Dereverb(p) => {
+                    for (k, dst) in [("t60_s", &mut p.t60_s), ("reduction_db", &mut p.reduction_db)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
+                        }
+                    }
+                }
                 FxParams::Adaptive(p) => {
                     for (k, dst) in [("reduction_db", &mut p.reduction_db), ("sensitivity", &mut p.sensitivity)] {
                         if let Some(v) = num(k) {

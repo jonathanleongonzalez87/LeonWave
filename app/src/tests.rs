@@ -2178,7 +2178,7 @@ mod fx_rack {
         }
         // Todos los tipos de efecto del bastidor están en el catálogo.
         let fx_keys: Vec<&str> = catalog::effects().map(|e| e.key).collect();
-        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum"] {
+        for k in ["gate", "eq", "comp", "deesser", "limiter", "notch", "geq", "sci", "fft", "adaptive_nr", "dehum", "dereverb"] {
             assert!(fx_keys.contains(&k), "falta {k}");
         }
         // Las categorías: once, nombres únicos, y se encuentran por nombre (así se suman los addons).
@@ -4364,6 +4364,35 @@ mod reduccion_de_ruido {
         assert!(removed > 10.0, "quitado {removed} dB");
         let kept = db(&pick(&l, true), &pick(&tone, true));
         assert!(kept.abs() < 1.0, "el tono cambió {kept} dB");
+    }
+
+    #[test]
+    fn la_cola_de_la_sala_baja_y_el_sonido_queda() {
+        use crate::core::denoise;
+        // Cada segundo: un golpe de ruido de 0,2 s y su cola, que cae 60 dB en 0,8 s.
+        let n = SR as usize * 4;
+        let (burst, second) = (SR as usize / 5, SR as usize);
+        let env = |i: usize| {
+            let t = i % second;
+            if t < burst { 1.0 } else { 10f32.powf(-3.0 * (t - burst) as f32 / SR as f32 / 0.8) }
+        };
+        let wet: Vec<f32> = noise(n, 9).iter().enumerate().map(|(i, v)| v * 4.0 * env(i)).collect();
+        let (mut l, mut r) = (wet.clone(), wet.clone());
+        denoise::dereverb(0.8, 18.0, SR as f64, &mut l, &mut r);
+        // L y R comparten ganancia: entradas iguales salen iguales (salvo redondeo).
+        assert!(l.iter().zip(&r).all(|(a, b)| (a - b).abs() < 1e-5));
+        let pick = |x: &[f32], from: f64, to: f64| {
+            x.iter().enumerate().filter(|(i, _)| *i > second && (i % second) >= (from * SR as f64) as usize && (i % second) < (to * SR as f64) as usize).map(|(_, v)| *v).collect::<Vec<f32>>()
+        };
+        let tail = db(&pick(&wet, 0.35, 0.8), &pick(&l, 0.35, 0.8));
+        let direct = db(&pick(&wet, 0.02, 0.2), &pick(&l, 0.02, 0.2));
+        println!("cola -{tail:.1} dB, sonido -{direct:.1} dB");
+        assert!(tail > 6.0, "cola {tail} dB");
+        assert!(direct < 3.0, "sonido {direct} dB");
+        // Con 0 dB de reducción no cambia nada.
+        let (mut a, mut b) = (wet.clone(), wet.clone());
+        denoise::dereverb(0.8, 0.0, SR as f64, &mut a, &mut b);
+        assert!(a.iter().zip(&wet).all(|(x, y)| (x - y).abs() < 1e-5));
     }
 
     #[test]
