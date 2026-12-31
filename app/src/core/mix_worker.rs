@@ -87,7 +87,10 @@ fn block_from(p: &Project, from: f64, dur: f64) -> Block {
 /// Pre-roll de la ventana: lo que tardan en asentarse la reverberación de la escena y los efectos.
 pub fn preroll(p: &Project) -> f64 {
     let rt = if p.spatial.enabled { p.spatial.env.rt60.iter().copied().fold(0.0f32, f32::max) as f64 } else { 0.0 };
-    rt.clamp(0.5, 4.0)
+    // La reducción adaptativa necesita oír un rato antes para saber qué es ruido.
+    let chains = p.tracks.iter().flat_map(|t| std::iter::once(&t.fx_slots).chain(t.clips.iter().map(|c| &c.fx_slots)));
+    let adapts = std::iter::once(&p.fx_slots).chain(chains).flatten().any(|s| s.enabled && matches!(s.params, super::fx::FxParams::Adaptive(_)));
+    rt.clamp(0.5, 4.0).max(if adapts { super::denoise::ADAPT_WINDOW_S + 0.5 } else { 0.0 })
 }
 
 pub struct MixJob {

@@ -65,11 +65,84 @@ pub fn capture(l: &[f32], r: &[f32], sample_rate: u32) -> Result<NoisePrint, Str
 /// Baja el ruido hasta `reduction_db`. `sensitivity` (1–4) multiplica la huella: más alto quita más
 /// ruido y arriesga más señal débil.
 pub fn reduce(print: &NoisePrint, reduction_db: f64, sensitivity: f64, l: &mut [f32], r: &mut [f32]) {
+    let sens = sensitivity.clamp(1.0, 4.0);
+    let noise: Vec<f64> = print.power.iter().map(|p| p * sens).collect();
+    suppress(reduction_db, l, r, |_, out| out.copy_from_slice(&noise));
+}
+
+/// Cuánto recuerda el estimador adaptativo (s): en ese tiempo busca el momento más callado.
+pub const ADAPT_WINDOW_S: f64 = 1.5;
+const SUBWINDOWS: usize = 8;
+/// El mínimo del espectro suavizado queda por debajo del ruido medio; esto lo compensa.
+const MIN_BIAS: f64 = 2.0;
+
+/// Ruido por banda estimado sobre la marcha: el mínimo reciente del espectro suavizado
+/// («estadística de mínimos», Martin). No guarda las ventanas, solo un mínimo por subtramo.
+struct Tracker {
+    smooth: Vec<f64>,
+    current: Vec<f64>,
+    past: std::collections::VecDeque<Vec<f64>>,
+    len: usize,
+    count: usize,
+}
+
+impl Tracker {
+    fn new(sr: f64) -> Tracker {
+        let len = ((ADAPT_WINDOW_S * sr / HOP as f64) as usize / SUBWINDOWS).max(1);
+        Tracker { smooth: Vec::new(), current: vec![f64::INFINITY; BINS], past: Default::default(), len, count: 0 }
+    }
+    fn push(&mut self, power: &[f64]) {
+        if self.smooth.is_empty() {
+            self.smooth = power.to_vec();
+        }
+        for ((s, c), &p) in self.smooth.iter_mut().zip(&mut self.current).zip(power) {
+            *s = 0.8 * *s + 0.2 * p;
+            *c = c.min(*s);
+        }
+        self.count += 1;
+        if self.count == self.len {
+            self.count = 0;
+            self.past.push_back(std::mem::replace(&mut self.current, vec![f64::INFINITY; BINS]));
+            if self.past.len() > SUBWINDOWS {
+                self.past.pop_front();
+            }
+        }
+    }
+    fn noise(&self, k: usize) -> f64 {
+        self.past.iter().fold(self.current[k], |m, w| m.min(w[k]))
+    }
+}
+
+/// Reducción adaptativa: sin huella. `sensitivity` (0,5–2) escala el ruido estimado. Lo que suena
+/// parejo durante más de `ADAPT_WINDOW_S` se toma por ruido: es para diálogo, no para notas largas.
+pub fn adaptive(reduction_db: f64, sensitivity: f64, sr: f64, l: &mut [f32], r: &mut [f32]) {
+    let n = l.len().min(r.len());
+    let mut tracker = Tracker::new(sr);
+    // Arranque: el estimador se asienta con el primer tramo del propio audio.
+    let (w, tw) = (window(), twiddles(FRAME));
+    let mut x = vec![(0.0, 0.0); FRAME];
+    let mut pw = vec![0.0; BINS];
+    let warm = ((ADAPT_WINDOW_S * sr) as usize).min(n);
+    for at in (0..warm.saturating_sub(FRAME - 1)).step_by(HOP) {
+        frame(&mut x, &w, &tw, &l[..n], &r[..n], at as isize);
+        pw.iter_mut().enumerate().for_each(|(k, p)| *p = power(&x, k));
+        tracker.push(&pw);
+    }
+    let sens = sensitivity.clamp(0.5, 2.0) * MIN_BIAS;
+    suppress(reduction_db, l, r, |power, out| {
+        tracker.push(power);
+        out.iter_mut().enumerate().for_each(|(k, o)| *o = tracker.noise(k) * sens);
+    });
+}
+
+/// El motor común: `noise` recibe la potencia de cada ventana y escribe el ruido que hay que quitar.
+fn suppress(reduction_db: f64, l: &mut [f32], r: &mut [f32], mut noise: impl FnMut(&[f64], &mut [f64])) {
     let n = l.len().min(r.len());
     let (w, tw) = (window(), twiddles(FRAME));
     let floor = 10f64.powf(-reduction_db.clamp(0.0, 60.0) / 20.0);
-    let sens = sensitivity.clamp(1.0, 4.0);
     let mut x = vec![(0.0, 0.0); FRAME];
+    let mut pw = vec![0.0f64; BINS];
+    let mut floor_power = vec![0.0f64; BINS];
     let mut prev = vec![0.0f64; BINS];
     let mut gain = vec![0.0f64; BINS];
     // Suma de la ventana al cuadrado con este solape.
@@ -78,8 +151,10 @@ pub fn reduce(print: &NoisePrint, reduction_db: f64, sensitivity: f64, l: &mut [
     let mut at = HOP as isize - FRAME as isize;
     while at < n as isize {
         frame(&mut x, &w, &tw, &l[..n], &r[..n], at);
+        pw.iter_mut().enumerate().for_each(|(k, p)| *p = power(&x, k));
+        noise(&pw, &mut floor_power);
         for k in 0..BINS {
-            let snr = power(&x, k) / (print.power[k] * sens).max(1e-30);
+            let snr = pw[k] / floor_power[k].max(1e-30);
             let prior = 0.98 * prev[k] + 0.02 * (snr - 1.0).max(0.0);
             let g = prior / (1.0 + prior);
             prev[k] = g * g * snr;

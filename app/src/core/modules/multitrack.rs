@@ -631,6 +631,7 @@ impl Addon for MultitrackModule {
         // Filtro científico: {"slot", "mode"? ("low_pass" | "high_pass" | "band_pass" | "band_stop"),
         //          "design"? ("butterworth" | "chebyshev" | "bessel" | "elliptic"), "freq"?, "freq_hi"?,
         //          "order"?, "ripple_db"?, "atten_db"?}.
+        // Reducción adaptativa: {"slot", "reduction_db"?, "sensitivity"?}.
         // Filtro FFT: {"slot", "points": [[Hz, dB], …]} (reemplaza la curva).
         // Rechazo de banda: {"slot", "hum"? (Hz: pone la fundamental y sus armónicos)} o
         //          {"slot", "band", "on"?, "freq"?, "q"?, "depth_db"?}.
@@ -672,6 +673,13 @@ impl Addon for MultitrackModule {
                         let g = p.gains.get_mut(bi).ok_or("banda inexistente")?;
                         if let Some(v) = num("gain_db") {
                             *g = v;
+                        }
+                    }
+                }
+                FxParams::Adaptive(p) => {
+                    for (k, dst) in [("reduction_db", &mut p.reduction_db), ("sensitivity", &mut p.sensitivity)] {
+                        if let Some(v) = num(k) {
+                            *dst = v;
                         }
                     }
                 }
