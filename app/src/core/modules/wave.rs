@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{f, s, u};
 use crate::api::{op, Addon, AddonManifest, OpCx, Registrar, Stage, API_VERSION};
+use crate::core::declick;
 use crate::core::denoise;
 use crate::core::dsp;
 use crate::core::loudness;
@@ -176,6 +177,26 @@ impl Addon for WaveModule {
             file.relink_mono();
             Ok(format!("Ruido reducido hasta {db:.0} dB en {}", where_(has)))
         }).category("Efectos").desc("Atenúa lo que no sobresale de la huella de ruido capturada."))?;
+
+        r.operator(op("declick", "Quitar clics", |cx, a| {
+            let sens = f(a, "sensitivity").unwrap_or(1.0);
+            let (file, s0, e0, has) = target(cx, a)?;
+            if e0 <= s0 {
+                return Err("No hay audio que procesar".into());
+            }
+            // Con audio a los lados, para poder reparar también en los bordes de la selección.
+            let (a0, a1) = (s0.saturating_sub(4_096), (e0 + 4_096).min(file.l.len()));
+            let (mut l, mut r) = (file.l[a0..a1].to_vec(), file.r[a0..a1].to_vec());
+            let n = declick::process(&mut l, sens).max(declick::process(&mut r, sens));
+            if l[s0 - a0..e0 - a0] == file.l[s0..e0] && r[s0 - a0..e0 - a0] == file.r[s0..e0] {
+                return Err(format!("No se encontraron clics en {}", where_(has)));
+            }
+            let (fl, fr) = file.channels_mut();
+            fl[s0..e0].copy_from_slice(&l[s0 - a0..e0 - a0]);
+            fr[s0..e0].copy_from_slice(&r[s0 - a0..e0 - a0]);
+            file.relink_mono();
+            Ok(format!("Clics reparados en {}: {n}", where_(has)))
+        }).category("Efectos").desc("Detecta clics y chasquidos y reconstruye solo esas muestras."))?;
 
         r.operator(op("amplify", "Amplificar", |cx, a| {
             let db = f(a, "gain_db").unwrap_or(3.0);
