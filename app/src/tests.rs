@@ -4367,6 +4367,27 @@ mod reduccion_de_ruido {
     }
 
     #[test]
+    fn el_siseo_baja_arriba_y_los_graves_quedan() {
+        use crate::core::fx;
+        use crate::core::scifilter::{SciKind, SciParams};
+        let n = SR as usize * 4;
+        let dirty: Vec<f32> = noise(n, 5).iter().enumerate().map(|(i, v)| v * 0.5 + 0.25 * (std::f64::consts::TAU * 300.0 * i as f64 / SR as f64).sin() as f32).collect();
+        let (mut l, mut r) = (dirty.clone(), dirty.clone());
+        denoise::dehiss(20.0, 4_000.0, SR as f64, &mut l, &mut r);
+        // Cada banda, aislada con el filtro científico, sin los bordes.
+        let band = |x: &[f32], kind, freq| {
+            let p = SciParams { kind, freq, order: 8, ..SciParams::default() };
+            let (mut a, mut b) = (x.to_vec(), x.to_vec());
+            fx::sci_process(&p, SR as f64, &mut a, &mut b);
+            a[SR as usize * 2..n - 4_800].to_vec()
+        };
+        let removed = db(&band(&dirty, SciKind::HighPass, 6_000.0), &band(&l, SciKind::HighPass, 6_000.0));
+        assert!(removed > 10.0, "siseo quitado {removed} dB");
+        let low = db(&band(&dirty, SciKind::LowPass, 1_500.0), &band(&l, SciKind::LowPass, 1_500.0));
+        assert!(low.abs() < 0.1, "graves cambiados {low} dB");
+    }
+
+    #[test]
     fn el_proceso_solo_toca_la_seleccion() {
         use super::{call, setup};
         use crate::core::{context::AppContext, project::Project};
@@ -4384,6 +4405,12 @@ mod reduccion_de_ruido {
         assert_eq!(f.l[..a], before[..a]);
         assert_eq!(f.l[b..], before[b..]);
         assert_ne!(f.l[a..b], before[a..b]);
+        // El siseo escribe por el mismo camino: fuera de la selección, nada.
+        let before = f.l.to_vec();
+        call(&reg, &mut p, &mut c, "core.wave.dehiss", json!({"start": 1.0, "end": 2.0})).unwrap();
+        let f = p.file_mut(id).unwrap();
+        assert_eq!(f.l[..a], before[..a]);
+        assert_eq!(f.l[b..], before[b..]);
     }
 }
 
