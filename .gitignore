@@ -9,6 +9,8 @@ inbox/
 checks/
 capture/
 investigation.cany/
+# Copias de seguridad locales
+Respaldos/
 # Secretos
 .env*
 *.pem

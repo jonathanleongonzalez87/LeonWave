@@ -80,9 +80,9 @@ Las pruebas del núcleo se corren con `cargo test`.
 
 ## Estado
 
-Versión v0.4.5. Todavía **no** hay:
+Versión v0.5.0. Todavía **no** hay:
 
-- reducción de ruido en el Bastidor;
+- forma de cambiar el tempo de una sesión;
 - cambio de atajos de teclado desde la interfaz;
 - aislamiento fuerte de addons de terceros (uno que entre en un bucle infinito no se puede frenar);
 - medición automática de la latencia de entrada (el valor se ajusta a mano).
